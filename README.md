@@ -23,7 +23,7 @@
 - Optimizaciones del emulador para la 3DS: el código del juego se emula más rápido, con perfil PGO y mejor distribución del código en memoria.
 
 **Golden Sun 3D (Golden Sun 1 y La Edad Perdida, ROM española):**
-- **Pantalla de título en 3D:** el logo flota sobre el fondo, y el "TM" pasa a ser nuestro sello **"3D"**.
+- **Pantalla de título en 3D:** el logo flota sobre el fondo, y el "TM" pasa a ser nuestro sello **"3D"**. También en el menú de título y en el logo de la pantalla inferior durante las batallas.
 - **Las dos pantallas en uso:**
   - minimapa en la pantalla inferior (mapa del mundo y zonas);
   - diálogos y menús abajo;
@@ -34,7 +34,10 @@
   1. **En Golden Sun 1:** en el menú de título, toca el botón de la pantalla inferior *"Toca aquí para transferir a Golden Sun 2 (Enviar)"*. Abre la opción de enviar, que normalmente se esconde detrás de Izquierda + R + B. Elige tu partida y el password **de oro**. Cuando aparece en pantalla, se copia solo a la SD.
   2. **En La Edad Perdida:** al empezar una partida nueva, en la parte de la transferencia por password elige **oro**. No escribas ni toques nada: deja el password **vacío** y dale a **Aceptar**. El juego toma solo el password de oro guardado en la SD.
 
-  ![Menú de título de GS1 con el botón "Toca aquí para transferir a Golden Sun 2 (Enviar)"](screenshots/gs1-title-menu-transfer.gif)
+  | Golden Sun: botón de transferencia | La Edad Perdida |
+  |:-:|:-:|
+  | ![Menú de título de GS1 con el sello 3D y el botón "Toca aquí para transferir a Golden Sun 2 (Enviar)"](screenshots/gs1-title-menu-transfer.gif) | ![Menú de título de La Edad Perdida con el sello 3D](screenshots/gs2-title-menu-3d.gif) |
+  | *El menú de título, con el "3D" en lugar del TM* | *También con su "3D"* |
 - **Audio lento para Old 3DS:** cuando el juego no llega a velocidad completa, el audio puede ir con pausas, ralentizado o estirado.
 - Natives (código nativo escrito para las partes más pesadas del juego) que hacen correr **GS1 a velocidad completa en New 3DS**.
 
@@ -184,7 +187,7 @@ Proyecto de fans, **sin fines de lucro y no afiliado a Nintendo, Camelot ni a lo
 **Any GBA game (mGBA 3D):** stereoscopic 3D (backgrounds and sprites on separate depth layers, following the 3D slider), plus emulator speed-ups for the 3DS (faster CPU emulation, PGO profile, hot/cold code layout).
 
 **Golden Sun 3D (GS1 and The Lost Age, Spanish ROMs):**
-- 3D title screen, with the "TM" replaced by our **"3D"** mark;
+- 3D title screen, with the "TM" replaced by our **"3D"** mark (also on the title menu and the bottom-screen logo in battles);
 - minimap, dialogs, menus and battle menus on the bottom screen;
 - floating battle effects and full-screen battle backgrounds;
 - **walk as another character:** the field sprite can be the first party member instead of Isaac (GS1) or Felix (The Lost Age). Reorder the party in the game's menu to choose. *Limitation:* animations that only exist for the hero (stairs, ladders, some scenes) have no equivalent, so Isaac shows up again there;
