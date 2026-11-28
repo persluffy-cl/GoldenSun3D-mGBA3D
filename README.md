@@ -26,11 +26,57 @@
   - diálogos y menús abajo;
   - menús de batalla abajo.
 - **Batallas:** efectos de batalla flotando en 3D y opción de fondo de batalla completo, sin franjas.
-- **Personaje principal en el campo:** Isaac, el primero del grupo, o el primero con Isaac en las escaleras.
+- **Cambiar el personaje con el que caminas:** en vez de Hans (Isaac) en GS1 o Félix en La Edad Perdida, el personaje del campo puede ser **el primero del grupo**. Cambias el orden del grupo en el menú del juego y el que quede primero es el que camina. *Limitación:* algunas animaciones que solo existen para el protagonista no tienen equivalente, así que en escaleras, escalas y algunas escenas **vuelve a aparecer Hans** (o se ve al personaje de espaldas). Con la opción "First, Isaac on stairs" es Hans quien aparece en esos momentos.
+- **Password de transferencia automático (GS1 → La Edad Perdida):** el password de oro de GS1 se guarda en la SD y La Edad Perdida lo escribe sola. En la pantalla de título de GS1, un botón táctil en la pantalla inferior abre la opción de enviar, que normalmente se esconde detrás de Izquierda + R + B. Funciona con los originales y con Reloaded → Reloaded 2.
 - **Audio lento para Old 3DS:** cuando el juego no llega a velocidad completa, el audio puede ir con pausas, ralentizado o estirado.
 - Natives (código nativo escrito para las partes más pesadas del juego) que hacen correr **GS1 a velocidad completa en New 3DS**.
 
-Todo se configura en el menú de pausa de mGBA, sección **Golden Sun**.
+### ¿Qué es Golden Sun Reloaded?
+
+**Golden Sun Reloaded** y **Golden Sun Reloaded 2** son *hacks* hechos por fans, creados por **Caledor**, sobre Golden Sun y La Edad Perdida. Son versiones adaptadas para ser **más difíciles**, con batallas y mecánicas retrabajadas y mejoras de jugabilidad. Golden Sun 3D los reconoce y les da las mismas funciones: 3D, las dos pantallas y el password de transferencia de Reloaded a Reloaded 2. En el selector aparecen como dificultad **Difícil (Reloaded)**. El parche se descarga desde su fuente oficial y se aplica a tu propia ROM (ver [Instalación](#instalación)). Todo el mérito de esos hacks es de Caledor.
+
+## Cómo se usa
+
+**Elegir el juego:** al abrir mGBA 3D aparece el explorador de archivos de la SD. Si tienes juegos de Golden Sun, se agrupan en una sola entrada **"Golden Sun"**. Al elegirla:
+1. Si tienes los originales y también Reloaded, pregunta la **dificultad**: *Normal (originales)* o *Difícil (Reloaded)*.
+2. Después eliges **Golden Sun 1** o **Golden Sun 2: La Edad Perdida**.
+
+| Lista de juegos | Elegir dificultad |
+|:-:|:-:|
+| ![Explorador de archivos con la entrada Golden Sun](screenshots/menu-game-list.png) | ![Menú de dificultad: Normal (originales) o Difícil (Reloaded)](screenshots/menu-difficulty.png) |
+
+**Botones de mGBA 3D durante el juego:**
+
+| Botón | Qué hace |
+|---|---|
+| **X** | Abre el menú de pausa: *Unpause*, *Save state* / *Load state* (estados 1–9), *Take screenshot*, *Cheats*, *Configure*, *Reset game*, *Exit game*. |
+| **Y** | Cambia el modo de pantalla (tamaño de la imagen y en qué pantalla se ve). |
+| **C-Stick ↑ / ↓** (New 3DS) | Sube o baja el brillo. |
+| **Deslizador 3D** | Ajusta la profundidad del 3D; abajo del todo, sin 3D. |
+
+En los menús: **A** elige, **B** vuelve.
+
+**Opciones:** menú de pausa (**X**) → **Configure**. Los nombres están en inglés:
+
+| Opción | Valores | Para qué |
+|---|---|---|
+| Sync | Loose / Strict | *Loose* es más rápido (puede cortar la imagen); *Strict* tiene menos retraso. |
+| Screen mode | Pixel-Accurate / Aspect-Ratio Fit / Stretched, arriba o abajo | Tamaño de la imagen y pantalla. |
+| Filtering | Bilinear (smoother / pixelated / ultrasharp) | Suavizado de la imagen. |
+| Screen darkening | None / Dark / Very dark / Grayed | Oscurece la pantalla que no se usa. |
+| Color correction | Off / Soft / Medium / GBA LCD | Colores como en la pantalla de una GBA. |
+| Map on bottom screen | Off / On (Golden Sun) | Minimapa abajo. |
+| Map sprites | None / Objects / Objects and people | Qué se dibuja en el minimapa. |
+| Dialog boxes | Normal / No background / Text only / Semi-transparent | Estilo de los diálogos. |
+| Windows on bottom screen | Off / Dialogs / Dialogs and menus / Menus only | Qué ventanas del campo pasan abajo. |
+| Battle windows on bottom | Off / Menus (messages on top) / Menus and messages | Qué ventanas de batalla pasan abajo. |
+| Battle effects in 3D | Off / Floating effects | Efectos de batalla flotando en 3D. |
+| Battle letterbox | Original / Full background | Fondo de batalla con o sin franjas. |
+| Field leader | Isaac / First in party / First, Isaac on stairs | Personaje que camina (ver arriba). |
+| Auto frameskip | Off / When slow | Salta cuadros cuando el juego va lento. |
+| Slow audio | Gaps / Slowed down / Stretched | Cómo suena cuando no llega a velocidad completa (recomendado: *Gaps*). |
+
+Las opciones de Golden Sun no afectan a otros juegos.
 
 ## Compatibilidad
 
@@ -53,7 +99,23 @@ Los cuatro juegos (GS1, La Edad Perdida, Reloaded y Reloaded 2) abren y se juega
 | Golden Sun Reloaded 2 (parche aplicado) | AGFI | `bd9cad7f0dae74b664e67f3f2decbbb9a9856a6b` | 🟡 3D e interfaz |
 | Otras regiones | — | — | 🟡 3D genérico, sin las optimizaciones de Golden Sun |
 
-Juegos en los que ya probamos el 3D genérico: Mario & Luigi: Superstar Saga, The Legend of Zelda: The Minish Cap, Metroid: Zero Mission, Pokémon Esmeralda y Rojo Fuego, Dragon Ball Z: The Legacy of Goku II, Final Fantasy Tactics Advance y Mega Man Zero. **Todavía no les mapeamos las dos pantallas:** ahí es donde más puede ayudar la comunidad.
+**Otros juegos probados con el 3D genérico:**
+
+| Juego | Tipo |
+|---|---|
+| Pokémon Esmeralda | Original |
+| Pokémon Rojo Fuego | Original |
+| Pokémon Mundo Misterioso: Equipo de Rescate Rojo | Original |
+| Pokémon Quetzal (alpha 8, en español) | **Hack ROM** |
+| Mario & Luigi: Superstar Saga | Original |
+| The Legend of Zelda: The Minish Cap | Original |
+| Metroid: Zero Mission | Original |
+| Mega Man Zero | Original |
+| Final Fantasy Tactics Advance | Original |
+| Dragon Ball Z: The Legacy of Goku II | Original |
+| Dragon Ball Z: Buu's Fury (traducción al español) | Traducción de fans |
+
+Las **hack ROMs** y traducciones de fans (como Pokémon Quetzal) funcionan igual que el juego en el que se basan. **Todavía no les mapeamos las dos pantallas:** ahí es donde más puede ayudar la comunidad. Si pruebas otro juego, cuéntanos en un *issue*.
 
 ## Instalación
 
@@ -90,7 +152,7 @@ El generador de natives (`tools/gs3d/gen_native.py`) traduce funciones Thumb del
 
 - **mGBA:** creado por **Vicki Pfau (endrift)** y sus colaboradores. Este proyecto es un fork de mGBA y mantiene su licencia, la **Mozilla Public License 2.0** (ver [LICENSE](LICENSE)). El README original de mGBA está en [README.mgba.md](README.mgba.md).
 - **Golden Sun** y **Golden Sun: La Edad Perdida:** © 2001–2002 **Nintendo / Camelot Software Planning**. Gracias por estos juegos.
-- **Golden Sun Reloaded:** hack de **Caledor** y la comunidad [Golden Sun Hacking](http://forum.goldensunhacking.net/). Gracias por mantener vivo Golden Sun.
+- **Golden Sun Reloaded y Reloaded 2:** hacks de **Caledor**, versiones más difíciles de Golden Sun y La Edad Perdida, junto a la comunidad [Golden Sun Hacking](http://forum.goldensunhacking.net/). Gracias por mantener vivo Golden Sun.
 - **devkitPro, libctru y citro3d:** las herramientas con las que se compila para 3DS.
 - **mGBA 3D / Golden Sun 3D:** [persluffy-cl](https://github.com/persluffy-cl).
 
@@ -113,17 +175,25 @@ Proyecto de fans, **sin fines de lucro y no afiliado a Nintendo, Camelot ni a lo
 - 3D title screen, with the "TM" replaced by our **"3D"** mark;
 - minimap, dialogs, menus and battle menus on the bottom screen;
 - floating battle effects and full-screen battle backgrounds;
-- choice of field leader;
+- **walk as another character:** the field sprite can be the first party member instead of Isaac (GS1) or Felix (The Lost Age). Reorder the party in the game's menu to choose. *Limitation:* animations that only exist for the hero (stairs, ladders, some scenes) have no equivalent, so Isaac shows up again there;
+- automatic Gold password transfer from GS1 to The Lost Age (also Reloaded → Reloaded 2), with a touch button on GS1's title screen for the hidden Send option;
 - a slow-audio mode for the Old 3DS;
 - natives (native code for the game's heaviest routines) that run **GS1 at full speed on the New 3DS**.
 
-All options are in mGBA's menu, under **Golden Sun**.
+**Golden Sun Reloaded:** *Golden Sun Reloaded* and *Reloaded 2* are fan-made hacks by **Caledor** of GS1 and The Lost Age: harder versions with reworked battles and mechanics and gameplay improvements. Golden Sun 3D supports them with the same features; they show up as the *Difícil (Reloaded)* difficulty. Get the patch from its official source and apply it to your own ROM. All credit for the hacks goes to Caledor.
+
+**How to use:**
+- The file browser groups your Golden Sun ROMs under one **"Golden Sun"** entry. Pick the difficulty (*Normal* = originals, *Difícil* = Reloaded) if you have both, then GS1 or GS2. See the screenshots above.
+- **In game:** **X** opens the pause menu (states, screenshot, cheats, *Configure*, reset, exit); **Y** changes the screen mode; the C-Stick (New 3DS) sets brightness; the 3D slider sets depth.
+- **Options:** pause menu → **Configure**. The table above lists them all.
+
+**Games tested with generic 3D:** Pokémon Emerald, FireRed and Mystery Dungeon: Red Rescue Team; **Pokémon Quetzal (ROM hack)**; Mario & Luigi: Superstar Saga; Minish Cap; Metroid: Zero Mission; Mega Man Zero; FFTA; DBZ: Legacy of Goku II; DBZ: Buu's Fury (fan translation). ROM hacks and fan translations work like the game they're based on.
 
 **Compatibility:**
 - **New 3DS:** GS1 is the only game optimized almost completely (full speed); The Lost Age is in progress (nearly full speed).
 - **Old 3DS / 2DS:** GS1 optimization in progress (~20–27 fps); The Lost Age is on hold until GS1 is done (it runs, slower).
 - All four games (GS1, The Lost Age, Reloaded, Reloaded 2) boot and play on Old and New 3DS.
-- **Other GBA games:** generic 3D works (tried: Mario & Luigi, Minish Cap, Metroid: Zero Mission, Pokémon Emerald/FireRed, DBZ: Legacy of Goku II, FFTA, Mega Man Zero); their dual-screen layouts are not mapped yet.
+- **Other GBA games:** generic 3D works (list above); their dual-screen layouts are not mapped yet.
 - **ROM hashes:** see the table above.
 
 **Install:**
@@ -142,7 +212,7 @@ See [docs/3d/CONTRIBUTING.md](docs/3d/CONTRIBUTING.md).
 **Credits:**
 - **mGBA** by **Vicki Pfau (endrift)** and contributors (MPL-2.0, kept by this fork);
 - **Golden Sun** © **Nintendo / Camelot Software Planning**;
-- **Golden Sun Reloaded** by **Caledor** and the Golden Sun Hacking community;
+- **Golden Sun Reloaded / Reloaded 2** (harder versions of GS1 and The Lost Age) by **Caledor**, with the Golden Sun Hacking community;
 - **devkitPro / libctru / citro3d**;
 - **mGBA 3D / Golden Sun 3D** by [persluffy-cl](https://github.com/persluffy-cl).
 
