@@ -41,6 +41,7 @@ extern void gsShadowDump(void);
 #include "ctr-gpu.h"
 #include "../../gba/gs_rom.h"
 #include "gs-title.h"
+#include "gs-mark3d.h"
 
 #include <3ds.h>
 #include <3ds/gpu/gx.h>
@@ -1608,6 +1609,14 @@ static bool _gsTitleScreen(struct GBA* gba) {
 	return false;
 }
 
+// The start menu after the title's Start (both games): mode 0 with BG2 on,
+// BG2CNT 0x0681 like the title, no scroll; the title itself is told apart by
+// _gsTitleScreen.
+static bool _gsStartMenu(struct GBA* gba) {
+	const uint16_t* io = gba->memory.io;
+	return (io[0] & 0x0407) == 0x0400 && io[6] == 0x0681 && !(io[0x18 >> 1] & 0x1FF) && !(io[0x1A >> 1] & 0x1FF);
+}
+
 // Works on copies of the frame and the sprite layer (the renderer's slots
 // keep unchanged rows from frame to frame, so edits there would stick: the
 // logo stayed as it was in the title's white flash).
@@ -1975,6 +1984,15 @@ static void _drawFrame(struct mGUIRunner* runner, bool faded) {
 		}
 		if (spritesSplit) {
 			titleLifted = _gsTitleLift(frame, spriteRows);
+		}
+	} else if (gsUiGame.on && !frozen && _gsStartMenu(runner->core->board)) {
+		// The start menu's smaller logo: "3D" over its TM too (in the frame,
+		// at the logo's depth), on a copy only when its TM is found.
+		mColor* copy = frame;
+		uint16_t* copySprites = spriteRows;
+		if (_gsTitleCopy(&copy, &copySprites) && gsMarkLogo((uint16_t*) copy, GBA_OUTPUT_STRIDE, false)) {
+			frame = copy;
+			spriteRows = copySprites;
 		}
 	}
 	_gsFlushForDevice(frame, GBA_OUTPUT_STRIDE * GBA_VIDEO_VERTICAL_PIXELS * 2);

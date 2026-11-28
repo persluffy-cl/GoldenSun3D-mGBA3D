@@ -32,6 +32,7 @@
 #include "ctr-gpu.h"
 #include "../../gba/gs_rom.h"
 #include "gs-title.h"
+#include "gs-mark3d.h"
 
 #define MM_STABLE_FRAMES 20
 #define MM_REFRESH_FRAMES 90
@@ -1326,8 +1327,22 @@ static uint16_t* mmLogoBuf = NULL;
 static bool mmLogoOk = false;
 static bool mmLogoHave = false;
 static int mmLogoFrames = 0;
+// What the texture gets: the logo with our "3D" over its TM (gs-mark3d.h).
+// mmLogoBuf keeps the start menu's picture as captured, so the comparison
+// with the next capture and the SD copy stay unmarked.
+static uint16_t* mmLogoShow = NULL;
 // Each game's own (La Edad Perdida's start menu is laid out the same way).
 static const char* mmLogoFile = MM_LOGO_FILE;
+
+static void _logoUpload(void) {
+	uint16_t* src = mmLogoBuf;
+	if (mmLogoShow) {
+		memcpy(mmLogoShow, mmLogoBuf, MM_WORLD_TEX * MM_WORLD_TEX * sizeof(uint16_t));
+		gsMarkLogo(mmLogoShow, MM_WORLD_TEX, true);
+		src = mmLogoShow;
+	}
+	_texUpload(&mmLogoTex, src, MM_WORLD_TEX, MM_WORLD_TEX);
+}
 
 static void _logoLoad(void) {
 	FILE* f = fopen(mmLogoFile, "rb");
@@ -1342,7 +1357,7 @@ static void _logoLoad(void) {
 	}
 	fclose(f);
 	if (ok) {
-		_texUpload(&mmLogoTex, mmLogoBuf, MM_WORLD_TEX, MM_WORLD_TEX);
+		_logoUpload();
 		mmLogoHave = true;
 	}
 }
@@ -1363,6 +1378,7 @@ static void _logoInit(void) {
 	if (!mmLogoOk) {
 		return;
 	}
+	mmLogoShow = linearMemAlign(MM_WORLD_TEX * MM_WORLD_TEX * sizeof(uint16_t), 0x80);
 	_logoLoad();
 }
 
@@ -1411,7 +1427,7 @@ static void _logoCapture(struct GBA* gba) {
 	if (!changed) {
 		return;
 	}
-	_texUpload(&mmLogoTex, mmLogoBuf, MM_WORLD_TEX, MM_WORLD_TEX);
+	_logoUpload();
 	mmLogoHave = true;
 	FILE* f = fopen(mmLogoFile, "wb");
 	if (f) {
