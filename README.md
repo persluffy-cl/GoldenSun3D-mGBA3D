@@ -30,7 +30,9 @@
   - menús de batalla abajo.
 - **Batallas:** efectos de batalla flotando en 3D y opción de fondo de batalla completo, sin franjas.
 - **Cambiar el personaje con el que caminas:** en vez de Hans (Isaac) en GS1 o Félix en La Edad Perdida, el personaje del campo puede ser **el primero del grupo**. Cambias el orden del grupo en el menú del juego y el que quede primero es el que camina. *Limitación:* algunas animaciones que solo existen para el protagonista no tienen equivalente, así que en escaleras, escalas y algunas escenas **vuelve a aparecer Hans** (o se ve al personaje de espaldas). Con la opción "First, Isaac on stairs" es Hans quien aparece en esos momentos.
-- **Password de transferencia automático (GS1 → La Edad Perdida):** el password de oro de GS1 se guarda en la SD y La Edad Perdida lo escribe sola. En la pantalla de título de GS1, un botón táctil en la pantalla inferior abre la opción de enviar, que normalmente se esconde detrás de Izquierda + R + B. Funciona con los originales y con Reloaded → Reloaded 2.
+- **Password de transferencia automático (GS1 → La Edad Perdida):** ya no hace falta anotar ni escribir las 260 letras del password de oro. Funciona con los originales y con Reloaded → Reloaded 2.
+  1. **En Golden Sun 1:** en el menú de título, toca el botón de la pantalla inferior *"Toca aquí para transferir a Golden Sun 2 (Enviar)"*. Abre la opción de enviar, que normalmente se esconde detrás de Izquierda + R + B. Elige tu partida y el password **de oro**. Cuando aparece en pantalla, se copia solo a la SD.
+  2. **En La Edad Perdida:** al empezar una partida nueva, en la parte de la transferencia por password elige **oro**. No escribas ni toques nada: deja el password **vacío** y dale a **Aceptar**. El juego toma solo el password de oro guardado en la SD.
 
   ![Menú de título de GS1 con el botón "Toca aquí para transferir a Golden Sun 2 (Enviar)"](screenshots/gs1-title-menu-transfer.gif)
 - **Audio lento para Old 3DS:** cuando el juego no llega a velocidad completa, el audio puede ir con pausas, ralentizado o estirado.
@@ -186,7 +188,7 @@ Proyecto de fans, **sin fines de lucro y no afiliado a Nintendo, Camelot ni a lo
 - minimap, dialogs, menus and battle menus on the bottom screen;
 - floating battle effects and full-screen battle backgrounds;
 - **walk as another character:** the field sprite can be the first party member instead of Isaac (GS1) or Felix (The Lost Age). Reorder the party in the game's menu to choose. *Limitation:* animations that only exist for the hero (stairs, ladders, some scenes) have no equivalent, so Isaac shows up again there;
-- automatic Gold password transfer from GS1 to The Lost Age (also Reloaded → Reloaded 2), with a touch button on GS1's title screen for the hidden Send option;
+- automatic Gold password transfer from GS1 to The Lost Age (also Reloaded → Reloaded 2). In GS1, touch the bottom-screen button on the title menu to open the hidden Send option and show the **Gold** password: it is copied to the SD. In The Lost Age, at the password transfer choose **Gold**, leave the password **empty** and press **Accept**: the saved password is used;
 - a slow-audio mode for the Old 3DS;
 - natives (native code for the game's heaviest routines) that run **GS1 at full speed on the New 3DS**.
 
