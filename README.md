@@ -38,7 +38,10 @@
   |:-:|:-:|
   | ![Menú de título de GS1 con el sello 3D y el botón "Toca aquí para transferir a Golden Sun 2 (Enviar)"](screenshots/gs1-title-menu-transfer.gif) | ![Menú de título de La Edad Perdida con el sello 3D](screenshots/gs2-title-menu-3d.gif) |
   | *El menú de título, con el "3D" en lugar del TM* | *También con su "3D"* |
-- **Batallas aleatorias ON/OFF:** en el campo y en el mapa del mundo, abajo a la derecha de la pantalla inferior aparece **"Batallas: ON"** (verde) u **"OFF"** (rojo). Tócalo para cambiarlo; queda guardado. Con OFF no salen batallas aleatorias; las de la historia y los jefes siguen. También está en *Configure* → *Random battles*. Funciona en GS1, La Edad Perdida, Reloaded y Reloaded 2.
+- **Batallas aleatorias y recompensas, desde la pantalla inferior:** en el campo y en el mapa del mundo, abajo a la derecha, hay dos letreros táctiles. Los dos quedan guardados y funcionan en GS1, La Edad Perdida, Reloaded y Reloaded 2.
+  - **"Batallas"**: **ON** (verde) → **50%** (amarillo) → **25%** (naranjo) → **OFF** (rojo). Con 50% o 25% las batallas aleatorias salen dos o cuatro veces menos; con OFF no salen. Las batallas de la historia y los jefes siguen siempre. También en *Configure* → *Random battles*.
+  - **"Recompensas"**: **x1 → x1.5 → x2 → x3 → x4**. Multiplica la experiencia y las monedas de cada batalla; el juego muestra los totales ya multiplicados. También en *Configure* → *Battle rewards*.
+  - Para un ritmo tipo "modo historia", por ejemplo: **Batallas 25% + Recompensas x4** (cuatro veces menos batallas, el mismo nivel de personajes).
 - **Audio lento para Old 3DS:** cuando el juego no llega a velocidad completa, el audio puede ir con pausas, ralentizado o estirado.
 - Natives (código nativo escrito para las partes más pesadas del juego) que hacen correr **GS1 a velocidad completa en New 3DS**.
 
@@ -88,7 +91,8 @@ En los menús: **A** elige, **B** vuelve.
 | Battle windows on bottom | Off / Menus (messages on top) / Menus and messages | Qué ventanas de batalla pasan abajo. |
 | Battle effects in 3D | Off / Floating effects | Efectos de batalla flotando en 3D. |
 | Battle letterbox | Original / Full background | Fondo de batalla con o sin franjas. |
-| Random battles | On / Off | Batallas aleatorias; también con el botón táctil "Batallas" de la pantalla inferior. |
+| Random battles | On / 50% / 25% / Off | Batallas aleatorias; también con el letrero táctil "Batallas" de la pantalla inferior. |
+| Battle rewards | x1 / x1.5 / x2 / x3 / x4 | Experiencia y monedas por batalla; también con el letrero táctil "Recompensas". |
 | Field leader | Isaac / First in party / First, Isaac on stairs | Personaje que camina (ver arriba). |
 | Auto frameskip | Off / When slow | Salta cuadros cuando el juego va lento. |
 | Slow audio | Gaps / Slowed down / Stretched | Cómo suena cuando no llega a velocidad completa (recomendado: *Gaps*). |
@@ -195,7 +199,7 @@ Proyecto de fans, **sin fines de lucro y no afiliado a Nintendo, Camelot ni a lo
 - floating battle effects and full-screen battle backgrounds;
 - **walk as another character:** the field sprite can be the first party member instead of Isaac (GS1) or Felix (The Lost Age). Reorder the party in the game's menu to choose. *Limitation:* animations that only exist for the hero (stairs, ladders, some scenes) have no equivalent, so Isaac shows up again there;
 - automatic Gold password transfer from GS1 to The Lost Age (also Reloaded → Reloaded 2). In GS1, touch the bottom-screen button on the title menu to open the hidden Send option and show the **Gold** password: it is copied to the SD. In The Lost Age, at the password transfer choose **Gold**, leave the password **empty** and press **Accept**: the saved password is used;
-- **random battles on/off:** touch the "Batallas: ON/OFF" label at the bottom right of the bottom screen in the field (or *Configure* → *Random battles*). Story battles and bosses still happen;
+- **random battles and battle rewards from the bottom screen:** in the field, touch "Batallas" to cycle random battles On / 50% / 25% / Off (story battles and bosses still happen), and "Recompensas" to multiply experience and coins x1 / x1.5 / x2 / x3 / x4 (also in *Configure*). For example, 25% + x4 means a quarter of the battles at the same character level;
 - a slow-audio mode for the Old 3DS;
 - natives (native code for the game's heaviest routines) that run **GS1 at full speed on the New 3DS**.
 
