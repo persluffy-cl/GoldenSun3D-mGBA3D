@@ -23,6 +23,15 @@
 #ifdef __3DS__
 #include <3ds.h>
 #include <stdio.h>
+
+// Exit trace (builds with -DGS_EXIT_TRACE): each step of closing the app,
+// appended to sdmc:/3ds/mgba/exit_trace.log (main.c), to find a hang.
+#if defined(__3DS__) && defined(GS_EXIT_TRACE)
+void gsExitTrace(const char* what);
+#define GS_XT(W) gsExitTrace(W)
+#else
+#define GS_XT(W)
+#endif
 // gsCoreMs/gsLastFrameWasSlow are NOT diagnostic-only: gsLastFrameWasSlow
 // gates whether the real Golden Sun audio HLE jump (gsTryRealJump /
 // gsTryRealJumpBlock1, see m4a_shadow.c and video.c's gsEntryWatch) runs at
@@ -1279,7 +1288,9 @@ void mGUIDeinit(struct mGUIRunner* runner) {
 	ConditionWake(&runner->autosave.cond);
 	MutexUnlock(&runner->autosave.mutex);
 
+	GS_XT("deinit: joining autosave thread");
 	ThreadJoin(&runner->autosave.thread);
+	GS_XT("deinit: autosave thread joined");
 
 	ConditionDeinit(&runner->autosave.cond);
 	MutexDeinit(&runner->autosave.mutex);
@@ -2048,9 +2059,11 @@ void mGUIRun(struct mGUIRunner* runner, const char* path) {
 #endif
 	}
 	mLOG(GUI_RUNNER, DEBUG, "Shutting down...");
+	GS_XT("run: loop left");
 	if (runner->gameUnloaded) {
 		runner->gameUnloaded(runner);
 	}
+	GS_XT("run: gameUnloaded done");
 #ifndef DISABLE_THREADING
 	MutexLock(&runner->autosave.mutex);
 	runner->autosave.core = NULL;
@@ -2062,9 +2075,11 @@ void mGUIRun(struct mGUIRunner* runner, const char* path) {
 	if (autosave) {
 		mCoreSaveState(runner->core, 0, SAVESTATE_SAVEDATA | SAVESTATE_RTC | SAVESTATE_METADATA);
 	}
+	GS_XT("run: exit state saved");
 
 	mLOG(GUI_RUNNER, DEBUG, "Unloading game...");
 	runner->core->unloadROM(runner->core);
+	GS_XT("run: ROM unloaded");
 	drawState.screenshotId = 0;
 	if (drawState.image) {
 		mappedMemoryFree(drawState.image, drawState.imageSize);
@@ -2082,10 +2097,12 @@ void mGUIRun(struct mGUIRunner* runner, const char* path) {
 		mCoreConfigSave(&runner->config);
 	}
 	mInputMapDeinit(&runner->core->inputMap);
+	GS_XT("run: config saved");
 	mLOG(GUI_RUNNER, DEBUG, "Deinitializing core...");
 	mCoreConfigDeinit(&runner->core->config);
 	runner->core->deinit(runner->core);
 	runner->core = NULL;
+	GS_XT("run: core deinit done");
 
 	GUIMenuItemListDeinit(&pauseMenu.items);
 	GUIMenuItemListDeinit(&stateSaveMenu.items);
@@ -2114,6 +2131,7 @@ void mGUIRunloop(struct mGUIRunner* runner) {
 		mCoreConfigSave(&runner->config);
 		mGUIRun(runner, path);
 	}
+	GS_XT("runloop: left");
 }
 
 void mGUILoadInputMaps(struct mGUIRunner* runner) {

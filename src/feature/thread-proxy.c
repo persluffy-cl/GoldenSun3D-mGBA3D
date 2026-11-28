@@ -8,6 +8,15 @@
 #include <mgba/core/tile-cache.h>
 #include <mgba/internal/gba/gba.h>
 
+// Exit trace (builds with -DGS_EXIT_TRACE): each step of closing the app,
+// appended to sdmc:/3ds/mgba/exit_trace.log (main.c), to find a hang.
+#if defined(__3DS__) && defined(GS_EXIT_TRACE)
+void gsExitTrace(const char* what);
+#define GS_XT(W) gsExitTrace(W)
+#else
+#define GS_XT(W)
+#endif
+
 #ifndef DISABLE_THREADING
 
 #if defined(__3DS__) && (defined(GS_DIAGNOSTICS) || defined(GS_PERF_LOG))
@@ -133,11 +142,13 @@ void mVideoThreadProxyDeinit(struct mVideoLogger* logger) {
 		gsProxy = NULL;
 	}
 #endif
+	GS_XT("proxy: deinit, waiting while busy");
 	MutexLock(&proxyRenderer->mutex);
 	while (proxyRenderer->threadState == PROXY_THREAD_BUSY) {
 		ConditionWake(&proxyRenderer->toThreadCond);
 		ConditionWait(&proxyRenderer->fromThreadCond, &proxyRenderer->mutex);
 	}
+	GS_XT(proxyRenderer->threadState == PROXY_THREAD_IDLE ? "proxy: idle, stopping" : "proxy: already stopped");
 	if (proxyRenderer->threadState == PROXY_THREAD_IDLE) {
 		proxyRenderer->threadState = PROXY_THREAD_STOPPED;
 		ConditionWake(&proxyRenderer->toThreadCond);
@@ -147,6 +158,7 @@ void mVideoThreadProxyDeinit(struct mVideoLogger* logger) {
 	if (waiting) {
 		ThreadJoin(&proxyRenderer->thread);
 	}
+	GS_XT("proxy: thread joined");
 	RingFIFODeinit(&proxyRenderer->dirtyQueue);
 	ConditionDeinit(&proxyRenderer->fromThreadCond);
 	ConditionDeinit(&proxyRenderer->toThreadCond);

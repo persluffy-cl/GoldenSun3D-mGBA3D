@@ -853,6 +853,28 @@ static bool _initGpu(void) {
 	return ctrInitGpu();
 }
 
+
+#ifdef GS_EXIT_TRACE
+// See GS_XT (gui-runner.c): one line per step, milliseconds since boot.
+void gsExitTrace(const char* what) {
+	FILE* f = fopen("sdmc:/3ds/mgba/exit_trace.log", "a");
+	if (f) {
+		fprintf(f, "%llu %s\n", (unsigned long long) (svcGetSystemTick() / CPU_TICKS_PER_MSEC), what);
+		fclose(f);
+	}
+}
+
+static aptHookCookie gsExitHook;
+static void _gsExitHook(APT_HookType hook, void* param) {
+	UNUSED(param);
+	static const char* names[] = { "apt: suspend", "apt: restore", "apt: sleep", "apt: wakeup", "apt: exit" };
+	gsExitTrace((unsigned) hook < 5 ? names[hook] : "apt: other");
+}
+#define GS_XT(W) gsExitTrace(W)
+#else
+#define GS_XT(W)
+#endif
+
 static void _cleanup(void) {
 	if (outputBuffer) {
 		linearFree(outputBuffer);
@@ -881,11 +903,13 @@ static void _cleanup(void) {
 	C3D_TexDelete(&upscaleBufferTex);
 	C3D_TexDelete(&outputTexture[0]);
 	C3D_TexDelete(&outputTexture[1]);
+	GS_XT("cleanup: targets deleted");
 	C3D_Fini();
 
 	ctrDeinitGpu();
 
 	gfxExit();
+	GS_XT("cleanup: gfx done");
 
 	// Stop the DSP before freeing the memory its queued buffers point at --
 	// with the audio cushion several buffers can still be pending here.
@@ -898,12 +922,14 @@ static void _cleanup(void) {
 		linearFree(audioLeft);
 	}
 
+	GS_XT("cleanup: audio done");
 	if (camInitialized) {
 		camExit();
 	}
 	ndspExit();
 	ptmuExit();
 	mcuHwcExit();
+	GS_XT("cleanup: services done");
 }
 
 static void _map3DSKey(struct mInputMap* map, int ctrKey, int key) {
@@ -2242,7 +2268,15 @@ static void _setFrameLimiter(struct mGUIRunner* runner, bool limit) {
 
 static bool _running(struct mGUIRunner* runner) {
 	UNUSED(runner);
+#ifdef GS_EXIT_TRACE
+	bool on = aptMainLoop();
+	if (!on) {
+		GS_XT("aptMainLoop false");
+	}
+	return on;
+#else
 	return aptMainLoop();
+#endif
 }
 
 static uint32_t _pollInput(const struct mInputMap* map) {
@@ -3321,6 +3355,10 @@ int main(int argc, char* argv[]) {
 		.running = _running
 	};
 
+#ifdef GS_EXIT_TRACE
+	aptHook(&gsExitHook, _gsExitHook, NULL);
+	GS_XT("---- start");
+#endif
 	runner.autosave.pending = false;
 	runner.autosave.running = true;
 	runner.autosave.core = NULL;
@@ -3426,13 +3464,16 @@ int main(int argc, char* argv[]) {
 		mGUIRunloop(&runner);
 	}
 
+	GS_XT("main: runloop returned");
 	mGUIDeinit(&runner);
+	GS_XT("main: mGUIDeinit done");
 
 	if (useRomfs) {
 		romfsExit();
 	}
 	GUIFontDestroy(font);
 	_cleanup();
+	GS_XT("main: cleanup done, returning");
 #ifdef MGBA_PGO_GENERATE
 	__gcov_dump();
 #endif
