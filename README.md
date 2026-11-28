@@ -7,7 +7,8 @@
 | | |
 |:-:|:-:|
 | ![Título de Golden Sun en 3D](screenshots/gs1-title-3d.gif) | ![Título de La Edad Perdida en 3D](screenshots/gs2-title-3d.gif) |
-| ![Pueblo con el diálogo en la pantalla inferior](screenshots/gs1-town-3d.gif) | ![Batalla con el menú en la pantalla inferior](screenshots/gs1-battle-3d.gif) |
+| ![Batalla de La Edad Perdida con el estado del grupo y el menú en la pantalla inferior](screenshots/gs2-battle-3d.gif) | ![Mapa del mundo de Golden Sun con el mapa completo en la pantalla inferior](screenshots/gs1-worldmap-3d.gif) |
+| *La Edad Perdida: batalla con el estado del grupo y el menú abajo* | *Golden Sun: mapa del mundo, con el mapa completo abajo* |
 | ![Santuario con el minimapa abajo, caminando con Garet](screenshots/gs1-field-minimap-3d.gif) | ![Batalla contra un jefe, con el estado del grupo y el menú abajo](screenshots/gs1-boss-battle-3d.gif) |
 | *Minimapa abajo, y caminando con **Garet** en vez de Hans* | *Batalla contra un jefe: estado del grupo y menú abajo* |
 
