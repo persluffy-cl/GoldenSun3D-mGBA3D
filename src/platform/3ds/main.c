@@ -632,20 +632,39 @@ static bool gsXferButton = false;
 // steps. The counter is at EWRAM
 // 0x02000478 in Golden Sun and Reloaded, 0x02000498 in La Edad Perdida and
 // Reloaded 2 (the same in every region).
-#define GS_ENC_BTN_X 200
-#define GS_ENC_BTN_Y 210
-#define GS_ENC_BTN_W 120
-#define GS_ENC_BTN_H 30
+#define GS_ENC_BTN_X 180
+#define GS_ENC_BTN_Y 182
+#define GS_ENC_BTN_W 140
+#define GS_ENC_BTN_H 29
+// The battle rewards label right below it (config gsRewards: x1, x1.5, x2,
+// x3, x4; arm.c gsRewardSetHalves), cycled the same way.
+#define GS_REW_BTN_Y (GS_ENC_BTN_Y + GS_ENC_BTN_H)
+#define GS_REW_BTN_H 29
+static int gsRewardMode = 0; // gsRewards
+static void _gsRewardApply(void) {
+	extern void gsRewardSetHalves(int halves);
+	static const int halves[5] = { 2, 3, 4, 6, 8 };
+	gsRewardSetHalves(halves[gsRewardMode]);
+}
 static uint32_t gsEncCounter = 0; // EWRAM offset; 0 when not a Golden Sun game
 static int gsEncMode = 0; // gsEncounters
 static uint32_t gsEncLast = 0; // the counter as left last frame
 static bool gsEncTracking = false; // gsEncLast is from the field's last frame
 static bool gsEncButton = false; // shown this frame (field or world map)
 
-// For gs-minimap.c: a touch on the label isn't a minimap zoom.
-bool gsEncButtonContains(int x, int y) {
+static bool _gsRewButtonContains(int x, int y) {
+	return gsEncButton && x >= GS_ENC_BTN_X && x < GS_ENC_BTN_X + GS_ENC_BTN_W &&
+	    y >= GS_REW_BTN_Y && y < GS_REW_BTN_Y + GS_REW_BTN_H;
+}
+
+static bool _gsEncOnlyContains(int x, int y) {
 	return gsEncButton && x >= GS_ENC_BTN_X && x < GS_ENC_BTN_X + GS_ENC_BTN_W &&
 	    y >= GS_ENC_BTN_Y && y < GS_ENC_BTN_Y + GS_ENC_BTN_H;
+}
+
+// For gs-minimap.c: a touch on either label isn't a minimap zoom.
+bool gsEncButtonContains(int x, int y) {
+	return _gsEncOnlyContains(x, y) || _gsRewButtonContains(x, y);
 }
 
 static void _gsXferSetup(const char* code, size_t romSize) {
@@ -1213,13 +1232,12 @@ static void _gameLoaded(struct mGUIRunner* runner) {
 	gsEncMode &= 3;
 	gsEncTracking = false;
 	// Battle rewards (arm.c gsRewardSetHalves): x1, x1.5, x2, x3, x4.
-	{
-		extern void gsRewardSetHalves(int halves);
-		static const int halves[5] = { 2, 3, 4, 6, 8 };
-		int rewards = 0;
-		mCoreConfigGetIntValue(&runner->config, "gsRewards", &rewards);
-		gsRewardSetHalves(halves[rewards >= 0 && rewards < 5 ? rewards : 0]);
+	gsRewardMode = 0;
+	mCoreConfigGetIntValue(&runner->config, "gsRewards", &gsRewardMode);
+	if (gsRewardMode < 0 || gsRewardMode > 4) {
+		gsRewardMode = 0;
 	}
+	_gsRewardApply();
 	int minimapSprites = 1;
 	mCoreConfigGetIntValue(&runner->config, "gsMinimapSprites", &minimapSprites);
 	gsMinimapGameLoaded(runner->core, minimapSprites);
@@ -1844,10 +1862,15 @@ static void _gsEncUpdate(struct mGUIRunner* runner) {
 	if (touched) {
 		touchPosition touch;
 		hidTouchRead(&touch);
-		if (gsEncButtonContains(touch.px, touch.py)) {
+		if (_gsEncOnlyContains(touch.px, touch.py)) {
 			static const int next[4] = { 2, 0, 3, 1 }; // on > 50% > 25% > off > on
 			gsEncMode = next[gsEncMode & 3];
 			mCoreConfigSetIntValue(&runner->config, "gsEncounters", gsEncMode);
+			mCoreConfigSave(&runner->config);
+		} else if (_gsRewButtonContains(touch.px, touch.py)) {
+			gsRewardMode = (gsRewardMode + 1) % 5;
+			_gsRewardApply();
+			mCoreConfigSetIntValue(&runner->config, "gsRewards", gsRewardMode);
 			mCoreConfigSave(&runner->config);
 		}
 	}
@@ -2354,6 +2377,19 @@ static void _drawFrame(struct mGUIRunner* runner, bool faded) {
 			}
 		}
 		GUIFontPrint(runner->params.font, x, y, GUI_ALIGN_RIGHT, colors[gsEncMode & 3], label);
+		// The rewards label below it: white at x1, gold when multiplied.
+		static const char* const rewLabels[5] = {
+			"Recompensas: x1", "Recompensas: x1.5", "Recompensas: x2", "Recompensas: x3", "Recompensas: x4"
+		};
+		y = GS_REW_BTN_Y + 22;
+		for (dy = -1; dy <= 1; ++dy) {
+			for (dx = -1; dx <= 1; ++dx) {
+				if (dx || dy) {
+					GUIFontPrint(runner->params.font, x + dx, y + dy, GUI_ALIGN_RIGHT, 0xFF000000, rewLabels[gsRewardMode]);
+				}
+			}
+		}
+		GUIFontPrint(runner->params.font, x, y, GUI_ALIGN_RIGHT, gsRewardMode ? 0xFF30D0FF : 0xFFFFFFFF, rewLabels[gsRewardMode]);
 		ctrFlushBatch();
 	}
 }
