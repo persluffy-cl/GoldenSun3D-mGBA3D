@@ -1903,7 +1903,15 @@ void GBAFastSetActiveRegion(struct ARMCore* cpu, uint32_t address) {
 // and activeMask only).
 bool gsPlainBranches(struct ARMCore* cpu) {
 	struct GBA* gba = (struct GBA*) cpu->master;
-	return cpu->memory.setActiveRegion == GBASetActiveRegion && gba->idleOptimization < IDLE_LOOP_REMOVE;
+	if (cpu->memory.setActiveRegion != GBASetActiveRegion) {
+		return false;
+	}
+	// With idle loop removal a branch must take the full path in case it
+	// lands on the idle loop. La Edad Perdida's (overrides.c, 0x08013566, a
+	// VBlank-flag wait) is only reached from its own function: the calls
+	// before it return to 0x0801354A / 0x0801354E / 0x0801355A, and no native
+	// covers that function, so the natives' branches never land there.
+	return gba->idleOptimization < IDLE_LOOP_REMOVE || gba->idleLoop == 0x08013566u;
 }
 
 // For native paths storing to VRAM (gs_mixout.c): STORE_VRAM's stall, with

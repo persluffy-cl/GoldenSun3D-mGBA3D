@@ -120,7 +120,8 @@ def mask_c(mask):
     for i in range(16):
         if mask >> i & 1:
             parts.append('(1u << %s)' % ('ARM_LR' if i == 14 else 'ARM_PC' if i == 15 else str(i)))
-    return ' | '.join(parts)
+    # An empty list (`pop {pc}` passes its mask without pc) is 0.
+    return ' | '.join(parts) or '0'
 
 
 CONDS = ['eq', 'ne', 'cs', 'cc', 'mi', 'pl', 'vs', 'vc', 'hi', 'ls', 'ge', 'lt', 'gt', 'le']
@@ -369,7 +370,10 @@ class Gen:
             i = self.insns[a]
             if i.kind == 'bl1' and a + 2 not in self.cover:
                 self.cover.discard(a)
-            if i.kind == 'bl2' and a - 2 not in self.cover:
+            # A lone second half (`mov lr, rX; bl` calls through a register,
+            # La Edad Perdida's way into IWRAM code) may change region, which
+            # the threaded branch doesn't model: the interpreter takes it.
+            if i.kind == 'bl2' and (a - 2 not in self.cover or self.insns[a - 2].kind != 'bl1'):
                 self.cover.discard(a)
         ram = sorted(a for a in self.cover if not is_rom(a))
         for a in ram:

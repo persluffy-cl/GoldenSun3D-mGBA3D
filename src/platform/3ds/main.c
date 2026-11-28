@@ -651,6 +651,11 @@ static int gsEncMode = 0; // gsEncounters
 static uint32_t gsEncLast = 0; // the counter as left last frame
 static bool gsEncTracking = false; // gsEncLast is from the field's last frame
 static bool gsEncButton = false; // shown this frame (field or world map)
+// Configure > Switches on bottom screen (config gsSwitches: 0 show, 1 hide):
+// hidden, the two labels aren't drawn or touched; the settings still apply.
+static bool gsEncLabelsShown = true;
+// gui-font.c: an outlined right-aligned label, drawn grouped by font sheet.
+void gsFontPrintOutlined(struct GUIFont* font, int x, int y, uint32_t outline, uint32_t color, const char* text);
 
 static bool _gsRewButtonContains(int x, int y) {
 	return gsEncButton && x >= GS_ENC_BTN_X && x < GS_ENC_BTN_X + GS_ENC_BTN_W &&
@@ -1238,6 +1243,9 @@ static void _gameLoaded(struct mGUIRunner* runner) {
 		gsRewardMode = 0;
 	}
 	_gsRewardApply();
+	int switches = 0;
+	mCoreConfigGetIntValue(&runner->config, "gsSwitches", &switches);
+	gsEncLabelsShown = switches != 1;
 	int minimapSprites = 1;
 	mCoreConfigGetIntValue(&runner->config, "gsMinimapSprites", &minimapSprites);
 	gsMinimapGameLoaded(runner->core, minimapSprites);
@@ -1854,7 +1862,7 @@ static void _gsEncUpdate(struct mGUIRunner* runner) {
 		gsEncTracking = false;
 		return;
 	}
-	gsEncButton = screenMode >= SM_PA_TOP;
+	gsEncButton = screenMode >= SM_PA_TOP && gsEncLabelsShown;
 	// The touch's start (input is scanned more than once a frame).
 	static bool touching = false;
 	bool touched = (hidKeysHeld() & KEY_TOUCH) && !touching;
@@ -2368,28 +2376,13 @@ static void _drawFrame(struct mGUIRunner* runner, bool faded) {
 		static const u32 colors[4] = { 0xFF50FF50, 0xFF5050FF, 0xFF40E0FF, 0xFF40A0FF };
 		const char* label = labels[gsEncMode & 3];
 		int x = GS_ENC_BTN_X + GS_ENC_BTN_W - 6, y = GS_ENC_BTN_Y + 22;
-		int dx, dy;
-		for (dy = -1; dy <= 1; ++dy) {
-			for (dx = -1; dx <= 1; ++dx) {
-				if (dx || dy) {
-					GUIFontPrint(runner->params.font, x + dx, y + dy, GUI_ALIGN_RIGHT, 0xFF000000, label);
-				}
-			}
-		}
-		GUIFontPrint(runner->params.font, x, y, GUI_ALIGN_RIGHT, colors[gsEncMode & 3], label);
+		gsFontPrintOutlined(runner->params.font, x, y, 0xFF000000, colors[gsEncMode & 3], label);
 		// The rewards label below it: white at x1, gold when multiplied.
 		static const char* const rewLabels[5] = {
 			"Recompensas: x1", "Recompensas: x1.5", "Recompensas: x2", "Recompensas: x3", "Recompensas: x4"
 		};
 		y = GS_REW_BTN_Y + 22;
-		for (dy = -1; dy <= 1; ++dy) {
-			for (dx = -1; dx <= 1; ++dx) {
-				if (dx || dy) {
-					GUIFontPrint(runner->params.font, x + dx, y + dy, GUI_ALIGN_RIGHT, 0xFF000000, rewLabels[gsRewardMode]);
-				}
-			}
-		}
-		GUIFontPrint(runner->params.font, x, y, GUI_ALIGN_RIGHT, gsRewardMode ? 0xFF30D0FF : 0xFFFFFFFF, rewLabels[gsRewardMode]);
+		gsFontPrintOutlined(runner->params.font, x, y, 0xFF000000, gsRewardMode ? 0xFF30D0FF : 0xFFFFFFFF, rewLabels[gsRewardMode]);
 		ctrFlushBatch();
 	}
 }
@@ -3496,6 +3489,17 @@ int main(int argc, char* argv[]) {
 				.nStates = 5
 			},
 			{
+				.title = "Switches on bottom screen",
+				.data = GUI_V_S("gsSwitches"),
+				.submenu = 0,
+				.state = 0,
+				.validStates = (const char*[]) {
+					"Show",
+					"Hide",
+				},
+				.nStates = 2
+			},
+			{
 				.title = "Field leader",
 				.data = GUI_V_S("gsLeaderSprite"),
 				.submenu = 0,
@@ -3545,9 +3549,9 @@ int main(int argc, char* argv[]) {
 			}
 		},
 #ifdef M_CORE_GBA
-		.nConfigExtra = 17,
+		.nConfigExtra = 18,
 #else
-		.nConfigExtra = 16,
+		.nConfigExtra = 17,
 #endif
 		.setup = _setup,
 		.teardown = NULL,

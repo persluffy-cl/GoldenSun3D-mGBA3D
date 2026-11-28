@@ -175,3 +175,63 @@ void GUIFontDrawIconSize(struct GUIFont* font, int x, int y, int w, int h, uint3
 	             metric.x, font->icons.height - metric.y - metric.height,
 	             metric.width, metric.height, 0);
 }
+
+// Golden Sun 3D: an outlined, right-aligned ASCII label (main.c's bottom-screen
+// switches). GUIFontPrint changes font sheet, and so flushes a batch, at
+// nearly every glyph; with the 8 outline copies that made ~150 draw calls
+// and ~300 glyph lookups per label each frame. Here each glyph is looked up
+// once and drawn grouped by sheet: outlines first, then the fill, as before.
+void gsFontPrintOutlined(struct GUIFont* font, int x, int y, uint32_t outline, uint32_t color, const char* text) {
+	enum { MAX_GLYPHS = 32 };
+	fontGlyphPos_s pos[MAX_GLYPHS];
+	int gx[MAX_GLYPHS];
+	int n = 0;
+	unsigned width = 0;
+	for (; *text && n < MAX_GLYPHS; ++text) {
+		int index = fontGlyphIndexFromCodePoint(font->font, (unsigned char) *text);
+		if (index < 0) {
+			continue;
+		}
+		fontCalcGlyphPos(&pos[n], font->font, index, 0, 1.0, 1.0);
+		gx[n] = width;
+		charWidthInfo_s* info = fontGetCharWidthInfo(font->font, index);
+		if (info) {
+			width += (unsigned) (info->charWidth * font->size); // as GUIFontGlyphWidth
+		}
+		++n;
+	}
+	x -= width;
+	static const int8_t offsets[9][2] = {
+		{ -1, -1 }, { 0, -1 }, { 1, -1 }, { -1, 0 }, { 1, 0 }, { -1, 1 }, { 0, 1 }, { 1, 1 }, { 0, 0 }
+	};
+	int pass;
+	for (pass = 0; pass < 2; ++pass) {
+		int first = pass ? 8 : 0, last = pass ? 9 : 8;
+		uint32_t c = pass ? color : outline;
+		bool done[MAX_GLYPHS] = { false };
+		int i, j, k;
+		for (i = 0; i < n; ++i) {
+			if (done[i]) {
+				continue;
+			}
+			const C3D_Tex* tex = &font->sheets[pos[i].sheetIndex];
+			ctrActivateTexture(tex);
+			for (j = i; j < n; ++j) {
+				if (done[j] || pos[j].sheetIndex != pos[i].sheetIndex) {
+					continue;
+				}
+				done[j] = true;
+				float w = pos[j].texcoord.right - pos[j].texcoord.left;
+				float h = pos[j].texcoord.top - pos[j].texcoord.bottom;
+				u16 u = tex->width * pos[j].texcoord.left;
+				u16 v = tex->height * pos[j].texcoord.bottom;
+				for (k = first; k < last; ++k) {
+					u16 rx = x + gx[j] + offsets[k][0];
+					u16 ry = y + offsets[k][1] + tex->height * h / 8;
+					ctrAddRectEx(c, rx, ry, tex->width * w * font->size, tex->height * h * -font->size,
+					             u, v, tex->width * w, tex->height * h, 0);
+				}
+			}
+		}
+	}
+}

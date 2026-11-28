@@ -4673,10 +4673,20 @@ static bool _actJumpStepped(struct ARMCore* cpu, uint32_t pc) {
 // The generated natives (tools/gen_native.py, specs in tools/gen_specs).
 #include "gs_gen/gs_gen_helpers.inc"
 #include "gs_gen/actor.inc"
+#include "gs_gen/gs2.inc"
 #ifdef GS_GEN_BATTLE
 #include "gs_gen/battle.inc"
 #include "gs_gen/battle20.inc"
 #endif
+
+// La Edad Perdida's hottest interpreted Thumb code (world map field and
+// battle, from an Azahar codeprof of slot 3 walking into a battle): the
+// generated native, entered at its block starts (arm.c marks them for GS2
+// only). Gate 25 (natmask / actab) turns it off for an A/B.
+__attribute__((noinline)) bool gsTryGs2GenJump(struct ARMCore* cpu) {
+	GS_NAT_GATE(25);
+	return gsTryGenGs2(cpu);
+}
 
 // Called (arm.c) at any Thumb PC of the update (ARM_PC 0x0800C2F2-0x0800C918).
 __attribute__((noinline)) bool gsTryActorJump(struct ARMCore* cpu) {

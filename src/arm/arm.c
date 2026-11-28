@@ -283,6 +283,9 @@ extern bool gsTrySlotScanJump(struct ARMCore* cpu);
 extern bool gsTrySlotWalkJump(struct ARMCore* cpu);
 extern bool gsTryActorJump(struct ARMCore* cpu);
 extern bool gsTryVisJump(struct ARMCore* cpu);
+// La Edad Perdida's generated native (gs_particles.c gsTryGs2GenJump).
+#include "../gba/gs_gen/gs2_hooks.inc"
+extern bool gsTryGs2GenJump(struct ARMCore* cpu);
 #ifdef GS_GEN_BATTLE
 // The generated battle natives: measured slower on the Old 3DS (icache,
 // 2026-11-27/28); only for experiments (define GS_GEN_BATTLE, regenerate
@@ -682,6 +685,9 @@ void ARMRunLoop(struct ARMCore* cpu) {
 				GS_GEN_BATTLE_CALL()
 				GS_GEN_BATTLE20_CALL()
 #endif
+				if (GS_HT_CALL(GS_HT_PART, gsTryGs2GenJump)) {
+					continue;
+				}
 			}
 			}
 			// The Thumb recompiler (gs_jit.c), for cartridge code no hook takes.
@@ -925,6 +931,8 @@ void gsHooksSetGame(bool goldenSun, bool gs2) {
 		_gsArmHookMark(0x03000F24u, 0x03000F24u + 35 * 4u);
 		_gsArmHookMark(0x03000FD4u, 0x03000FD4u + 27 * 4u);
 		_gsArmHookMark(0x03001050u, 0x03001050u + 19 * 4u);
+		// The generated native's block starts (gs_gen/gs2_hooks.inc).
+		GS_GEN_GS2_MARKS();
 		// The battle reward tally's stores (gsRewardPc), Spain and Reloaded 2.
 		gsRewardPc[0] = 0x081283B8u;
 		gsRewardPc[1] = 0x08128412u;

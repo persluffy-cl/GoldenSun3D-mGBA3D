@@ -968,6 +968,9 @@ static void gsDumpDetRun(void) {
 		extern unsigned gsActorEntries, gsActorSteps, gsVisEntries, gsVisSteps;
 		fprintf(f, "  actor native (session): entries=%u steps=%u vis entries=%u steps=%u\n",
 		        gsActorEntries, gsActorSteps, gsVisEntries, gsVisSteps);
+		// La Edad Perdida's generated native (gs_gen/gs2.inc).
+		extern unsigned gsGenGs2Entries, gsGenGs2Steps;
+		fprintf(f, "  gs2 gen native (session): entries=%u steps=%u\n", gsGenGs2Entries, gsGenGs2Steps);
 	}
 #endif
 	fclose(f);
