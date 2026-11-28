@@ -622,6 +622,28 @@ static bool gsXferButton = false;
 #define GS_XFER_REVEAL_FRAMES 60
 #define GS_XFER_BUTTON_Y 168
 
+// Random battles (config gsEncounters: 0 on, 1 off), switched from the menu
+// or by touching the label at the bottom right of the bottom screen in the
+// field. The field's encounter step adds each step's amount to a counter and
+// starts a battle once it reaches a threshold; the battle start clears it
+// (GSRecomp's notes). Off keeps that counter at 0 every frame, so random
+// battles never come; story battles don't use it. The counter is at EWRAM
+// 0x02000478 in Golden Sun and Reloaded, 0x02000498 in La Edad Perdida and
+// Reloaded 2 (the same in every region).
+#define GS_ENC_BTN_X 200
+#define GS_ENC_BTN_Y 210
+#define GS_ENC_BTN_W 120
+#define GS_ENC_BTN_H 30
+static uint32_t gsEncCounter = 0; // EWRAM offset; 0 when not a Golden Sun game
+static bool gsEncOff = false;
+static bool gsEncButton = false; // shown this frame (field or world map)
+
+// For gs-minimap.c: a touch on the label isn't a minimap zoom.
+bool gsEncButtonContains(int x, int y) {
+	return gsEncButton && x >= GS_ENC_BTN_X && x < GS_ENC_BTN_X + GS_ENC_BTN_W &&
+	    y >= GS_ENC_BTN_Y && y < GS_ENC_BTN_Y + GS_ENC_BTN_H;
+}
+
 static void _gsXferSetup(const char* code, size_t romSize) {
 	gsXferRole = GS_XFER_NONE;
 	gsXferStable = 0;
@@ -1182,6 +1204,9 @@ static void _gameLoaded(struct mGUIRunner* runner) {
 	int minimap = 1;
 	mCoreConfigGetIntValue(&runner->config, "gsMinimap", &minimap);
 	gsMinimapEnabled = minimap;
+	int encOff = 0;
+	mCoreConfigGetIntValue(&runner->config, "gsEncounters", &encOff);
+	gsEncOff = encOff == 1;
 	int minimapSprites = 1;
 	mCoreConfigGetIntValue(&runner->config, "gsMinimapSprites", &minimapSprites);
 	gsMinimapGameLoaded(runner->core, minimapSprites);
@@ -1206,12 +1231,14 @@ static void _gameLoaded(struct mGUIRunner* runner) {
 			gsDialogBlendStyle = dialogStyle == 3 ? 0x07F0 : 0;
 		}
 		_gsXferSetup(info.code, gba->memory.romSize);
+		gsEncCounter = gsIsGoldenSun ? 0x478 : 0;
 		gsUiGame.on = gsIsGoldenSun;
 		gsUiGame.menu = 0x30172;
 		gsUiGame.phase = 0x30003;
 		gsUiGame.mapId = 0x408;
 		gsUiGame.mapCnt = 0x0682;
 		if (gsRomIsGs2(info.code, gba->memory.romSize)) {
+			gsEncCounter = 0x498;
 			gsUiGame.on = true;
 			gsUiGame.menu = 0x30F02;
 			gsUiGame.phase = 0x30003; // the same as Golden Sun's (2 commands, 1 actions)
@@ -1222,6 +1249,7 @@ static void _gameLoaded(struct mGUIRunner* runner) {
 		}
 	} else {
 		_gsXferSetup("\0\0\0", 0);
+		gsEncCounter = 0;
 	}
 	gsFrameReq.dialogHide = 0;
 	gsFrameReq.dialogBlend = 0;
@@ -1780,9 +1808,43 @@ static bool _gsTitleLift(mColor* frame, uint16_t* spriteRows) {
 	return true;
 }
 
+// Every frame: the random battles label (shown in the field and on the world
+// map: past the start menu, map 1, and not in battle, mode 1), its touch,
+// and with battles off the counter kept at 0.
+static void _gsEncUpdate(struct mGUIRunner* runner) {
+	gsEncButton = false;
+	if (!gsEncCounter || !gsUiGame.on) {
+		return;
+	}
+	struct GBA* gba = runner->core->board;
+	uint8_t* ew = (uint8_t*) gba->memory.wram;
+	uint16_t mapId = ew[gsUiGame.mapId] | (ew[gsUiGame.mapId + 1] << 8);
+	if ((gba->memory.io[0] & 7) == 1 || mapId < 2) {
+		return;
+	}
+	gsEncButton = screenMode >= SM_PA_TOP;
+	// The touch's start (input is scanned more than once a frame).
+	static bool touching = false;
+	bool touched = (hidKeysHeld() & KEY_TOUCH) && !touching;
+	touching = hidKeysHeld() & KEY_TOUCH;
+	if (touched) {
+		touchPosition touch;
+		hidTouchRead(&touch);
+		if (gsEncButtonContains(touch.px, touch.py)) {
+			gsEncOff = !gsEncOff;
+			mCoreConfigSetIntValue(&runner->config, "gsEncounters", gsEncOff ? 1 : 0);
+			mCoreConfigSave(&runner->config);
+		}
+	}
+	if (gsEncOff) {
+		memset(ew + gsEncCounter, 0, 4);
+	}
+}
+
 static void _prepareForFrame(struct mGUIRunner* runner) {
 	_gsLeaderUpdate(runner);
 	_gsXferUpdate(runner);
+	_gsEncUpdate(runner);
 	gsTopFrozen = false;
 	activeOutputTexture ^= 1;
 	if (gsUiGame.on && (gsUiFieldStyle || gsUiBattleStyle)) {
@@ -2094,6 +2156,40 @@ static void _drawFrame(struct mGUIRunner* runner, bool faded) {
 			}
 		}
 	}
+	// With sdmc:/3ds/mgba/encwatch.on: every 30th frame, up to 400, the frame
+	// number, DISPCNT, EWRAM and IWRAM appended to encwatch.bin, to find the
+	// random encounter counter (it moves with the player's steps and resets
+	// when a battle starts, DISPCNT mode 1).
+	{
+		static bool encChecked, encOn;
+		static FILE* encFile;
+		static int encFrames, encDumps;
+		static uint32_t encFrame;
+		if (!encChecked) {
+			encChecked = true;
+			FILE* on = fopen("sdmc:/3ds/mgba/encwatch.on", "r");
+			encOn = on != NULL;
+			if (on) {
+				fclose(on);
+				encFile = fopen("sdmc:/3ds/mgba/encwatch.bin", "wb");
+			}
+		}
+		++encFrame;
+		if (encOn && encFile && encDumps < 400 && ++encFrames >= 30) {
+			encFrames = 0;
+			++encDumps;
+			struct GBA* gba = runner->core->board;
+			uint32_t head[2] = { encFrame, gba->memory.io[0] };
+			fwrite(head, 4, 2, encFile);
+			fwrite(gba->memory.wram, 1, GBA_SIZE_EWRAM, encFile);
+			fwrite(gba->memory.iwram, 1, GBA_SIZE_IWRAM, encFile);
+			fflush(encFile);
+			if (encDumps == 400) {
+				fclose(encFile);
+				encFile = NULL;
+			}
+		}
+	}
 #endif
 
 	// Now wait for the main frame transfer kicked off above to finish, since
@@ -2215,6 +2311,24 @@ static void _drawFrame(struct mGUIRunner* runner, bool faded) {
 			GUIFontPrint(runner->params.font, 161, y + 1, GUI_ALIGN_HCENTER, 0xFF000000, lines[i]);
 			GUIFontPrint(runner->params.font, 160, y, GUI_ALIGN_HCENTER, 0xFFFFFFFF, lines[i]);
 		}
+		ctrFlushBatch();
+	}
+	// The random battles switch (gsEncButton): green ON, red OFF, outlined
+	// so it reads over the minimap.
+	if (gsEncButton && !faded) {
+		C3D_FrameDrawOn(bottomScreen);
+		ctrSetViewportSize(320, 240, true);
+		const char* label = gsEncOff ? "Batallas: OFF" : "Batallas: ON";
+		int x = GS_ENC_BTN_X + GS_ENC_BTN_W - 6, y = GS_ENC_BTN_Y + 22;
+		int dx, dy;
+		for (dy = -1; dy <= 1; ++dy) {
+			for (dx = -1; dx <= 1; ++dx) {
+				if (dx || dy) {
+					GUIFontPrint(runner->params.font, x + dx, y + dy, GUI_ALIGN_RIGHT, 0xFF000000, label);
+				}
+			}
+		}
+		GUIFontPrint(runner->params.font, x, y, GUI_ALIGN_RIGHT, gsEncOff ? 0xFF5050FF : 0xFF50FF50, label);
 		ctrFlushBatch();
 	}
 }
@@ -3287,6 +3401,17 @@ int main(int argc, char* argv[]) {
 				.nStates = 2
 			},
 			{
+				.title = "Random battles",
+				.data = GUI_V_S("gsEncounters"),
+				.submenu = 0,
+				.state = 0,
+				.validStates = (const char*[]) {
+					"On",
+					"Off",
+				},
+				.nStates = 2
+			},
+			{
 				.title = "Field leader",
 				.data = GUI_V_S("gsLeaderSprite"),
 				.submenu = 0,
@@ -3336,9 +3461,9 @@ int main(int argc, char* argv[]) {
 			}
 		},
 #ifdef M_CORE_GBA
-		.nConfigExtra = 15,
+		.nConfigExtra = 16,
 #else
-		.nConfigExtra = 14,
+		.nConfigExtra = 15,
 #endif
 		.setup = _setup,
 		.teardown = NULL,

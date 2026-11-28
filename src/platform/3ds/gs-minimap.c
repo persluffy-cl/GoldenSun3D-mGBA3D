@@ -1780,7 +1780,13 @@ static void _minimapDraw(struct mCore* core, C3D_RenderTarget* target) {
 	static bool touching;
 	bool touch = hidKeysHeld() & KEY_TOUCH;
 	if (touch && !touching) {
-		mmZoom = !mmZoom;
+		// Not on the random battles label (main.c).
+		extern bool gsEncButtonContains(int x, int y);
+		touchPosition pos;
+		hidTouchRead(&pos);
+		if (!gsEncButtonContains(pos.px, pos.py)) {
+			mmZoom = !mmZoom;
+		}
 	}
 	touching = touch;
 

@@ -38,6 +38,7 @@
   |:-:|:-:|
   | ![Menú de título de GS1 con el sello 3D y el botón "Toca aquí para transferir a Golden Sun 2 (Enviar)"](screenshots/gs1-title-menu-transfer.gif) | ![Menú de título de La Edad Perdida con el sello 3D](screenshots/gs2-title-menu-3d.gif) |
   | *El menú de título, con el "3D" en lugar del TM* | *También con su "3D"* |
+- **Batallas aleatorias ON/OFF:** en el campo y en el mapa del mundo, abajo a la derecha de la pantalla inferior aparece **"Batallas: ON"** (verde) u **"OFF"** (rojo). Tócalo para cambiarlo; queda guardado. Con OFF no salen batallas aleatorias; las de la historia y los jefes siguen. También está en *Configure* → *Random battles*. Funciona en GS1, La Edad Perdida, Reloaded y Reloaded 2.
 - **Audio lento para Old 3DS:** cuando el juego no llega a velocidad completa, el audio puede ir con pausas, ralentizado o estirado.
 - Natives (código nativo escrito para las partes más pesadas del juego) que hacen correr **GS1 a velocidad completa en New 3DS**.
 
@@ -87,6 +88,7 @@ En los menús: **A** elige, **B** vuelve.
 | Battle windows on bottom | Off / Menus (messages on top) / Menus and messages | Qué ventanas de batalla pasan abajo. |
 | Battle effects in 3D | Off / Floating effects | Efectos de batalla flotando en 3D. |
 | Battle letterbox | Original / Full background | Fondo de batalla con o sin franjas. |
+| Random battles | On / Off | Batallas aleatorias; también con el botón táctil "Batallas" de la pantalla inferior. |
 | Field leader | Isaac / First in party / First, Isaac on stairs | Personaje que camina (ver arriba). |
 | Auto frameskip | Off / When slow | Salta cuadros cuando el juego va lento. |
 | Slow audio | Gaps / Slowed down / Stretched | Cómo suena cuando no llega a velocidad completa (recomendado: *Gaps*). |
@@ -167,6 +169,7 @@ El generador de natives (`tools/gs3d/gen_native.py`) traduce funciones Thumb del
 
 - **mGBA:** creado por **Vicki Pfau (endrift)** y sus colaboradores. Este proyecto es un fork de mGBA y mantiene su licencia, la **Mozilla Public License 2.0** (ver [LICENSE](LICENSE)). El README original de mGBA está en [README.mgba.md](README.mgba.md).
 - **Golden Sun** y **Golden Sun: La Edad Perdida:** © 2001–2002 **Nintendo / Camelot Software Planning**. Gracias por estos juegos.
+- **GSRecomp:** sus notas sobre el contador de batallas aleatorias de Golden Sun y La Edad Perdida sirvieron para el interruptor de batallas.
 - **Golden Sun Reloaded y Reloaded 2:** hacks de **Caledor**, versiones más difíciles de Golden Sun y La Edad Perdida, junto a la comunidad [Golden Sun Hacking](http://forum.goldensunhacking.net/). Gracias por mantener vivo Golden Sun.
 - **devkitPro, libctru y citro3d:** las herramientas con las que se compila para 3DS.
 - **mGBA 3D / Golden Sun 3D:** [persluffy-cl](https://github.com/persluffy-cl).
@@ -192,6 +195,7 @@ Proyecto de fans, **sin fines de lucro y no afiliado a Nintendo, Camelot ni a lo
 - floating battle effects and full-screen battle backgrounds;
 - **walk as another character:** the field sprite can be the first party member instead of Isaac (GS1) or Felix (The Lost Age). Reorder the party in the game's menu to choose. *Limitation:* animations that only exist for the hero (stairs, ladders, some scenes) have no equivalent, so Isaac shows up again there;
 - automatic Gold password transfer from GS1 to The Lost Age (also Reloaded → Reloaded 2). In GS1, touch the bottom-screen button on the title menu to open the hidden Send option and show the **Gold** password: it is copied to the SD. In The Lost Age, at the password transfer choose **Gold**, leave the password **empty** and press **Accept**: the saved password is used;
+- **random battles on/off:** touch the "Batallas: ON/OFF" label at the bottom right of the bottom screen in the field (or *Configure* → *Random battles*). Story battles and bosses still happen;
 - a slow-audio mode for the Old 3DS;
 - natives (native code for the game's heaviest routines) that run **GS1 at full speed on the New 3DS**.
 
