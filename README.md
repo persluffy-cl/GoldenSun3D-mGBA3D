@@ -8,6 +8,8 @@
 |:-:|:-:|
 | ![Título de Golden Sun en 3D](screenshots/gs1-title-3d.gif) | ![Título de La Edad Perdida en 3D](screenshots/gs2-title-3d.gif) |
 | ![Pueblo con el diálogo en la pantalla inferior](screenshots/gs1-town-3d.gif) | ![Batalla con el menú en la pantalla inferior](screenshots/gs1-battle-3d.gif) |
+| ![Santuario con el minimapa abajo, caminando con Garet](screenshots/gs1-field-minimap-3d.gif) | ![Batalla contra un jefe, con el estado del grupo y el menú abajo](screenshots/gs1-boss-battle-3d.gif) |
+| *Minimapa abajo, y caminando con **Garet** en vez de Hans* | *Batalla contra un jefe: estado del grupo y menú abajo* |
 
 *Las capturas alternan la imagen del ojo izquierdo y la del derecho: así se ve la profundidad sin lentes.*
 
@@ -28,6 +30,8 @@
 - **Batallas:** efectos de batalla flotando en 3D y opción de fondo de batalla completo, sin franjas.
 - **Cambiar el personaje con el que caminas:** en vez de Hans (Isaac) en GS1 o Félix en La Edad Perdida, el personaje del campo puede ser **el primero del grupo**. Cambias el orden del grupo en el menú del juego y el que quede primero es el que camina. *Limitación:* algunas animaciones que solo existen para el protagonista no tienen equivalente, así que en escaleras, escalas y algunas escenas **vuelve a aparecer Hans** (o se ve al personaje de espaldas). Con la opción "First, Isaac on stairs" es Hans quien aparece en esos momentos.
 - **Password de transferencia automático (GS1 → La Edad Perdida):** el password de oro de GS1 se guarda en la SD y La Edad Perdida lo escribe sola. En la pantalla de título de GS1, un botón táctil en la pantalla inferior abre la opción de enviar, que normalmente se esconde detrás de Izquierda + R + B. Funciona con los originales y con Reloaded → Reloaded 2.
+
+  ![Menú de título de GS1 con el botón "Toca aquí para transferir a Golden Sun 2 (Enviar)"](screenshots/gs1-title-menu-transfer.gif)
 - **Audio lento para Old 3DS:** cuando el juego no llega a velocidad completa, el audio puede ir con pausas, ralentizado o estirado.
 - Natives (código nativo escrito para las partes más pesadas del juego) que hacen correr **GS1 a velocidad completa en New 3DS**.
 
@@ -57,6 +61,11 @@
 En los menús: **A** elige, **B** vuelve.
 
 **Opciones:** menú de pausa (**X**) → **Configure**. Los nombres están en inglés:
+
+| Configure (opciones de mGBA) | Configure (opciones de Golden Sun) |
+|:-:|:-:|
+| ![Menú Configure, primera parte](screenshots/menu-configure-1.gif) | ![Menú Configure, opciones de Golden Sun](screenshots/menu-configure-2.gif) |
+| *Capturas de una Old 3DS* | |
 
 | Opción | Valores | Para qué |
 |---|---|---|
@@ -183,6 +192,7 @@ Proyecto de fans, **sin fines de lucro y no afiliado a Nintendo, Camelot ni a lo
 **Golden Sun Reloaded:** *Golden Sun Reloaded* and *Reloaded 2* are fan-made hacks by **Caledor** of GS1 and The Lost Age: harder versions with reworked battles and mechanics and gameplay improvements. Golden Sun 3D supports them with the same features; they show up as the *Difícil (Reloaded)* difficulty. Get the patch from its official source and apply it to your own ROM. All credit for the hacks goes to Caledor.
 
 **How to use:**
+- Screenshots above: the field with the minimap below while walking as **Garet**, a boss battle, the title-screen transfer button and the *Configure* menu.
 - The file browser groups your Golden Sun ROMs under one **"Golden Sun"** entry. Pick the difficulty (*Normal* = originals, *Difícil* = Reloaded) if you have both, then GS1 or GS2. See the screenshots above.
 - **In game:** **X** opens the pause menu (states, screenshot, cheats, *Configure*, reset, exit); **Y** changes the screen mode; the C-Stick (New 3DS) sets brightness; the 3D slider sets depth.
 - **Options:** pause menu → **Configure**. The table above lists them all.
