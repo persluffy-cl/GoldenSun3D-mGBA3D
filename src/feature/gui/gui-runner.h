@@ -99,6 +99,10 @@ struct mGUIRunner {
 void mGUIInit(struct mGUIRunner*, const char* port);
 void mGUIDeinit(struct mGUIRunner*);
 void mGUILoadInputMaps(struct mGUIRunner* runner);
+// Keys the frontend presses for the player this frame (set from
+// prepareForFrame), on top of the real ones.
+extern uint32_t mGUIExtraKeys;
+
 void mGUIRun(struct mGUIRunner*, const char* path);
 void mGUIRunloop(struct mGUIRunner*);
 

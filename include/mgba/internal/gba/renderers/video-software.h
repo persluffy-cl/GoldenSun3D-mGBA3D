@@ -16,6 +16,10 @@ CXX_GUARD_START
 #include <mgba/internal/gba/renderers/common.h>
 #include <mgba/internal/gba/video.h>
 
+enum {
+	GBA_VIDEO_WIDE_MARGIN = 120,
+};
+
 struct GBAVideoSoftwareBackground {
 	unsigned index;
 	int enabled;
@@ -89,9 +93,10 @@ struct GBAVideoSoftwareRenderer {
 
 	GBARegisterDISPCNT dispcnt;
 
-	uint32_t row[GBA_VIDEO_HORIZONTAL_PIXELS];
+	uint32_t row[GBA_VIDEO_HORIZONTAL_PIXELS + GBA_VIDEO_WIDE_MARGIN];
 	uint32_t spriteLayer[GBA_VIDEO_HORIZONTAL_PIXELS];
 	int32_t spriteCyclesRemaining;
+	bool wideView;
 
 	// BLDCNT
 	unsigned target1Obj;
@@ -154,6 +159,70 @@ struct GBAVideoSoftwareRenderer {
 };
 
 void GBAVideoSoftwareRendererCreate(struct GBAVideoSoftwareRenderer* renderer);
+
+#ifdef __3DS__
+// What the 3DS frontend asks of the next frame's rendering (main thread).
+// Taken at the frame's line 0 by the emulation thread and sent down the
+// video proxy's queue as writes to unused registers (GS_LATCH_REG on,
+// gsFrameLatchEncode), so with threaded video, a frame behind, every frame
+// is still rendered with its own settings and the game RAM read then.
+struct GsFrameReq {
+	bool split;
+	bool withBg1;
+	bool needWindow;
+	bool objsByWindow;
+	bool mapScreen;
+	bool battleAll;
+	bool strip;
+	uint8_t layout;
+	int fieldMode;
+	uint16_t dialogHide;
+	uint16_t dialogBlend;
+	const uint8_t* gameRam;
+	// The game's EWRAM offsets (Golden Sun's or La Edad Perdida's): the field
+	// menu flag, the battle phase (0: not known) and the map ID.
+	uint32_t menuOff;
+	uint32_t phaseOff;
+	uint32_t mapIdOff;
+};
+extern struct GsFrameReq gsFrameReq;
+#define GS_LATCH_REG 0x58
+void gsFrameLatchEncode(uint16_t regs[4]);
+
+// A finished frame for the frontend to show: the renderer copies its
+// working buffers into one of two of these at each frame's end (render
+// thread), so it can go on with the next frame while one is on screen.
+// The frontend allocates them (linear memory, transfer sources).
+struct GsDisplaySlot {
+	mColor* frame;
+	uint16_t* spriteRows;
+	bool spriteRowUsed[160];
+	uint16_t* uiRows;
+	bool uiRowUsed[160];
+	// The frame was rendered with its sprites split out (stereo), and with
+	// the UI split.
+	bool strip;
+	bool uiSplitFrame;
+	// Perf builds: the render thread's busy time on the frame (its lines and
+	// this copy), the copy alone, and line 0 to the copy's end.
+	float busyMs;
+	float copyMs;
+	float wallMs;
+	// ... and per part of the lines (video-software.c GS_RP_*), lines drawn.
+	float partMs[10];
+	uint16_t lines;
+	uint16_t mixLines;
+};
+extern struct GsDisplaySlot gsDisplay[2];
+// Frames finished so far; the latest is in gsDisplay[gsFramesRendered & 1].
+extern volatile uint32_t gsFramesRendered;
+// The last frame (gsFramesRendered numbering) whose UI rows changed: the
+// frontend uploads the UI texture when it's past the frame it last
+// uploaded. (A flag set here and cleared there lost changes on the console:
+// a frame published between the frontend picking its slot and clearing the
+// flag never got uploaded.)
+extern volatile uint32_t gsUiChangedFrame;
+#endif
 
 CXX_GUARD_START
 

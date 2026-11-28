@@ -391,6 +391,10 @@ static void _GBACoreLoadConfig(struct mCore* core, const struct mCoreConfig* con
 
 #ifndef DISABLE_THREADING
 	mCoreConfigCopyValue(&core->config, config, "threadedVideo");
+	// Read from core->config when the reset makes the proxy renderer: without
+	// it every game started in strict sync (-1, a wait for the render thread
+	// each frame) until a pause reloaded the option.
+	mCoreConfigCopyValue(&core->config, config, "threadedVideo.flushScanline");
 #endif
 	mCoreConfigCopyValue(&core->config, config, "hwaccelVideo");
 	mCoreConfigCopyValue(&core->config, config, "videoScale");
@@ -490,6 +494,11 @@ static void _GBACoreReloadConfigOption(struct mCore* core, const char* option, c
 		gbacore->proxyRenderer.flushScanline = flushScanline;
 	}
 #endif
+	if (strcmp("wideView", option) == 0) {
+		bool value = false;
+		mCoreConfigGetBoolValue(config, "wideView", &value);
+		gbacore->renderer.wideView = value;
+	}
 }
 
 static void _GBACoreSetOverride(struct mCore* core, const void* override) {
@@ -515,7 +524,10 @@ static void _GBACoreCurrentVideoSize(const struct mCore* core, unsigned* width, 
 	UNUSED(core);
 #endif
 
-	*width = GBA_VIDEO_HORIZONTAL_PIXELS * scale;
+	const struct GBACore* gbacoreView = (const struct GBACore*) core;
+	unsigned extraWidth = gbacoreView->renderer.wideView ? GBA_VIDEO_WIDE_MARGIN : 0;
+
+	*width = (GBA_VIDEO_HORIZONTAL_PIXELS + extraWidth) * scale;
 	*height = GBA_VIDEO_VERTICAL_PIXELS * scale;
 }
 

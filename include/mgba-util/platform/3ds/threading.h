@@ -18,6 +18,10 @@ typedef ThreadFunc ThreadEntry;
 typedef LightLock Mutex;
 typedef CondVar Condition;
 
+// Core for ThreadCreate when core 2 doesn't exist (Old 3DS); -1 none. Set by
+// the frontend once it has raised the app's share of core 1.
+extern int ctrThreadFallbackCore;
+
 static inline int MutexInit(Mutex* mutex) {
 	LightLock_Init(mutex);
 	return 0;
@@ -71,6 +75,10 @@ static inline int ThreadCreate(Thread* thread, ThreadEntry entry, void* context)
 		return 1;
 	}
 	*thread = threadCreate(entry, context, 0x8000, 0x18, 2, false);
+	if (!*thread && ctrThreadFallbackCore >= 0) {
+		// Old 3DS: no core 2; the system core, if the frontend allowed it.
+		*thread = threadCreate(entry, context, 0x8000, 0x18, ctrThreadFallbackCore, false);
+	}
 	return !*thread;
 }
 

@@ -7,6 +7,103 @@
 
 #include <mgba/internal/gba/gba.h>
 
+// Golden Sun dialog style (3DS menu option): bit n set = BG0 palette 15
+// index n (its window palette) drawn transparent, e.g. 0x07F0 = the fill
+// and its inner bevel (4-10), leaving the border; the text is sprites.
+// Bits in gsDialogBlendMask are left out the same way but remembered per
+// pixel, and mixed over whatever ends up below once the line is done
+// (gsDialogBlendRow: the layers below are drawn after BG0). 0 = off; only
+// tiles using that palette pay for it.
+uint16_t gsDialogHideMask = 0;
+uint16_t gsDialogBlendMask = 0;
+static uint8_t gsDialogFill[GBA_VIDEO_HORIZONTAL_PIXELS];
+static bool gsDialogFillUsed = false;
+
+static inline uint32_t _gsDialogFilter(uint32_t tileData, uint16_t mask) {
+	uint32_t out = tileData;
+	int i;
+	for (i = 0; i < 32; i += 4) {
+		if ((mask >> ((tileData >> i) & 0xF)) & 1) {
+			out &= ~(0xFu << i);
+		}
+	}
+	return out;
+}
+
+// Nibble i of tileData is the pixel at x0 + i. Pixels already written when
+// BG0 is drawn are priority-0 sprites (the text), in front of the window:
+// those stay as they are.
+static inline void _gsDialogMark(uint32_t tileData, const uint32_t* pixel, int x0) {
+	int i;
+	for (i = 0; i < 8 && x0 + i < GBA_VIDEO_HORIZONTAL_PIXELS; ++i) {
+		int n = (tileData >> (i * 4)) & 0xF;
+		if (((gsDialogBlendMask >> n) & 1) && (pixel[i] & FLAG_UNWRITTEN) == FLAG_UNWRITTEN) {
+			gsDialogFill[x0 + i] = n;
+			gsDialogFillUsed = true;
+		}
+	}
+}
+
+void gsDialogBlendRow(struct GBAVideoSoftwareRenderer* renderer) {
+	if (!gsDialogFillUsed) {
+		return;
+	}
+	gsDialogFillUsed = false;
+	int x;
+	for (x = 0; x < GBA_VIDEO_HORIZONTAL_PIXELS; ++x) {
+		int n = gsDialogFill[x];
+		if (!n) {
+			continue;
+		}
+		gsDialogFill[x] = 0;
+		uint32_t px = renderer->row[x];
+		unsigned mixed = mColorMix5Bit(8, renderer->normalPalette[0xF0 | n], 8, px & 0xFFFF);
+		renderer->row[x] = (px & 0xFFFF0000) | mixed;
+	}
+}
+
+// Windows on the bottom screen (video-software.c): which BG0 tiles are drawn,
+// 0 all, 1 only the windows' (palette 15), 2 all but those. Decided per
+// tile, so a window the game draws in the middle of a frame never shows up
+// on the top screen, and a Psynergy effect on BG0 never goes down.
+// A tile is a window's when it's in palette 15, or its 32x32 map cell is in
+// gsBg0UiMask (window contents in other palettes: numbers, bars; filled
+// once a frame by video-software.c), or gsBg0AllUi (a menu is up).
+int gsBg0PalSel = 0;
+uint8_t gsBg0UiMask[32 * 32];
+bool gsBg0AllUi = false;
+
+static inline bool _gsBg0TileIsUi(uint16_t mapData, int mx, int my) {
+	return gsBg0AllUi || GBA_TEXT_MAP_PALETTE(mapData) == 15 || gsBg0UiMask[((my & 31) << 5) | (mx & 31)];
+}
+
+// MX: the tile's x in the map (in 8-pixel units).
+#define GS_BG0_SELECT_AT(MX) \
+	if (UNLIKELY(gsBg0PalSel) && background->index == 0 && \
+	    _gsBg0TileIsUi(mapData, (MX), inY >> 3) != (gsBg0PalSel == 1)) { \
+		tileData = 0; \
+	}
+
+#define GS_BG0_SELECT GS_BG0_SELECT_AT(localX >> 3)
+
+// Partial tiles at the screen edges only hide (no per-pixel position here).
+#define GS_DIALOG_FILTER \
+	GS_BG0_SELECT \
+	if (UNLIKELY(gsDialogHideMask) && background->index == 0 && GBA_TEXT_MAP_PALETTE(mapData) == 15) { \
+		tileData = _gsDialogFilter(tileData, gsDialogHideMask); \
+	}
+
+// In the full-tile loop localX has already moved past the tile.
+#define GS_DIALOG_FILTER_TILE \
+	GS_BG0_SELECT_AT((localX - 8) >> 3) \
+	if (UNLIKELY(gsDialogHideMask | gsDialogBlendMask) && background->index == 0 && \
+	    GBA_TEXT_MAP_PALETTE(mapData) == 15) { \
+		if (gsDialogBlendMask) { \
+			_gsDialogMark(tileData, pixel, pixel - renderer->row); \
+		} \
+		tileData = _gsDialogFilter(tileData, gsDialogHideMask | gsDialogBlendMask); \
+	}
+
 #define BACKGROUND_TEXT_SELECT_CHARACTER \
 	xBase = localX & 0xF8; \
 	if (background->size & 1) { \
@@ -19,6 +116,7 @@
 	paletteData = GBA_TEXT_MAP_PALETTE(mapData) << 4; \
 	charBase = (background->charBase + (GBA_TEXT_MAP_TILE(mapData) << 5)) + (localY << 2); \
 	LOAD_32(tileData, charBase, vram); \
+	GS_DIALOG_FILTER \
 	if (!GBA_TEXT_MAP_HFLIP(mapData)) { \
 		tileData >>= 4 * mod8; \
 		for (; outX < end; ++outX, ++pixel) { \
@@ -34,6 +132,7 @@
 #define DRAW_BACKGROUND_MODE_0_TILE_PREFIX_16(BLEND, OBJWIN) \
 	charBase = (background->charBase + (GBA_TEXT_MAP_TILE(mapData) << 5)) + (localY << 2); \
 	LOAD_32(tileData, charBase, vram); \
+	GS_DIALOG_FILTER \
 	paletteData = GBA_TEXT_MAP_PALETTE(mapData) << 4; \
 	pixel = &renderer->row[outX]; \
 	if (!GBA_TEXT_MAP_HFLIP(mapData)) { \
@@ -161,6 +260,7 @@
 			LOAD_32BE(tileData, charBase, vram); \
 			tileData = ((tileData & 0xF0F0F0F0) >> 4) | ((tileData & 0x0F0F0F0F) << 4); \
 		} \
+		GS_DIALOG_FILTER_TILE \
 		if (tileData) { \
 			BACKGROUND_DRAW_PIXEL_16(BLEND, OBJWIN, 0); \
 			BACKGROUND_DRAW_PIXEL_16(BLEND, OBJWIN, 1); \

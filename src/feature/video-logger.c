@@ -211,6 +211,11 @@ void mVideoLoggerRendererWriteOAM(struct mVideoLogger* logger, uint32_t address,
 	logger->writeData(logger, &dirty, sizeof(dirty));
 }
 
+#ifdef GS_PERF_LOG
+// 4KB VRAM blocks sent to the render thread (whole session; perf_det.log).
+unsigned gsVramFlushBlocks = 0;
+#endif
+
 static void _flushVRAM(struct mVideoLogger* logger) {
 	size_t i;
 	for (i = 0; i < _roundUp(logger->vramSize, 17); ++i) {
@@ -230,6 +235,9 @@ static void _flushVRAM(struct mVideoLogger* logger) {
 				};
 				logger->writeData(logger, &dirty, sizeof(dirty));
 				logger->writeData(logger, logger->vramBlock(logger, j * 0x1000), 0x1000);
+#ifdef GS_PERF_LOG
+				++gsVramFlushBlocks;
+#endif
 			}
 		}
 	}

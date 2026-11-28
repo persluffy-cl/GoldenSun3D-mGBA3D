@@ -9,6 +9,12 @@
 #include <mgba/internal/gba/gba.h>
 #include <mgba/internal/gba/io.h>
 #include <mgba/internal/gba/renderers/cache-set.h>
+#include <mgba/internal/gba/renderers/video-software.h>
+#if defined(__3DS__) && defined(GS_PERF_LOG)
+#include <3ds.h>
+u64 gsFrameStartTicks = 0;
+u64 gsFrameBusyTicks = 0;
+#endif
 
 static void GBAVideoProxyRendererInit(struct GBAVideoRenderer* renderer);
 static void GBAVideoProxyRendererReset(struct GBAVideoRenderer* renderer);
@@ -243,7 +249,18 @@ static bool _parsePacket(struct mVideoLogger* logger, const struct mVideoLoggerD
 	case DIRTY_SCANLINE:
 		_copyExtraState(proxyRenderer);
 		if (item->address < GBA_VIDEO_VERTICAL_PIXELS) {
+#if defined(__3DS__) && defined(GS_PERF_LOG)
+			// The render thread's time per frame (video-software.c puts it
+			// in the frame's display slot).
+			u64 t0 = svcGetSystemTick();
+			if (!item->address) {
+				gsFrameStartTicks = t0;
+			}
 			proxyRenderer->backend->drawScanline(proxyRenderer->backend, item->address);
+			gsFrameBusyTicks += svcGetSystemTick() - t0;
+#else
+			proxyRenderer->backend->drawScanline(proxyRenderer->backend, item->address);
+#endif
 		}
 		break;
 	case DIRTY_FRAME:
@@ -360,9 +377,34 @@ void GBAVideoProxyRendererWriteOAM(struct GBAVideoRenderer* renderer, uint32_t o
 	mVideoLoggerRendererWriteOAM(proxyRenderer->logger, oam, proxyRenderer->d.oam->raw[oam]);
 }
 
+#ifdef __3DS__
+// Frames sent to the render thread (main thread): with "loose" sync the
+// frontend shows the one before last (gsVideoWaitRendered).
+volatile uint32_t gsFramesEmitted = 0;
+#endif
+
 void GBAVideoProxyRendererDrawScanline(struct GBAVideoRenderer* renderer, int y) {
 	struct GBAVideoProxyRenderer* proxyRenderer = (struct GBAVideoProxyRenderer*) renderer;
+#ifdef __3DS__
+	if (y == 0) {
+		// The frontend's settings for this frame, ahead of its first line.
+		uint16_t regs[4];
+		gsFrameLatchEncode(regs);
+		int i;
+		for (i = 0; i < 4; ++i) {
+			mVideoLoggerRendererWriteVideoRegister(proxyRenderer->logger, GS_LATCH_REG + i * 2, regs[i]);
+			if (!proxyRenderer->logger->block) {
+				proxyRenderer->backend->writeVideoRegister(proxyRenderer->backend, GS_LATCH_REG + i * 2, regs[i]);
+			}
+		}
+	}
+	// Loose sync (0) no longer waits here for the previous frame to be drawn:
+	// the render thread goes on with it while this one runs, and the
+	// frontend waits only for the frame it shows.
+	if (proxyRenderer->flushScanline == y && y != 0) {
+#else
 	if (proxyRenderer->flushScanline == y) {
+#endif
 		mVideoLoggerRendererFlush(proxyRenderer->logger);
 	}
 	if (!proxyRenderer->logger->block) {
@@ -384,6 +426,15 @@ void GBAVideoProxyRendererFinishFrame(struct GBAVideoRenderer* renderer) {
 	if (proxyRenderer->flushScanline < 0) {
 		mVideoLoggerRendererFlush(proxyRenderer->logger);
 	}
+#ifdef __3DS__
+	if (proxyRenderer->logger->block) {
+		++gsFramesEmitted;
+		// Have the frame's end handled now, not at the next frame's line 15.
+		if (proxyRenderer->logger->wake) {
+			proxyRenderer->logger->wake(proxyRenderer->logger, 15);
+		}
+	}
+#endif
 }
 
 static void GBAVideoProxyRendererGetPixels(struct GBAVideoRenderer* renderer, size_t* stride, const void** pixels) {

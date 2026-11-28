@@ -12,6 +12,10 @@
 
 #include <stdlib.h>
 
+const struct GUIFileGroup* GUIFileGroupActive = NULL;
+// The group's entry in a listing: its data, never a VFS type.
+#define GROUP_ENTRY 0x47535052
+
 #define ITERATION_SIZE 5
 #define SCANNING_THRESHOLD_1 50
 #ifdef __3DS__
@@ -58,6 +62,7 @@ static bool _refreshDirectory(struct GUIParams* params, const char* currentPath,
 	*GUIMenuItemListAppend(currentFiles) = (struct GUIMenuItem) { .title = "(Up)" };
 	size_t i = 0;
 	size_t items = 0;
+	bool grouped = false;
 	struct VDirEntry* de;
 	while ((de = dir->listNext(dir))) {
 		++i;
@@ -91,11 +96,17 @@ static bool _refreshDirectory(struct GUIParams* params, const char* currentPath,
 			name = n2;
 		} else if (filterName && !filterName(name)) {
 			continue;
+		} else if (GUIFileGroupActive && GUIFileGroupActive->member(currentPath, name)) {
+			grouped = true;
+			continue;
 		} else {
 			name = strdup(name);
 		}
 		*GUIMenuItemListAppend(currentFiles) = (struct GUIMenuItem) { .title = name, .data = GUI_V_U(de->type(de)) };
 		++items;
+	}
+	if (grouped) {
+		*GUIMenuItemListAppend(currentFiles) = (struct GUIMenuItem) { .title = strdup(GUIFileGroupActive->title), .data = GUI_V_U(GROUP_ENTRY) };
 	}
 	qsort(GUIMenuItemListGetPointer(currentFiles, 1), GUIMenuItemListSize(currentFiles) - 1, sizeof(struct GUIMenuItem), _strpcmp);
 	if (preselect || filterContents) {
@@ -124,6 +135,14 @@ static bool _refreshDirectory(struct GUIParams* params, const char* currentPath,
 				params->drawEnd();
 			}
 			struct GUIMenuItem* testItem = GUIMenuItemListGetPointer(currentFiles, item);
+			if (GUIVariantCompareUInt(testItem->data, GROUP_ENTRY)) {
+				// The last game was one of the group's: the cursor on it.
+				if (preselect && GUIFileGroupActive->member(currentPath, preselect)) {
+					params->fileIndex = item;
+				}
+				++item;
+				continue;
+			}
 			if (!GUIVariantCompareUInt(testItem->data, VFS_FILE)) {
 				++item;
 				continue;
@@ -191,6 +210,13 @@ bool GUISelectFile(struct GUIParams* params, char* outPath, size_t outLen, bool 
 				if (!_refreshDirectory(params, params->currentPath, &menu.items, filterName, filterContents, NULL)) {
 					break;
 				}
+			} else if (GUIVariantCompareUInt(item->data, GROUP_ENTRY)) {
+				if (GUIFileGroupActive->choose(params, params->currentPath, outPath, outLen)) {
+					_cleanFiles(&menu.items);
+					GUIMenuItemListDeinit(&menu.items);
+					return true;
+				}
+				continue;
 			} else {
 				size_t len = strlen(params->currentPath);
 				const char* sep = PATH_SEP;

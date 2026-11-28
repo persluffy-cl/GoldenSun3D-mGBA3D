@@ -78,6 +78,11 @@ static const struct GBACartridgeOverride _overrides[] = {
 
 	// Golden Sun: The Lost Age
 	{ "AGFE", GBA_SAVEDATA_FLASH512, HW_NONE, 0x801353A },
+	// La Edad Perdida (Spain) and Golden Sun Reloaded 2 (built on the Italian
+	// one): the same VBlank-flag wait, 0x2C further on. It was 45% of the
+	// emulated work in town and on the world map (2026-11-13).
+	{ "AGFS", GBA_SAVEDATA_FLASH512, HW_NONE, 0x8013566 },
+	{ "AGFI", GBA_SAVEDATA_FLASH512, HW_NONE, 0x8013566 },
 
 	// Koro Koro Puzzle - Happy Panechu!
 	{ "KHPJ", GBA_SAVEDATA_EEPROM, HW_TILT, GBA_IDLE_LOOP_NONE },

@@ -1,0 +1,13 @@
+{
+ "name": "Actor",
+ "comment": "The world map actor update (gsTryActorJump's labels): the generator checked against the hand-written native.",
+ "out": "../../../src/gba/gs_gen/actor.inc",
+ "cover_from": {
+  "file": "../../../src/gba/gs_particles.c",
+  "func": "gsTryActorJump"
+ },
+ "counters": [
+  "gsActorEntries",
+  "gsActorSteps"
+ ]
+}

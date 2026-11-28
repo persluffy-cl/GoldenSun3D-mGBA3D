@@ -10,6 +10,20 @@
 
 #ifndef DISABLE_THREADING
 
+#if defined(__3DS__) && (defined(GS_DIAGNOSTICS) || defined(GS_PERF_LOG))
+#include <3ds.h>
+// Per-frame accumulators, read and reset by gsHistoryPush (gui-runner.c):
+// time the emulation thread spent blocked on the render thread, and time the
+// render thread spent actually rendering.
+float gsProxyWaitMs = 0;
+float gsProxyRenderMs = 0;
+#define GS_PROXY_T0() u64 _gsT0 = svcGetSystemTick()
+#define GS_PROXY_ADD(acc) acc += (float) ((svcGetSystemTick() - _gsT0) / CPU_TICKS_PER_MSEC)
+#else
+#define GS_PROXY_T0()
+#define GS_PROXY_ADD(acc)
+#endif
+
 static void mVideoThreadProxyInit(struct mVideoLogger* logger);
 static void mVideoThreadProxyReset(struct mVideoLogger* logger);
 static void mVideoThreadProxyDeinit(struct mVideoLogger* logger);
@@ -42,12 +56,59 @@ void mVideoThreadProxyCreate(struct mVideoThreadProxy* renderer) {
 	renderer->d.postEvent = _postEvent;
 }
 
+#ifdef __3DS__
+static struct mVideoThreadProxy* gsProxy = NULL;
+
+// Frontend (3DS, main thread): returns once the render thread has finished
+// `target` frames (gsFramesRendered, video-software.c), or has nothing left
+// to do (a reset or state load can leave the counts apart).
+void gsVideoWaitRendered(uint32_t target) {
+	extern volatile uint32_t gsFramesRendered;
+	struct mVideoThreadProxy* proxyRenderer = gsProxy;
+	if (!proxyRenderer || (int32_t) (gsFramesRendered - target) >= 0) {
+		return;
+	}
+	GS_PROXY_T0();
+	MutexLock(&proxyRenderer->mutex);
+	while ((int32_t) (gsFramesRendered - target) < 0) {
+		if (proxyRenderer->threadState == PROXY_THREAD_STOPPED ||
+		    (proxyRenderer->threadState == PROXY_THREAD_IDLE && !RingFIFOSize(&proxyRenderer->dirtyQueue))) {
+			break;
+		}
+		ConditionWake(&proxyRenderer->toThreadCond);
+		ConditionWait(&proxyRenderer->fromThreadCond, &proxyRenderer->mutex);
+	}
+	MutexUnlock(&proxyRenderer->mutex);
+	GS_PROXY_ADD(gsProxyWaitMs);
+}
+
+// Render thread, at each frame's end (video-software.c): tell a frontend
+// waiting in gsVideoWaitRendered now, not when the queue (the next frame's
+// lines too) is empty.
+void gsVideoFrameDone(void) {
+	struct mVideoThreadProxy* proxyRenderer = gsProxy;
+	if (!proxyRenderer) {
+		return;
+	}
+	MutexLock(&proxyRenderer->mutex);
+	ConditionWake(&proxyRenderer->fromThreadCond);
+	MutexUnlock(&proxyRenderer->mutex);
+}
+#endif
+
 void mVideoThreadProxyInit(struct mVideoLogger* logger) {
 	struct mVideoThreadProxy* proxyRenderer = (struct mVideoThreadProxy*) logger;
 	ConditionInit(&proxyRenderer->fromThreadCond);
 	ConditionInit(&proxyRenderer->toThreadCond);
 	MutexInit(&proxyRenderer->mutex);
+#ifdef __3DS__
+	// Room for two frames of updates: the render thread now runs a frame
+	// behind (a battle effect frame can dirty a lot of VRAM).
+	RingFIFOInit(&proxyRenderer->dirtyQueue, 0x100000);
+	gsProxy = proxyRenderer;
+#else
 	RingFIFOInit(&proxyRenderer->dirtyQueue, 0x40000);
+#endif
 
 	proxyRenderer->threadState = PROXY_THREAD_IDLE;
 	ThreadCreate(&proxyRenderer->thread, _proxyThread, proxyRenderer);
@@ -67,6 +128,11 @@ void mVideoThreadProxyReset(struct mVideoLogger* logger) {
 void mVideoThreadProxyDeinit(struct mVideoLogger* logger) {
 	struct mVideoThreadProxy* proxyRenderer = (struct mVideoThreadProxy*) logger;
 	bool waiting = false;
+#ifdef __3DS__
+	if (gsProxy == proxyRenderer) {
+		gsProxy = NULL;
+	}
+#endif
 	MutexLock(&proxyRenderer->mutex);
 	while (proxyRenderer->threadState == PROXY_THREAD_BUSY) {
 		ConditionWake(&proxyRenderer->toThreadCond);
@@ -104,6 +170,7 @@ static bool _writeData(struct mVideoLogger* logger, const void* data, size_t len
 	struct mVideoThreadProxy* proxyRenderer = (struct mVideoThreadProxy*) logger;
 	while (!RingFIFOWrite(&proxyRenderer->dirtyQueue, data, length)) {
 		mLOG(GBA_VIDEO, DEBUG, "Can't write %"PRIz"u bytes. Proxy thread asleep?", length);
+		GS_PROXY_T0();
 		MutexLock(&proxyRenderer->mutex);
 		if (proxyRenderer->threadState == PROXY_THREAD_STOPPED) {
 			mLOG(GBA_VIDEO, ERROR, "Proxy thread stopped prematurely!");
@@ -113,6 +180,7 @@ static bool _writeData(struct mVideoLogger* logger, const void* data, size_t len
 		ConditionWake(&proxyRenderer->toThreadCond);
 		ConditionWait(&proxyRenderer->fromThreadCond, &proxyRenderer->mutex);
 		MutexUnlock(&proxyRenderer->mutex);
+		GS_PROXY_ADD(gsProxyWaitMs);
 	}
 	return true;
 }
@@ -136,6 +204,7 @@ static bool _readData(struct mVideoLogger* logger, void* data, size_t length, bo
 
 static void _postEvent(struct mVideoLogger* logger, enum mVideoLoggerEvent event) {
 	struct mVideoThreadProxy* proxyRenderer = (struct mVideoThreadProxy*) logger;
+	GS_PROXY_T0();
 	MutexLock(&proxyRenderer->mutex);
 	proxyRenderer->event = event;
 	while (proxyRenderer->event) {
@@ -143,6 +212,7 @@ static void _postEvent(struct mVideoLogger* logger, enum mVideoLoggerEvent event
 		ConditionWait(&proxyRenderer->fromThreadCond, &proxyRenderer->mutex);
 	}
 	MutexUnlock(&proxyRenderer->mutex);
+	GS_PROXY_ADD(gsProxyWaitMs);
 }
 
 static void _lock(struct mVideoLogger* logger) {
@@ -157,12 +227,14 @@ static void _wait(struct mVideoLogger* logger) {
 		_proxyThreadRecover(proxyRenderer);
 		return;
 	}
+	GS_PROXY_T0();
 	MutexLock(&proxyRenderer->mutex);
 	while (RingFIFOSize(&proxyRenderer->dirtyQueue)) {
 		ConditionWake(&proxyRenderer->toThreadCond);
 		ConditionWait(&proxyRenderer->fromThreadCond, &proxyRenderer->mutex);
 	}
 	MutexUnlock(&proxyRenderer->mutex);
+	GS_PROXY_ADD(gsProxyWaitMs);
 }
 
 static void _unlock(struct mVideoLogger* logger) {
@@ -189,6 +261,7 @@ static THREAD_ENTRY _proxyThread(void* logger) {
 			break;
 		}
 		proxyRenderer->threadState = PROXY_THREAD_BUSY;
+		GS_PROXY_T0();
 		if (proxyRenderer->event) {
 			proxyRenderer->d.handleEvent(&proxyRenderer->d, proxyRenderer->event);
 			proxyRenderer->event = 0;
@@ -201,6 +274,7 @@ static THREAD_ENTRY _proxyThread(void* logger) {
 			}
 			MutexLock(&proxyRenderer->mutex);
 		}
+		GS_PROXY_ADD(gsProxyRenderMs);
 		ConditionWake(&proxyRenderer->fromThreadCond);
 		if (proxyRenderer->threadState != PROXY_THREAD_STOPPED) {
 			proxyRenderer->threadState = PROXY_THREAD_IDLE;

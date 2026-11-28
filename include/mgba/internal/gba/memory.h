@@ -160,6 +160,7 @@ uint32_t GBAView32(struct ARMCore* cpu, uint32_t address);
 uint16_t GBAView16(struct ARMCore* cpu, uint32_t address);
 uint8_t GBAView8(struct ARMCore* cpu, uint32_t address);
 
+extern uint32_t gsIwramWriteGen;
 void GBAPatch32(struct ARMCore* cpu, uint32_t address, int32_t value, int32_t* old);
 void GBAPatch16(struct ARMCore* cpu, uint32_t address, int16_t value, int16_t* old);
 void GBAPatch8(struct ARMCore* cpu, uint32_t address, int8_t value, int8_t* old);

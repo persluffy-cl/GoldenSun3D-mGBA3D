@@ -14,6 +14,16 @@
 
 mLOG_DEFINE_CATEGORY(GBA_BIOS, "GBA BIOS", "gba.bios");
 
+#if defined(__3DS__) && defined(GS_DIAGNOSTICS)
+#include <3ds.h>
+float gsDecompAccumMs = 0;
+#define GS_TIME_START() u64 _gsDt0 = svcGetSystemTick()
+#define GS_TIME_END() gsDecompAccumMs += (float) ((svcGetSystemTick() - _gsDt0) / CPU_TICKS_PER_MSEC)
+#else
+#define GS_TIME_START()
+#define GS_TIME_END()
+#endif
+
 static void _unLz77(struct GBA* gba, int width);
 static void _unHuffman(struct GBA* gba);
 static void _unRl(struct GBA* gba, int width);
@@ -485,12 +495,18 @@ void GBASwi16(struct ARMCore* cpu, int immediate) {
 		cpu->gprs[1] = 1;
 		cpu->gprs[3] = GBA_SIZE_BIOS;
 		break;
-	case GBA_SWI_BG_AFFINE_SET:
+	case GBA_SWI_BG_AFFINE_SET: {
+		GS_TIME_START();
 		_BgAffineSet(gba);
+		GS_TIME_END();
 		break;
-	case GBA_SWI_OBJ_AFFINE_SET:
+	}
+	case GBA_SWI_OBJ_AFFINE_SET: {
+		GS_TIME_START();
 		_ObjAffineSet(gba);
+		GS_TIME_END();
 		break;
+	}
 	case GBA_SWI_BIT_UNPACK:
 		if (cpu->gprs[0] < GBA_BASE_EWRAM) {
 			mLOG(GBA_BIOS, GAME_ERROR, "Bad BitUnPack source");
@@ -521,7 +537,9 @@ void GBASwi16(struct ARMCore* cpu, int immediate) {
 		case GBA_REGION_IWRAM:
 		case GBA_REGION_VRAM:
 			useStall = true;
+			GS_TIME_START();
 			_unLz77(gba, immediate == GBA_SWI_LZ77_UNCOMP_WRAM ? 1 : 2);
+			GS_TIME_END();
 			break;
 		}
 		break;
@@ -537,7 +555,9 @@ void GBASwi16(struct ARMCore* cpu, int immediate) {
 		case GBA_REGION_EWRAM:
 		case GBA_REGION_IWRAM:
 		case GBA_REGION_VRAM:
+			GS_TIME_START();
 			_unHuffman(gba);
+			GS_TIME_END();
 			break;
 		}
 		break;
@@ -554,7 +574,9 @@ void GBASwi16(struct ARMCore* cpu, int immediate) {
 		case GBA_REGION_EWRAM:
 		case GBA_REGION_IWRAM:
 		case GBA_REGION_VRAM:
+			GS_TIME_START();
 			_unRl(gba, immediate == GBA_SWI_RL_UNCOMP_WRAM ? 1 : 2);
+			GS_TIME_END();
 			break;
 		}
 		break;

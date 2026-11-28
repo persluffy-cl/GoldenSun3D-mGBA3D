@@ -17,7 +17,15 @@ CXX_GUARD_START
 #include <mgba-util/circle-buffer.h>
 
 #define GBA_AUDIO_FIFO_SIZE 8
+// Samples per 1024-cycle block at the highest resolution (the savestate
+// layout keeps this many).
 #define GBA_MAX_SAMPLES 16
+// The sample event runs once per this many blocks (audio.c); the samples
+// are the same, there are just fewer events.
+#ifndef GBA_AUDIO_BATCH
+#define GBA_AUDIO_BATCH 8
+#endif
+#define GBA_MAX_BATCH_SAMPLES (GBA_MAX_SAMPLES * GBA_AUDIO_BATCH)
 
 #define MP2K_MAGIC 0x68736D53
 #define MP2K_MAX_SOUND_CHANNELS 12
@@ -36,7 +44,7 @@ struct GBAAudioFIFO {
 	uint32_t internalSample;
 	int internalRemaining;
 	int dmaSource;
-	int8_t samples[GBA_MAX_SAMPLES];
+	int8_t samples[GBA_MAX_BATCH_SAMPLES];
 };
 
 DECL_BITFIELD(GBARegisterSOUNDCNT_HI, uint16_t);
@@ -81,7 +89,7 @@ struct GBAAudio {
 
 	int32_t lastSample;
 	unsigned sampleIndex;
-	struct mStereoSample currentSamples[GBA_MAX_SAMPLES];
+	struct mStereoSample currentSamples[GBA_MAX_BATCH_SAMPLES];
 
 	bool forceDisableChA;
 	bool forceDisableChB;
@@ -284,6 +292,7 @@ void GBAAudioSample(struct GBAAudio* audio, int32_t timestamp);
 
 struct GBASerializedState;
 void GBAAudioSerialize(const struct GBAAudio* audio, struct GBASerializedState* state);
+void GBAAudioPrepareDeserialize(struct GBAAudio* audio);
 void GBAAudioDeserialize(struct GBAAudio* audio, const struct GBASerializedState* state);
 
 CXX_GUARD_END

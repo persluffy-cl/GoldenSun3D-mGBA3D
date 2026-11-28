@@ -17,7 +17,15 @@ set(SOURCE_FILES
 	gba.c
 	hle-bios.c
 	input.c
+	gs_blend.c
+	gs_codeprof.c
+	gs_hostprof.c
+	gs_mixout.c
+	gs_jit.c
+	gs_particles.c
+	gs_decomp.c
 	io.c
+	m4a_shadow.c
 	memory.c
 	overrides.c
 	renderers/cache-set.c

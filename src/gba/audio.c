@@ -12,15 +12,103 @@
 #include <mgba/internal/gba/io.h>
 #include <mgba/internal/gba/serialize.h>
 #include <mgba/internal/gba/video.h>
+#include <mgba-util/crc32.h>
 
 #define MP2K_LOCK_MAX 8
+
+#if defined(__3DS__) && defined(GS_DIAGNOSTICS)
+#include <3ds.h>
+float gsAudioAccumMs = 0;
+#define GS_AUDIO_TIME_START() u64 _gsAt0 = svcGetSystemTick()
+#define GS_AUDIO_TIME_END() gsAudioAccumMs += (float) ((svcGetSystemTick() - _gsAt0) / CPU_TICKS_PER_MSEC)
+#else
+#define GS_AUDIO_TIME_START()
+#define GS_AUDIO_TIME_END()
+#endif
+
+#if defined(__3DS__) && defined(GS_HOST_TIME)
+// Host time inside _sample, split in 5 parts (mix, buffer write, determinism
+// CRC, frontend post, sync + reschedule), for about one in 4 events that
+// core/timing.c isn't timing itself; gui-runner.c reads and resets it.
+#include <3ds/svc.h>
+extern bool gsHtEvTimedNow;
+uint64_t gsHtAudTicks[5];
+uint32_t gsHtAudTimed;
+static uint32_t gsHtAudSeq;
+static bool gsHtAudOn;
+static uint64_t gsHtAudLast;
+#define GS_HT_AUD_BEGIN() do { \
+	gsHtAudSeq = gsHtAudSeq * 1664525u + 1013904223u; \
+	gsHtAudOn = !gsHtEvTimedNow && !(gsHtAudSeq >> 30); \
+	if (gsHtAudOn) { gsHtAudLast = svcGetSystemTick(); ++gsHtAudTimed; } \
+} while (0)
+#define GS_HT_AUD_MARK(K) do { \
+	if (gsHtAudOn) { uint64_t _t = svcGetSystemTick(); gsHtAudTicks[K] += _t - gsHtAudLast; gsHtAudLast = _t; } \
+} while (0)
+#else
+#define GS_HT_AUD_BEGIN()
+#define GS_HT_AUD_MARK(K)
+#endif
 
 mLOG_DEFINE_CATEGORY(GBA_AUDIO, "GBA Audio", "gba.audio");
 
 const unsigned GBA_AUDIO_SAMPLES = 2048;
 const int GBA_AUDIO_VOLUME_MAX = 0x100;
 
-static const int SAMPLE_INTERVAL = GBA_ARM7TDMI_FREQUENCY / 0x4000;
+// The sample event runs every GBA_AUDIO_BATCH blocks of 1024 cycles instead
+// of every block (Golden Sun at 32768Hz: 2 samples a block, 274 events a
+// frame -> 34). The samples don't change: GBAAudioSample already produces
+// them lazily, each from the PSG run up to its own time, and everything that
+// advances the PSG calls it first. FIFO pops place their value by time
+// within the interval, so a longer interval only shifts the index.
+// Savestates keep the one-block layout (GBAAudioSerialize).
+static const int SAMPLE_BLOCK = GBA_ARM7TDMI_FREQUENCY / 0x4000;
+static const int SAMPLE_INTERVAL = GBA_ARM7TDMI_FREQUENCY / 0x4000 * GBA_AUDIO_BATCH;
+
+static int _blockSamples(const struct GBAAudio* audio) {
+	return 2 << GBARegisterSOUNDBIASGetResolution(audio->soundbias);
+}
+
+#if defined(__3DS__) && (defined(GS_DIAGNOSTICS) || defined(GS_PERF_LOG))
+// The determinism log's audio CRC (video.c) must cover the same samples as
+// when the event ran every block: whole blocks up to the log line. Samples
+// of the current interval up to here are in it already.
+static unsigned gsDetAudioCrcIndex;
+
+static void _detAudioCrc(struct GBAAudio* audio, unsigned end) {
+	extern uint32_t gsDetAudioCrc;
+	if (end > gsDetAudioCrcIndex) {
+		gsDetAudioCrc = crc32(gsDetAudioCrc, (const uint8_t*) &audio->currentSamples[gsDetAudioCrcIndex],
+		                      (end - gsDetAudioCrcIndex) * sizeof(audio->currentSamples[0]));
+		gsDetAudioCrcIndex = end;
+	}
+}
+
+// Blocks of this interval whose per-block event (one block apart, back from
+// the batched one) is already past.
+static int32_t _detBlocks(struct GBAAudio* audio) {
+	int32_t until = mTimingUntil(&audio->p->timing, &audio->sampleEvent);
+	int32_t blocks = GBA_AUDIO_BATCH - (until + SAMPLE_BLOCK - 1) / SAMPLE_BLOCK;
+	if (blocks < 0) {
+		return 0;
+	}
+	return blocks < GBA_AUDIO_BATCH ? blocks : GBA_AUDIO_BATCH - 1;
+}
+
+// Check start (CRC reset): the next CRC covers the current block whole.
+void gsAudioDetStart(struct GBAAudio* audio) {
+	gsDetAudioCrcIndex = _detBlocks(audio) * _blockSamples(audio);
+}
+
+// Before a log line: the blocks that ended by now.
+void gsAudioDetCatchUp(struct GBAAudio* audio) {
+	int32_t blocks = _detBlocks(audio);
+	if (blocks) {
+		GBAAudioSample(audio, audio->sampleEvent.when - (GBA_AUDIO_BATCH - blocks) * SAMPLE_BLOCK);
+		_detAudioCrc(audio, blocks * _blockSamples(audio));
+	}
+}
+#endif
 
 static int _applyBias(struct GBAAudio* audio, int sample);
 static void _sample(struct mTiming* timing, void* user, uint32_t cyclesLate);
@@ -64,11 +152,8 @@ void GBAAudioReset(struct GBAAudio* audio) {
 	audio->chB.internalSample = 0;
 	audio->chB.internalRemaining = 0;
 	memset(audio->chB.fifo, 0, sizeof(audio->chB.fifo));
-	int i;
-	for (i = 0; i < 8; ++i) {
-		audio->chA.samples[i] = 0;
-		audio->chB.samples[i] = 0;
-	}
+	memset(audio->chA.samples, 0, sizeof(audio->chA.samples));
+	memset(audio->chB.samples, 0, sizeof(audio->chB.samples));
 	audio->soundbias = 0x200;
 	audio->volume = 0;
 	audio->volumeChA = false;
@@ -235,13 +320,18 @@ void GBAAudioWriteSOUNDCNT_X(struct GBAAudio* audio, uint16_t value) {
 void GBAAudioWriteSOUNDBIAS(struct GBAAudio* audio, uint16_t value) {
 	int32_t timestamp = mTimingCurrentTime(&audio->p->timing);
 	GBAAudioSample(audio, timestamp);
+#ifdef GS_AUDIO_32K
+	// Golden Sun selects 65536Hz; its m4a mixer output is ~13kHz, so 32768Hz
+	// loses nothing audible and halves the per-sample mixing/PSG work.
+	value = GBARegisterSOUNDBIASSetResolution(value, 0);
+#endif
 	audio->soundbias = value;
 	int32_t oldSampleInterval = audio->sampleInterval;
 	audio->sampleInterval = 0x200 >> GBARegisterSOUNDBIASGetResolution(value);
 	if (oldSampleInterval != audio->sampleInterval) {
 		timestamp -= audio->lastSample;
 		audio->sampleIndex = timestamp >> (9 - GBARegisterSOUNDBIASGetResolution(value));
-		if (audio->sampleIndex >= GBA_MAX_SAMPLES) {
+		if (audio->sampleIndex >= GBA_MAX_BATCH_SAMPLES) {
 			audio->sampleIndex = 0;
 		}
 		if (audio->p->stream && audio->p->stream->audioRateChanged) {
@@ -331,16 +421,32 @@ void GBAAudioSampleFIFO(struct GBAAudio* audio, int fifoId, int32_t cycles) {
 			channel->fifoRead = 0;
 		}
 	}
-	int32_t until = mTimingUntil(&audio->p->timing, &audio->sampleEvent) - 1;
-	int bits = 2 << GBARegisterSOUNDBIASGetResolution(audio->soundbias);
+	// The slot counts back from the sample event using the current time, not
+	// the pop's own: a timer event processed late, past a per-block sample
+	// event still pending behind it, wrote nothing in that block. So the
+	// count is from that block's event: the first one after the pop's time
+	// (on the same cycle the sample event goes first), `ahead` blocks before
+	// the batched event.
+	int32_t untilEvent = mTimingUntil(&audio->p->timing, &audio->sampleEvent);
+	int32_t ahead = (untilEvent + cycles - 1) / SAMPLE_BLOCK;
+	if (ahead < 0) {
+		ahead = 0;
+	} else if (ahead >= GBA_AUDIO_BATCH) {
+		ahead = GBA_AUDIO_BATCH - 1;
+	}
+	int perBlock = _blockSamples(audio);
+	int bits = perBlock * GBA_AUDIO_BATCH;
+	int32_t until = untilEvent - ahead * SAMPLE_BLOCK - 1;
 	until += 1 << (9 - GBARegisterSOUNDBIASGetResolution(audio->soundbias));
 	until >>= 9 - GBARegisterSOUNDBIASGetResolution(audio->soundbias);
-	if (UNLIKELY(bits < until)) {
-		until = bits;
+	if (UNLIKELY(perBlock < until)) {
+		until = perBlock;
 	}
-	int i;
-	for (i = bits - until; i < bits; ++i) {
-		channel->samples[i] = channel->internalSample;
+	if (until > 0) {
+		int i;
+		for (i = (GBA_AUDIO_BATCH - ahead) * perBlock - until; i < bits; ++i) {
+			channel->samples[i] = channel->internalSample;
+		}
 	}
 	if (channel->internalRemaining) {
 		channel->internalSample >>= 8;
@@ -358,18 +464,70 @@ static int _applyBias(struct GBAAudio* audio, int sample) {
 	return ((sample - GBARegisterSOUNDBIASGetBias(audio->soundbias)) * audio->masterVolume * 3) >> 4;
 }
 
+#ifdef __3DS__
+// Silent PSG batches (perf_det.log): when no PSG channel's sample can change
+// up to the batch's last sample, GBAudioRun once at that time and one
+// GBAudioSamplePSG give every sample of the batch the same values the
+// per-sample calls would (the channels' runs only depend on the end time).
+bool gsPsgHoldEnabled = true;
+unsigned gsPsgHoldBatches, gsPsgHoldMiss;
+
+static bool _gsPsgHeld(const struct GBAudio* psg, int32_t last) {
+	if ((psg->playingCh1 && psg->ch1.envelope.dead != 2) || last - psg->ch1.lastUpdate > 0x40000000) {
+		return false;
+	}
+	if ((psg->playingCh2 && psg->ch2.envelope.dead != 2) || last - psg->ch2.lastUpdate > 0x40000000) {
+		return false;
+	}
+	if (psg->playingCh3) {
+		return false;
+	}
+	// Noise at volume 0 writes lsb * 0: only if its sample is 0 already.
+	return !psg->playingCh4 || (!psg->ch4.envelope.currentVolume && !psg->ch4.sample);
+}
+#endif
+
 void GBAAudioSample(struct GBAAudio* audio, int32_t timestamp) {
 	timestamp -= audio->lastSample;
 	timestamp -= audio->sampleIndex * audio->sampleInterval; // TODO: This can break if the interval changes between samples
 
-	int maxSample = 2 << GBARegisterSOUNDBIASGetResolution(audio->soundbias);
+	int maxSample = _blockSamples(audio) * GBA_AUDIO_BATCH;
 	int sample;
+#ifdef __3DS__
+	bool held = false;
+	int16_t heldLeft = 0;
+	int16_t heldRight = 0;
+	if (gsPsgHoldEnabled && timestamp >= audio->sampleInterval && audio->sampleIndex < maxSample) {
+		int n = timestamp / audio->sampleInterval;
+		if (n > maxSample - audio->sampleIndex) {
+			n = maxSample - audio->sampleIndex;
+		}
+		int32_t last = (audio->sampleIndex + n - 1) * audio->sampleInterval + audio->lastSample;
+		// (With the PSG off its runs do nothing and the samples stay as they are.)
+		if (!audio->psg.enable || _gsPsgHeld(&audio->psg, last)) {
+			GBAudioRun(&audio->psg, last, 0xF);
+			GBAudioSamplePSG(&audio->psg, &heldLeft, &heldRight);
+			held = true;
+			++gsPsgHoldBatches;
+		} else {
+			++gsPsgHoldMiss;
+		}
+	}
+#endif
 	for (sample = audio->sampleIndex; timestamp >= audio->sampleInterval && sample < maxSample; ++sample, timestamp -= audio->sampleInterval) {
 		int16_t sampleLeft = 0;
 		int16_t sampleRight = 0;
 		int psgShift = 4 - audio->volume;
-		GBAudioRun(&audio->psg, sample * audio->sampleInterval + audio->lastSample, 0xF);
-		GBAudioSamplePSG(&audio->psg, &sampleLeft, &sampleRight);
+#ifdef __3DS__
+		if (held) {
+			sampleLeft = heldLeft;
+			sampleRight = heldRight;
+		} else
+#endif
+		{
+			GBAudioRun(&audio->psg, sample * audio->sampleInterval + audio->lastSample, 0xF);
+			GBAudioSamplePSG(&audio->psg, &sampleLeft, &sampleRight);
+		}
 		sampleLeft >>= psgShift;
 		sampleRight >>= psgShift;
 
@@ -407,15 +565,38 @@ void GBAAudioSample(struct GBAAudio* audio, int32_t timestamp) {
 }
 
 static void _sample(struct mTiming* timing, void* user, uint32_t cyclesLate) {
+	GS_AUDIO_TIME_START();
+	GS_HT_AUD_BEGIN();
 	struct GBAAudio* audio = user;
 	GBAAudioSample(audio, mTimingCurrentTime(&audio->p->timing) - cyclesLate);
+	GS_HT_AUD_MARK(0);
 
-	int samples = 2 << GBARegisterSOUNDBIASGetResolution(audio->soundbias);
+	int samples = _blockSamples(audio) * GBA_AUDIO_BATCH;
 	memset(audio->chA.samples, audio->chA.samples[samples - 1], sizeof(audio->chA.samples));
 	memset(audio->chB.samples, audio->chB.samples[samples - 1], sizeof(audio->chB.samples));
 
 	mCoreSyncLockAudio(audio->p->sync);
 	mAudioBufferWrite(&audio->psg.buffer, (int16_t*) audio->currentSamples, samples);
+	GS_HT_AUD_MARK(1);
+#if defined(__3DS__) && (defined(GS_DIAGNOSTICS) || defined(GS_PERF_LOG))
+	// Running CRC of every emitted sample, for the determinism check: the
+	// audio the game produces must not depend on the audio HLE.
+	{
+		_detAudioCrc(audio, samples);
+		gsDetAudioCrcIndex = 0;
+		// Raw samples of the whole battle (5) / boot-menu (7) check, to tell
+		// tiny timing shifts from real mixing differences between builds.
+		extern int gsDeterminismSlot(void);
+		extern int gsDeterminismFrameIndex(void);
+		int detFrame = gsDeterminismFrameIndex();
+		int detSlot = gsDeterminismSlot();
+		if ((detSlot == 7 || detSlot == 5) && detFrame >= 0) {
+			extern void gsDetAudioAppend(const void* data, size_t bytes);
+			gsDetAudioAppend(audio->currentSamples, samples * sizeof(audio->currentSamples[0]));
+		}
+	}
+#endif
+	GS_HT_AUD_MARK(2);
 	if (audio->p->stream) {
 		if (audio->p->stream->postAudioFrame) {
 			int i;
@@ -431,11 +612,14 @@ static void _sample(struct mTiming* timing, void* user, uint32_t cyclesLate) {
 			}
 		}
 	}
+	GS_HT_AUD_MARK(3);
 	if (!mCoreSyncProduceAudio(audio->p->sync, &audio->psg.buffer)) {
 		// Interrupted
 		GBAInterrupt(audio->p);
 	}
 	mTimingSchedule(timing, &audio->sampleEvent, SAMPLE_INTERVAL - cyclesLate);
+	GS_HT_AUD_MARK(4);
+	GS_AUDIO_TIME_END();
 }
 
 void GBAAudioSerialize(const struct GBAAudio* audio, struct GBASerializedState* state) {
@@ -443,15 +627,44 @@ void GBAAudioSerialize(const struct GBAAudio* audio, struct GBASerializedState* 
 
 	STORE_32(audio->chA.internalSample, 0, &state->audio.internalA);
 	STORE_32(audio->chB.internalSample, 0, &state->audio.internalB);
-	memcpy(state->samples.chA, audio->chA.samples, sizeof(audio->chA.samples));
-	memcpy(state->samples.chB, audio->chB.samples, sizeof(audio->chB.samples));
+
+	// Stored as the current block alone, as if the event ran every block
+	// (the format other builds read). The per-block events are one block
+	// apart back from the batched one; the blocks whose event is past are
+	// produced first, and their samples, not yet emitted, are left out.
+	int32_t now = mTimingCurrentTime(&audio->p->timing);
+	int32_t until = mTimingUntil(&audio->p->timing, &audio->sampleEvent);
+	int32_t block = GBA_AUDIO_BATCH - (until + SAMPLE_BLOCK - 1) / SAMPLE_BLOCK;
+	if (block < 0) {
+		block = 0;
+	} else if (block >= GBA_AUDIO_BATCH) {
+		block = GBA_AUDIO_BATCH - 1;
+	}
+	if (block) {
+		GBAAudioSample((struct GBAAudio*) audio, audio->sampleEvent.when - (GBA_AUDIO_BATCH - block) * SAMPLE_BLOCK);
+	}
+	int perBlock = _blockSamples(audio);
+	unsigned first = block * perBlock;
+	int32_t blockStart = audio->lastSample + block * SAMPLE_BLOCK;
+	unsigned blockIndex = audio->sampleIndex > first ? audio->sampleIndex - first : 0;
+	if (blockStart > now) {
+		// The last block was finished before its event, and the interval
+		// wrapped: so would the block alone.
+		blockStart = audio->lastSample;
+		blockIndex = 0;
+	} else if (blockIndex >= (unsigned) perBlock) {
+		blockStart += SAMPLE_BLOCK;
+		blockIndex = 0;
+	}
+	memcpy(state->samples.chA, &audio->chA.samples[first], sizeof(state->samples.chA));
+	memcpy(state->samples.chB, &audio->chB.samples[first], sizeof(state->samples.chB));
 
 	size_t i;
 	for (i = 0; i < GBA_MAX_SAMPLES; ++i) {
-		STORE_16(audio->currentSamples[i].left, 0, &state->currentSamples[i].left);
-		STORE_16(audio->currentSamples[i].right, 0, &state->currentSamples[i].right);
+		STORE_16(audio->currentSamples[first + i].left, 0, &state->currentSamples[i].left);
+		STORE_16(audio->currentSamples[first + i].right, 0, &state->currentSamples[i].right);
 	}
-	STORE_32(audio->lastSample, 0, &state->audio.lastSample);
+	STORE_32(blockStart, 0, &state->audio.lastSample);
 
 	int readA = audio->chA.fifoRead;
 	int readB = audio->chB.fifoRead;
@@ -490,14 +703,22 @@ void GBAAudioSerialize(const struct GBAAudio* audio, struct GBASerializedState* 
 	STORE_16(flags, 0, &state->audio.gbaFlags);
 
 	GBASerializedAudioFlags2 flags2 = 0;
-	flags2 = GBASerializedAudioFlags2SetSampleIndex(flags2, audio->sampleIndex);
+	flags2 = GBASerializedAudioFlags2SetSampleIndex(flags2, blockIndex);
 	// This flag was introduced in 0.11 and will only ever be 0, 1 or 2, so we
 	// add 1 and use a non-zero value to mark its presence in the state file
 	flags2 = GBASerializedAudioFlags2SetChASource(flags2, audio->chA.dmaSource + 1);
 	flags2 = GBASerializedAudioFlags2SetChBSource(flags2, audio->chB.dmaSource + 1);
 	STORE_32(flags2, 0, &state->audio.gbaFlags2);
 
-	STORE_32(audio->sampleEvent.when - mTimingCurrentTime(&audio->p->timing), 0, &state->audio.nextSample);
+	STORE_32(until - (GBA_AUDIO_BATCH - 1 - block) * SAMPLE_BLOCK, 0, &state->audio.nextSample);
+}
+
+// Before GBAIODeserialize: its sound register writes sample and run the PSG,
+// so they must not depend on what ran before the load.
+void GBAAudioPrepareDeserialize(struct GBAAudio* audio) {
+	GBAudioClearChannels(&audio->psg);
+	audio->lastSample = mTimingCurrentTime(&audio->p->timing);
+	audio->sampleIndex = 0;
 }
 
 void GBAAudioDeserialize(struct GBAAudio* audio, const struct GBASerializedState* state) {
@@ -515,8 +736,13 @@ void GBAAudioDeserialize(struct GBAAudio* audio, const struct GBASerializedState
 
 	LOAD_32(audio->chA.internalSample, 0, &state->audio.internalA);
 	LOAD_32(audio->chB.internalSample, 0, &state->audio.internalB);
-	memcpy(audio->chA.samples, state->samples.chA, sizeof(audio->chA.samples));
-	memcpy(audio->chB.samples, state->samples.chB, sizeof(audio->chB.samples));
+	// One block's samples; the interval's later blocks start out as its
+	// last one, as the per-block event's fill would leave them.
+	memcpy(audio->chA.samples, state->samples.chA, sizeof(state->samples.chA));
+	memcpy(audio->chB.samples, state->samples.chB, sizeof(state->samples.chB));
+	int perBlock = _blockSamples(audio);
+	memset(&audio->chA.samples[perBlock], audio->chA.samples[perBlock - 1], sizeof(audio->chA.samples) - perBlock);
+	memset(&audio->chB.samples[perBlock], audio->chB.samples[perBlock - 1], sizeof(audio->chB.samples) - perBlock);
 
 	size_t i;
 	for (i = 0; i < GBA_MAX_SAMPLES; ++i) {
@@ -558,7 +784,11 @@ void GBAAudioDeserialize(struct GBAAudio* audio, const struct GBASerializedState
 	uint32_t when;
 	LOAD_32(when, 0, &state->audio.nextSample);
 	if (state->versionMagic < 0x01000007) {
-		audio->lastSample = when - SAMPLE_INTERVAL;
+		audio->lastSample = when - SAMPLE_BLOCK;
 	}
-	mTimingSchedule(&audio->p->timing, &audio->sampleEvent, when);
+	// The stored block starts this interval.
+	mTimingSchedule(&audio->p->timing, &audio->sampleEvent, when + SAMPLE_INTERVAL - SAMPLE_BLOCK);
+#if defined(__3DS__) && (defined(GS_DIAGNOSTICS) || defined(GS_PERF_LOG))
+	gsDetAudioCrcIndex = 0;
+#endif
 }

@@ -54,13 +54,40 @@ set_source_files_properties(
 	${CMAKE_CURRENT_BINARY_DIR}/uishader.shbin.h
 	PROPERTIES GENERATED ON)
 
-add_executable(${BINARY_NAME}.elf ${GUI_SRC} main.c)
+add_executable(${BINARY_NAME}.elf ${GUI_SRC} main.c gs-minimap.c)
 set_target_properties(${BINARY_NAME}.elf PROPERTIES COMPILE_DEFINITIONS "${OS_DEFINES};${FEATURE_DEFINES};${FUNCTION_DEFINES}")
 target_link_libraries(${BINARY_NAME}.elf ${BINARY_NAME} ${M_LIBRARY} ${OS_LIB})
+# libctru re-applies the New3DS speedup from its APT code (init, wake-up);
+# main.c lets that through only once the speedup was asked for (on a New):
+# Azahar in Old 3DS mode closes on ptm:sysm ConfigureNew3DSCPU.
+target_link_options(${BINARY_NAME}.elf PRIVATE "-Wl,--wrap=__ctru_speedup_config")
+# Link map, to check where the hot code lands (Old 3DS is icache-bound).
+target_link_options(${BINARY_NAME}.elf PRIVATE "-Wl,-Map=${CMAKE_CURRENT_BINARY_DIR}/${BINARY_NAME}.map")
+# Hot/cold code layout: ldscript/3dsx.ld (generated from the PGO profile)
+# packs the hot functions together. 3dsx.specs links "-T 3dsx.ld%s", which
+# gcc looks up in the -B directories before its own lib directory.
+# On by default: part of the measured release configuration (lean flags + this
+# layout + PGO 20261118a); on its own it was worth ~0-0.3 ms on the Old.
+# Regenerate ldscript/3dsx.ld when the hot functions change much (tools/:
+# gcovheat.py ranks the PGO profile into heat.tsv, genld.py writes the script);
+# names it no longer finds just land with the rest.
+set(GS_HOT_LAYOUT ON CACHE BOOL "Link with ldscript/3dsx.ld (profile-ordered hot code) instead of devkitARM's 3dsx.ld")
+if(GS_HOT_LAYOUT)
+	target_link_options(${BINARY_NAME}.elf PRIVATE "-B${CMAKE_CURRENT_SOURCE_DIR}/ldscript/")
+	set_property(TARGET ${BINARY_NAME}.elf APPEND PROPERTY LINK_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/ldscript/3dsx.ld)
+endif()
 
+# mGBA 3D: its own name and icon in the Homebrew Launcher (the measurement
+# build says so in its name).
+if(GS_PERF_LOG)
+	set(GS_APP_TITLE "mGBA 3D (medicion)")
+else()
+	set(GS_APP_TITLE "mGBA 3D")
+endif()
 add_custom_command(OUTPUT ${BINARY_NAME}.smdh
-                   COMMAND ${BANNERTOOL} makesmdh -s "${PROJECT_NAME}" -l "${SUMMARY}" -p "endrift" -i ${PROJECT_SOURCE_DIR}/res/mgba-48.png -o ${BINARY_NAME}.smdh
-                   DEPENDS ${PROJECT_SOURCE_DIR}/res/mgba-48.png)
+                   COMMAND ${BANNERTOOL} makesmdh -s "${GS_APP_TITLE}" -l "Golden Sun 3D - 3D estereoscopico para GBA" -p "persluffy-cl / mGBA: endrift" -i ${CMAKE_CURRENT_SOURCE_DIR}/gs3d-48.png -o ${BINARY_NAME}.smdh
+                   DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/gs3d-48.png
+                   VERBATIM)
 
 add_custom_command(OUTPUT ${BINARY_NAME}.xml
                    COMMAND ${CMAKE_COMMAND} -E copy ${CMAKE_CURRENT_SOURCE_DIR}/hbl.xml ${BINARY_NAME}.xml

@@ -13,6 +13,9 @@
 #include <mgba/internal/gba/cheats.h>
 #include <mgba/internal/gba/io.h>
 #include <mgba/internal/gba/overrides.h>
+#ifdef __3DS__
+#include "gs_rom.h"
+#endif
 
 #include <mgba-util/patch.h>
 #include <mgba-util/crc32.h>
@@ -232,6 +235,7 @@ void GBAInterruptHandlerInit(struct ARMInterruptHandler* irqh) {
 }
 
 void GBAReset(struct ARMCore* cpu) {
+	++gsIwramWriteGen;
 	ARMSetPrivilegeMode(cpu, MODE_IRQ);
 	cpu->gprs[ARM_SP] = GBA_SP_BASE_IRQ;
 	ARMSetPrivilegeMode(cpu, MODE_SUPERVISOR);
@@ -240,6 +244,18 @@ void GBAReset(struct ARMCore* cpu) {
 	cpu->gprs[ARM_SP] = GBA_SP_BASE_SYSTEM;
 
 	struct GBA* gba = (struct GBA*) cpu->master;
+#ifdef __3DS__
+	// The interpreter's Golden Sun hooks and natives (arm.c) only for its
+	// Spanish ROM and Golden Sun Reloaded 1 (gs_rom.h); other games and
+	// versions run plain.
+	// The Lost Age (and Reloaded 2) get only their own natives (the mixer).
+	extern void gsHooksSetGame(bool goldenSun, bool gs2);
+	const struct GBACartridge* gsCart = (const struct GBACartridge*) gba->memory.rom;
+	int gsGame = gsCart ? gsRomGameOf((const char*) &gsCart->id, gba->memory.romSize) : GS_GAME_OTHER;
+	gsRomSetGame(gsGame);
+	bool gsGs2 = gsCart && gsRomIsGs2((const char*) &gsCart->id, gba->memory.romSize);
+	gsHooksSetGame(gsGame != GS_GAME_OTHER, gsGs2);
+#endif
 	gba->memory.savedata.maskWriteback = false;
 	GBASavedataUnmask(&gba->memory.savedata);
 

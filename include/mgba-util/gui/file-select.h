@@ -16,6 +16,17 @@ struct VFile;
 
 bool GUISelectFile(struct GUIParams*, char* outPath, size_t outLen, bool (*filterName)(const char* name), bool (*filterContents)(struct VFile*), const char* preselect);
 
+// Optional (set by a frontend): files of one game series listed as a single
+// entry, `title`. `member` tells whether a file of the folder belongs to it;
+// picking the entry calls `choose`, which asks which file to run and writes
+// its path (false: back to the list).
+struct GUIFileGroup {
+	const char* title;
+	bool (*member)(const char* dirPath, const char* name);
+	bool (*choose)(struct GUIParams*, const char* dirPath, char* outPath, size_t outLen);
+};
+extern const struct GUIFileGroup* GUIFileGroupActive;
+
 CXX_GUARD_END
 
 #endif

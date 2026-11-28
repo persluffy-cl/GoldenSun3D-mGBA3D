@@ -229,6 +229,8 @@ bool GBADeserialize(struct GBA* gba, const struct GBASerializedState* state) {
 
 	GBAVideoDeserialize(&gba->video, state);
 	GBAMemoryDeserialize(&gba->memory, state);
+	GBAAudioPrepareDeserialize(&gba->audio);
+	++gsIwramWriteGen;
 	GBAIODeserialize(gba, state);
 	GBAAudioDeserialize(&gba->audio, state);
 	GBASavedataDeserialize(&gba->memory.savedata, state);

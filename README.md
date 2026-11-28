@@ -1,270 +1,149 @@
-mGBA
-====
-
-mGBA is an emulator for running Game Boy Advance games. It aims to be faster and more accurate than many existing Game Boy Advance emulators, as well as adding features that other emulators lack. It also supports Game Boy and Game Boy Color games.
-
-Up-to-date news and downloads can be found at [mgba.io](https://mgba.io/).
-
-[![Build status](https://buildbot.mgba.io/badges/build-win32.svg)](https://buildbot.mgba.io)
-[![Translation status](https://hosted.weblate.org/widgets/mgba/-/svg-badge.svg)](https://hosted.weblate.org/engage/mgba)
-
-Features
---------
-
-- Highly accurate Game Boy Advance hardware support[<sup>[1]</sup>](#missing).
-- Game Boy/Game Boy Color hardware support.
-- Fast emulation. Known to run at full speed even on low end hardware, such as netbooks.
-- Qt and SDL ports for a heavy-weight and a light-weight frontend.
-- Local (same computer) link cable support.
-- Save type detection, even for flash memory size[<sup>[2]</sup>](#flashdetect).
-- Support for cartridges with motion sensors and rumble (only usable with game controllers).
-- Real-time clock support, even without configuration.
-- Solar sensor support for Boktai games.
-- Game Boy Camera and Game Boy Printer support.
-- A built-in BIOS implementation, and ability to load external BIOS files.
-- Scripting support using Lua.
-- Turbo/fast-forward support by holding Tab.
-- Rewind by holding Backquote.
-- Frameskip, configurable up to 10.
-- Screenshot support.
-- Cheat code support.
-- 9 savestate slots. Savestates are also viewable as screenshots.
-- Video, GIF, WebP, and APNG recording.
-- e-Reader support.
-- Remappable controls for both keyboards and gamepads.
-- Loading from ZIP and 7z files.
-- IPS, UPS and BPS patch support.
-- Game debugging via a command-line interface and GDB remote support, compatible with Ghidra and IDA Pro.
-- Configurable emulation rewinding.
-- Support for loading and exporting GameShark and Action Replay snapshots.
-- Cores available for RetroArch/Libretro and OpenEmu.
-- Community-provided translations for several languages via [Weblate](https://hosted.weblate.org/engage/mgba).
-- Many, many smaller things.
-
-#### Game Boy mappers
-
-The following mappers are fully supported:
-
-- MBC1
-- MBC1M
-- MBC2
-- MBC3
-- MBC3+RTC
-- MBC30
-- MBC5
-- MBC5+Rumble
-- MBC7
-- M161
-- Wisdom Tree (unlicensed)
-- NT "old type" 1 and 2 (unlicensed multicart)
-- NT "new type" (unlicensed MBC5-like)
-- Pokémon Jade/Diamond (unlicensed)
-- Sachen MMC1 (unlicensed)
-
-The following mappers are partially supported:
-
-- MBC6 (missing flash memory write support)
-- MMM01
-- Pocket Cam
-- TAMA5 (incomplete RTC support)
-- HuC-1 (missing IR support)
-- HuC-3 (missing IR support)
-- Sachen MMC2 (missing alternate wiring support)
-- BBD (missing logo switching)
-- Hitek (missing logo switching)
-- GGB-81 (missing logo switching)
-- Li Cheng (missing logo switching)
-- Sintax (missing logo switching)
-
-### Planned features
-
-- Networked multiplayer link cable support.
-- Dolphin/JOY bus link cable support.
-- MP2k audio mixing, for higher quality sound than hardware.
-- Re-recording support for tool-assist runs.
-- A comprehensive debug suite.
-- Wireless adapter support.
-
-Supported Platforms
--------------------
-
-- Windows 7 or newer
-- OS X 10.9 (Mavericks)[<sup>[3]</sup>](#osxver) or newer
-- Linux
-- FreeBSD
-- Nintendo 3DS
-- Nintendo Switch
-- Wii
-- PlayStation Vita
+# Golden Sun 3D + mGBA 3D
 
-Other Unix-like platforms, such as OpenBSD, are known to work as well, but are untested and not fully supported.
+**Español** · [English](#english)
 
-### System requirements
+**Golden Sun 3D** es una edición especial para **Golden Sun** y **Golden Sun: La Edad Perdida** en **Nintendo 3DS**, construida sobre **mGBA 3D**: un fork de [mGBA](https://mgba.io) que muestra cualquier juego de Game Boy Advance con **3D estereoscópico real**.
 
-Requirements are minimal. Any computer that can run Windows Vista or newer should be able to handle emulation. Support for OpenGL 1.1 or newer is also required, with OpenGL 3.2 or newer for shaders and advanced features.
+| | |
+|:-:|:-:|
+| ![Título de Golden Sun en 3D](screenshots/gs1-title-3d.gif) | ![Título de La Edad Perdida en 3D](screenshots/gs2-title-3d.gif) |
+| ![Pueblo con el diálogo en la pantalla inferior](screenshots/gs1-town-3d.gif) | ![Batalla con el menú en la pantalla inferior](screenshots/gs1-battle-3d.gif) |
 
-Downloads
----------
+*Las capturas alternan la imagen del ojo izquierdo y la del derecho: así se ve la profundidad sin lentes.*
 
-Downloads can be found on the official website, in the [Downloads][downloads] section. The source code can be found on [GitHub][source].
+> ⚠️ **Beta (v0.1).** Funciona y se puede jugar, pero no está todo pulido. Necesitamos ayuda para probarlo en más consolas y juegos (ver [Cómo ayudar](#cómo-ayudar)).
 
-Controls
---------
+## Qué tiene
 
-Controls are configurable in the settings menu. Many game controllers should be automatically mapped by default. The default keyboard controls are as follows:
+**Para cualquier juego de GBA (mGBA 3D):**
+- **3D estereoscópico:** los fondos y los sprites se separan en capas a distinta profundidad. Funciona con el deslizador 3D de la consola.
+- Optimizaciones del emulador para la 3DS: el código del juego se emula más rápido, con perfil PGO y mejor distribución del código en memoria.
 
-- **A**: X
-- **B**: Z
-- **L**: A
-- **R**: S
-- **Start**: Enter
-- **Select**: Backspace
+**Golden Sun 3D (Golden Sun 1 y La Edad Perdida, ROM española):**
+- **Pantalla de título en 3D:** el logo flota sobre el fondo, y el "TM" pasa a ser nuestro sello **"3D"**.
+- **Las dos pantallas en uso:**
+  - minimapa en la pantalla inferior (mapa del mundo y zonas);
+  - diálogos y menús abajo;
+  - menús de batalla abajo.
+- **Batallas:** efectos de batalla flotando en 3D y opción de fondo de batalla completo, sin franjas.
+- **Personaje principal en el campo:** Isaac, el primero del grupo, o el primero con Isaac en las escaleras.
+- **Audio lento para Old 3DS:** cuando el juego no llega a velocidad completa, el audio puede ir con pausas, ralentizado o estirado.
+- Natives (código nativo escrito para las partes más pesadas del juego) que hacen correr **GS1 a velocidad completa en New 3DS**.
 
-Compiling
----------
+Todo se configura en el menú de pausa de mGBA, sección **Golden Sun**.
 
-Compiling requires using CMake 3.1 or newer. GCC, Clang, and Visual Studio 2019 are known to work for compiling mGBA.
+## Compatibilidad
 
-#### Docker building
+| Consola | Golden Sun 1 | La Edad Perdida | Otros juegos de GBA |
+|---|---|---|---|
+| New 3DS / New 2DS XL | ✅ Optimizado casi por completo: velocidad completa | 🟡 Optimización en proceso: casi completa | ✅ 3D genérico |
+| Old 3DS / 2DS | 🟡 Optimización en proceso: ~20-27 fps (el audio lento ayuda) | ⏸️ Optimización en espera: funciona, pero más lento | 🟡 Según el juego |
 
-The recommended way to build for most platforms is to use Docker. Several Docker images are provided that contain the requisite toolchain and dependencies for building mGBA across several platforms.
+**Estado de la optimización:**
+- **New 3DS:** Golden Sun 1 es el único optimizado casi por completo. La Edad Perdida está en proceso.
+- **Old 3DS / 2DS:** estamos optimizando Golden Sun 1. La Edad Perdida queda en espera hasta terminar con GS1.
 
-Note: If you are on an older Windows system before Windows 10, you may need to configure your Docker to use VirtualBox shared folders to correctly map your current `mgba` checkout directory to the Docker image's working directory. (See issue [#1985](https://mgba.io/i/1985) for details.)
+Los cuatro juegos (GS1, La Edad Perdida, Reloaded y Reloaded 2) abren y se juegan en Old y New 3DS.
 
-To use a Docker image to build mGBA, simply run the following command while in the root of an mGBA checkout:
+| ROM | Código | SHA-1 | Estado |
+|---|---|---|---|
+| Golden Sun (España) | AGSS | `de0bdc889594b012cad213ca83707feb81ada28b` | ✅ Todo (incluidas las optimizaciones) |
+| Golden Sun: La Edad Perdida (España) | AGFS | — | ✅ Funciones de 3D e interfaz |
+| Golden Sun Reloaded (parche aplicado) | AGSI | `a74fae720f6e30a4efe58699957a26dd713bc232` | 🟡 3D e interfaz; parte de las optimizaciones |
+| Golden Sun Reloaded 2 (parche aplicado) | AGFI | `bd9cad7f0dae74b664e67f3f2decbbb9a9856a6b` | 🟡 3D e interfaz |
+| Otras regiones | — | — | 🟡 3D genérico, sin las optimizaciones de Golden Sun |
 
-	docker run --rm -it -v ${PWD}:/home/mgba/src mgba/windows:w32
+Juegos en los que ya probamos el 3D genérico: Mario & Luigi: Superstar Saga, The Legend of Zelda: The Minish Cap, Metroid: Zero Mission, Pokémon Esmeralda y Rojo Fuego, Dragon Ball Z: The Legacy of Goku II, Final Fantasy Tactics Advance y Mega Man Zero. **Todavía no les mapeamos las dos pantallas:** ahí es donde más puede ayudar la comunidad.
 
-After starting the Docker container, it will produce a `build-win32` directory with the build products. Replace `mgba/windows:w32` with another Docker image for other platforms, which will produce a corresponding other directory. The following Docker images available on Docker Hub:
+## Instalación
 
-- mgba/3ds
-- mgba/switch
-- mgba/ubuntu:xenial
-- mgba/ubuntu:bionic
-- mgba/ubuntu:focal
-- mgba/ubuntu:groovy
-- mgba/vita
-- mgba/wii
-- mgba/windows:w32
-- mgba/windows:w64
+1. Necesitas una 3DS con [custom firmware (Luma3DS)](https://3ds.hacks.guide/) y el Homebrew Launcher.
+2. Descarga `mgba.3dsx` de [Releases](../../releases) y cópialo a `sd:/3ds/mgba/` en la tarjeta SD.
+3. Copia **tu propia ROM** a la SD. **No incluimos ROMs ni archivos del juego:** tienes que hacer una copia de tu cartucho original.
+4. Para el audio, la SD debe tener `sd:/3ds/dspfirm.cdc`. Se obtiene con [DSP1](https://github.com/zoogie/DSP1).
+5. Abre **mGBA 3D** desde el Homebrew Launcher.
 
-If you want to speed up the build process, consider adding the flag `-e MAKEFLAGS=-jN` to do a parallel build for mGBA with `N` number of CPU cores.
+**Golden Sun Reloaded:** descarga el parche desde la página oficial del hack (comunidad [Golden Sun Hacking](http://forum.goldensunhacking.net/)), aplícalo a tu ROM original siguiendo sus instrucciones y compara el SHA-1 con la tabla. No distribuimos el parche ni ROMs parchadas.
 
-#### *nix building
+## Cómo ayudar
 
-To use CMake to build on a Unix-based system, the recommended commands are as follows:
+¡Toda ayuda suma! Lo que más necesitamos:
+- **Pruebas en Old 3DS y 2DS:** cuánto rinde, si hay errores gráficos o de audio, o si se cuelga.
+- **Perfiles de rendimiento:** con la versión de medición (`mgba-medicion.3dsx` en Releases) la consola anota tiempos en `sd:/3ds/mgba/perf_det.log`. Súbelo en un *issue*.
+- **Mapear las dos pantallas en otros juegos:** decidir qué parte va arriba y qué parte abajo, y a qué profundidad va cada capa.
+- **Mejoras de diseño e interfaz para Golden Sun:** ideas, capturas y propuestas.
 
-	mkdir build
-	cd build
-	cmake -DCMAKE_INSTALL_PREFIX:PATH=/usr ..
-	make
-	sudo make install
+Detalles en [docs/3d/CONTRIBUTING.md](docs/3d/CONTRIBUTING.md). Para reportar un problema usa la plantilla de *issues*.
 
-This will build and install mGBA into `/usr/bin` and `/usr/lib`. Dependencies that are installed will be automatically detected, and features that are disabled if the dependencies are not found will be shown after running the `cmake` command after warnings about being unable to find them.
+## Compilar
 
-If you are on macOS, the steps are a little different. Assuming you are using the homebrew package manager, the recommended commands to obtain the dependencies and build are:
+Con [devkitPro](https://devkitpro.org/) (devkitARM, libctru, citro3d) instalado, en Windows desde PowerShell:
 
-	brew install cmake ffmpeg libzip qt5 sdl2 libedit lua pkg-config
-	mkdir build
-	cd build
-	cmake -DCMAKE_PREFIX_PATH=`brew --prefix qt5` ..
-	make
+```powershell
+tools\gs3d\build.ps1            # versión normal, con el perfil PGO de pgo/
+tools\gs3d\build.ps1 -Perf      # versión de medición (logs, hashes, A/B)
+```
 
-Note that you should not do a `make install` on macOS, as it will not work properly.
+El generador de natives (`tools/gs3d/gen_native.py`) traduce funciones Thumb del juego a C con la temporización exacta del intérprete. Necesita **tu ROM** (`--rom`). Ver [docs/3d/CONTRIBUTING.md](docs/3d/CONTRIBUTING.md).
 
-#### Windows developer building
+## Créditos y agradecimientos
 
-##### MSYS2
+- **mGBA:** creado por **Vicki Pfau (endrift)** y sus colaboradores. Este proyecto es un fork de mGBA y mantiene su licencia, la **Mozilla Public License 2.0** (ver [LICENSE](LICENSE)). El README original de mGBA está en [README.mgba.md](README.mgba.md).
+- **Golden Sun** y **Golden Sun: La Edad Perdida:** © 2001–2002 **Nintendo / Camelot Software Planning**. Gracias por estos juegos.
+- **Golden Sun Reloaded:** hack de **Caledor** y la comunidad [Golden Sun Hacking](http://forum.goldensunhacking.net/). Gracias por mantener vivo Golden Sun.
+- **devkitPro, libctru y citro3d:** las herramientas con las que se compila para 3DS.
+- **mGBA 3D / Golden Sun 3D:** [persluffy-cl](https://github.com/persluffy-cl).
 
-To build on Windows for development, using MSYS2 is recommended. Follow the installation steps found on their [website](https://msys2.github.io). Make sure you're running the 32-bit version ("MSYS2 MinGW 32-bit") (or the 64-bit version "MSYS2 MinGW 64-bit" if you want to build for x86_64) and run this additional command (including the braces) to install the needed dependencies (please note that this involves downloading over 1100MiB of packages, so it will take a long time):
+## Aviso legal
 
-	pacman -Sy --needed base-devel git ${MINGW_PACKAGE_PREFIX}-{cmake,ffmpeg,gcc,gdb,libelf,libepoxy,libzip,lua,pkgconf,qt5,SDL2,ntldd-git}
+Proyecto de fans, **sin fines de lucro y no afiliado a Nintendo, Camelot ni a los autores de mGBA**. Golden Sun es marca registrada de Nintendo. **Este repositorio no contiene ROMs, BIOS ni recursos gráficos o de audio de ningún juego.** Las funciones específicas de Golden Sun trabajan sobre los datos de tu propia copia, en tiempo de ejecución.
 
-Check out the source code by running this command:
-
-	git clone https://github.com/mgba-emu/mgba.git
-
-Then finally build it by running these commands:
-
-	mkdir -p mgba/build
-	cd mgba/build
-	cmake .. -G "MSYS Makefiles"
-	make -j$(nproc --ignore=1)
-
-Please note that this build of mGBA for Windows is not suitable for distribution, due to the scattering of DLLs it needs to run, but is perfect for development. However, if distributing such a build is desired (e.g. for testing on machines that don't have the MSYS2 environment installed), running `cpack -G ZIP` will prepare a zip file with all of the necessary DLLs.
-
-##### Visual Studio
-
-To build using Visual Studio is a similarly complicated setup. To begin you will need to install [vcpkg](https://github.com/Microsoft/vcpkg). After installing vcpkg you will need to install several additional packages:
-
-    vcpkg install ffmpeg[vpx,x264] libepoxy libpng libzip lua sdl2 sqlite3
-
-Note that this installation won't support hardware accelerated video encoding on Nvidia hardware. If you care about this, you'll need to install CUDA beforehand, and then substitute `ffmpeg[vpx,x264,nvcodec]` into the previous command.
-
-You will also need to install Qt. Unfortunately due to Qt being owned and run by an ailing company as opposed to a reasonable organization there is no longer an offline open source edition installer for the latest version, so you'll need to either fall back to an [old version installer](https://download.qt.io/archive/qt/5.12/5.12.9/qt-opensource-windows-x86-5.12.9.exe) (which wants you to create an otherwise-useless account, but you can bypass temporarily setting an invalid proxy or otherwise disabling networking), use the online installer (which requires an account regardless), or use vcpkg to build it (slowly). None of these are great options. For the installer you'll want to install the applicable MSVC versions. Note that the offline installers do not support MSVC 2019. For vcpkg you'll want to install it as such, which will take quite a while, especially on quad core or less computers:
-
-    vcpkg install qt5-base qt5-multimedia
-
-Next, open Visual Studio, select Clone Repository, and enter `https://github.com/mgba-emu/mgba.git`. When Visual Studio is done cloning, go to File > CMake and open the CMakeLists.txt file at the root of the checked out repository. From there, mGBA can be developed in Visual Studio similarly to other Visual Studio CMake projects.
-
-#### Toolchain building
-
-If you have devkitARM (for 3DS), devkitPPC (for Wii), devkitA64 (for Switch), or vitasdk (for PS Vita), you can use the following commands for building:
-
-	mkdir build
-	cd build
-	cmake -DCMAKE_TOOLCHAIN_FILE=../src/platform/3ds/CMakeToolchain.txt ..
-	make
-
-Replace the `-DCMAKE_TOOLCHAIN_FILE` parameter for the following platforms:
-
-- 3DS: `../src/platform/3ds/CMakeToolchain.txt`
-- Switch: `../src/platform/switch/CMakeToolchain.txt`
-- Vita: `../src/platform/psp2/CMakeToolchain.vitasdk`
-- Wii: `../src/platform/wii/CMakeToolchain.txt`
-
-### Dependencies
-
-mGBA has no hard dependencies, however, the following optional dependencies are required for specific features. The features will be disabled if the dependencies can't be found.
-
-- Qt 5: for the GUI frontend. Qt Multimedia or SDL are required for audio.
-- SDL: for a more basic frontend and gamepad support in the Qt frontend. SDL 2 is recommended, but 1.2 is supported.
-- zlib and libpng: for screenshot support and savestate-in-PNG support.
-- libedit: for command-line debugger support.
-- ffmpeg or libav: for video, GIF, WebP, and APNG recording.
-- libzip or zlib: for loading ROMs stored in zip files.
-- SQLite3: for game databases.
-- libelf: for ELF loading.
-- Lua: for scripting.
-- json-c: for the scripting `storage` API.
-
-SQLite3, libpng, and zlib are included with the emulator, so they do not need to be externally compiled first.
-
-Footnotes
----------
-
-<a name="missing">[1]</a> Currently missing features are
-
-- OBJ window for modes 3, 4 and 5 ([Bug #5](http://mgba.io/b/5))
-
-<a name="flashdetect">[2]</a> Flash memory size detection does not work in some cases. These can be configured at runtime, but filing a bug is recommended if such a case is encountered.
-
-<a name="osxver">[3]</a> 10.9 is only needed for the Qt port. It may be possible to build or run the Qt port on 10.7 or older, but this is not officially supported. The SDL port is known to work on 10.5, and may work on older.
-
-[downloads]: http://mgba.io/downloads.html
-[source]: https://github.com/mgba-emu/mgba/
-
-Copyright
----------
-
-mGBA is Copyright © 2013 – 2026 Jeffrey Pfau. It is distributed under the [Mozilla Public License version 2.0](https://www.mozilla.org/MPL/2.0/). A copy of the license is available in the distributed LICENSE file.
-
-mGBA contains the following third-party libraries:
-
-- [inih](https://github.com/benhoyt/inih), which is copyright © 2009 – 2020 Ben Hoyt and used under a BSD 3-clause license.
-- [LZMA SDK](http://www.7-zip.org/sdk.html), which is public domain.
-- [MurmurHash3](https://github.com/aappleby/smhasher) implementation by Austin Appleby, which is public domain.
-- [getopt for MSVC](https://github.com/skandhurkat/Getopt-for-Visual-Studio/), which is public domain.
-- [SQLite3](https://www.sqlite.org), which is public domain.
-
-If you are a game publisher and wish to license mGBA for commercial usage, please email [licensing@mgba.io](mailto:licensing@mgba.io) for more information.
+---
+
+<a name="english"></a>
+## English
+
+**Golden Sun 3D** is a special edition for **Golden Sun** and **Golden Sun: The Lost Age** on the **Nintendo 3DS**, built on **mGBA 3D**: a fork of [mGBA](https://mgba.io) that shows any Game Boy Advance game in **real stereoscopic 3D**.
+
+> ⚠️ **Beta (v0.1).** Playable, not everything is polished yet. We need help testing it on more consoles and games.
+
+**Any GBA game (mGBA 3D):** stereoscopic 3D (backgrounds and sprites on separate depth layers, following the 3D slider), plus emulator speed-ups for the 3DS (faster CPU emulation, PGO profile, hot/cold code layout).
+
+**Golden Sun 3D (GS1 and The Lost Age, Spanish ROMs):**
+- 3D title screen, with the "TM" replaced by our **"3D"** mark;
+- minimap, dialogs, menus and battle menus on the bottom screen;
+- floating battle effects and full-screen battle backgrounds;
+- choice of field leader;
+- a slow-audio mode for the Old 3DS;
+- natives (native code for the game's heaviest routines) that run **GS1 at full speed on the New 3DS**.
+
+All options are in mGBA's menu, under **Golden Sun**.
+
+**Compatibility:**
+- **New 3DS:** GS1 is the only game optimized almost completely (full speed); The Lost Age is in progress (nearly full speed).
+- **Old 3DS / 2DS:** GS1 optimization in progress (~20–27 fps); The Lost Age is on hold until GS1 is done (it runs, slower).
+- All four games (GS1, The Lost Age, Reloaded, Reloaded 2) boot and play on Old and New 3DS.
+- **Other GBA games:** generic 3D works (tried: Mario & Luigi, Minish Cap, Metroid: Zero Mission, Pokémon Emerald/FireRed, DBZ: Legacy of Goku II, FFTA, Mega Man Zero); their dual-screen layouts are not mapped yet.
+- **ROM hashes:** see the table above.
+
+**Install:**
+1. Copy `mgba.3dsx` from [Releases](../../releases) to `sd:/3ds/mgba/` (needs Luma3DS + the Homebrew Launcher, and `sd:/3ds/dspfirm.cdc` for sound).
+2. Add **your own legally dumped ROM**. No ROMs or game files are included.
+3. **Golden Sun Reloaded:** get the patch from its official source and apply it to your own ROM.
+
+**Help wanted:**
+- Old 3DS / 2DS testing;
+- performance logs from the measurement build (`perf_det.log`);
+- dual-screen and depth layouts for other games;
+- design and UI ideas for Golden Sun.
+
+See [docs/3d/CONTRIBUTING.md](docs/3d/CONTRIBUTING.md).
+
+**Credits:**
+- **mGBA** by **Vicki Pfau (endrift)** and contributors (MPL-2.0, kept by this fork);
+- **Golden Sun** © **Nintendo / Camelot Software Planning**;
+- **Golden Sun Reloaded** by **Caledor** and the Golden Sun Hacking community;
+- **devkitPro / libctru / citro3d**;
+- **mGBA 3D / Golden Sun 3D** by [persluffy-cl](https://github.com/persluffy-cl).
+
+**Legal:** a non-profit fan project, not affiliated with Nintendo, Camelot or the mGBA authors. No ROMs, BIOS or game assets are included; Golden Sun features work on your own copy's data at run time.

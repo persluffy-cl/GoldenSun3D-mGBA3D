@@ -244,6 +244,12 @@ static void _analyzeForIdleLoop(struct GBA* gba, struct ARMCore* cpu, uint32_t a
 	}
 }
 
+#ifdef GS_PERF_LOG
+// Idle-loop removal at work (perf_det.log): branches to gba->idleLoop and
+// the halts they led to.
+unsigned gsIdleHits, gsIdleHalts;
+#endif
+
 static void GBASetActiveRegion(struct ARMCore* cpu, uint32_t address) {
 	struct GBA* gba = (struct GBA*) cpu->master;
 	struct GBAMemory* memory = &gba->memory;
@@ -251,8 +257,14 @@ static void GBASetActiveRegion(struct ARMCore* cpu, uint32_t address) {
 	int newRegion = address >> BASE_OFFSET;
 	if (gba->idleOptimization >= IDLE_LOOP_REMOVE && memory->activeRegion != GBA_REGION_BIOS) {
 		if (address == gba->idleLoop) {
+#ifdef GS_PERF_LOG
+			++gsIdleHits;
+#endif
 			if (gba->haltPending) {
 				gba->haltPending = false;
+#ifdef GS_PERF_LOG
+				++gsIdleHalts;
+#endif
 				GBAHalt(gba);
 			} else {
 				gba->haltPending = true;
@@ -822,12 +834,27 @@ uint32_t GBALoad8(struct ARMCore* cpu, uint32_t address, int* cycleCounter) {
 #define STORE_BAD \
 	mLOG(GBA_MEM, GAME_ERROR, "Bad memory Store32: 0x%08X", address);
 
+#if defined(__3DS__) && defined(GS_DIAGNOSTICS)
+// Golden Sun HLE investigation (shadow-only diagnostic, see m4a_shadow.c):
+// find out what, besides the audio mixer's own ARM routine, writes to a
+// type&0x40 channel's count/fw fields (chan+0x18/+0x1C) -- gsWatchChanAddr
+// is 0 (disabled) unless m4a_shadow.c locks onto a specific channel address.
+uint32_t gsWatchChanAddr = 0;
+extern void gsChanFieldWrite(struct ARMCore* cpu, uint32_t address, uint32_t value);
+#endif
+
 void GBAStore32(struct ARMCore* cpu, uint32_t address, int32_t value, int* cycleCounter) {
 	struct GBA* gba = (struct GBA*) cpu->master;
 	struct GBAMemory* memory = &gba->memory;
 	int wait = 0;
 	int32_t oldValue;
 	char* waitstatesRegion = memory->waitstatesNonseq32;
+
+#if defined(__3DS__) && defined(GS_DIAGNOSTICS)
+	if (gsWatchChanAddr && (address == gsWatchChanAddr + 0x18 || address == gsWatchChanAddr + 0x1C)) {
+		gsChanFieldWrite(cpu, address, (uint32_t) value);
+	}
+#endif
 
 	switch (address >> BASE_OFFSET) {
 	case GBA_REGION_EWRAM:
@@ -1105,6 +1132,161 @@ void GBAStore8(struct ARMCore* cpu, uint32_t address, int8_t value, int* cycleCo
 	}
 }
 
+#ifdef __3DS__
+// Direct paths for the interpreter's EWRAM/IWRAM loads and stores, called
+// straight from the ARM/Thumb instruction handlers (so LTO can inline them)
+// instead of through cpu->memory.*. Each does exactly what the matching
+// GBALoad/GBAStore case does, including wait states and the prefetch stall;
+// any other region, or a replaced memory callback (debugger), takes the
+// normal path.
+static inline bool _gsFastRam(struct ARMCore* cpu, uint32_t address) {
+	UNUSED(cpu);
+	return ((address >> BASE_OFFSET) - GBA_REGION_EWRAM) <= 1;
+}
+
+// In-bounds cartridge ROM reads (Thumb literal pools, tables): the LOAD_CART
+// path of GBALoad32/16/8 -- region wait states + 2, no prefetch stall since
+// the address is not below ROM0. Returns false for anything else.
+static inline bool _gsFastRom(struct GBAMemory* memory, uint32_t address, uint32_t lastRegion, uint32_t size) {
+	uint32_t region = address >> BASE_OFFSET;
+	return region >= GBA_REGION_ROM0 && region <= lastRegion && (address & (GBA_SIZE_ROM0 - size)) < memory->romSize;
+}
+
+uint32_t GBAFastLoad32(struct ARMCore* cpu, uint32_t address, int* cycleCounter) {
+	if (UNLIKELY(cpu->memory.load32 != GBALoad32)) {
+		return cpu->memory.load32(cpu, address, cycleCounter);
+	}
+	struct GBAMemory* memory = &((struct GBA*) cpu->master)->memory;
+	if (!_gsFastRam(cpu, address)) {
+		if (!_gsFastRom(memory, address, GBA_REGION_ROM2_EX, 4)) {
+			return GBALoad32(cpu, address, cycleCounter);
+		}
+		uint32_t value;
+		LOAD_32(value, address & (GBA_SIZE_ROM0 - 4), memory->rom);
+		*cycleCounter += memory->waitstatesNonseq32[address >> BASE_OFFSET] + 2;
+		int rotate = (address & 3) << 3;
+		return ROR(value, rotate);
+	}
+	uint32_t value;
+	int wait = 2;
+	if ((address >> BASE_OFFSET) == GBA_REGION_IWRAM) {
+		LOAD_32(value, address & (GBA_SIZE_IWRAM - 4), memory->iwram);
+	} else {
+		LOAD_32(value, address & (GBA_SIZE_EWRAM - 4), memory->wram);
+		wait += memory->waitstatesNonseq32[GBA_REGION_EWRAM];
+	}
+	*cycleCounter += GBAMemoryStall(cpu, wait);
+	int rotate = (address & 3) << 3;
+	return ROR(value, rotate);
+}
+
+uint32_t GBAFastLoad16(struct ARMCore* cpu, uint32_t address, int* cycleCounter) {
+	if (UNLIKELY(cpu->memory.load16 != GBALoad16)) {
+		return cpu->memory.load16(cpu, address, cycleCounter);
+	}
+	struct GBAMemory* memory = &((struct GBA*) cpu->master)->memory;
+	if (!_gsFastRam(cpu, address)) {
+		// ROM2_EX is left out: 16-bit reads there can be EEPROM.
+		if (!_gsFastRom(memory, address, GBA_REGION_ROM2, 2)) {
+			return GBALoad16(cpu, address, cycleCounter);
+		}
+		uint32_t value;
+		LOAD_16(value, address & (GBA_SIZE_ROM0 - 2), memory->rom);
+		*cycleCounter += memory->waitstatesNonseq16[address >> BASE_OFFSET] + 2;
+		int rotate = (address & 1) << 3;
+		return ROR(value, rotate);
+	}
+	uint32_t value;
+	int wait = 2;
+	if ((address >> BASE_OFFSET) == GBA_REGION_IWRAM) {
+		LOAD_16(value, address & (GBA_SIZE_IWRAM - 2), memory->iwram);
+	} else {
+		LOAD_16(value, address & (GBA_SIZE_EWRAM - 2), memory->wram);
+		wait += memory->waitstatesNonseq16[GBA_REGION_EWRAM];
+	}
+	*cycleCounter += GBAMemoryStall(cpu, wait);
+	int rotate = (address & 1) << 3;
+	return ROR(value, rotate);
+}
+
+uint32_t GBAFastLoad8(struct ARMCore* cpu, uint32_t address, int* cycleCounter) {
+	if (UNLIKELY(cpu->memory.load8 != GBALoad8)) {
+		return cpu->memory.load8(cpu, address, cycleCounter);
+	}
+	struct GBAMemory* memory = &((struct GBA*) cpu->master)->memory;
+	if (!_gsFastRam(cpu, address)) {
+		if (!_gsFastRom(memory, address, GBA_REGION_ROM2_EX, 1)) {
+			return GBALoad8(cpu, address, cycleCounter);
+		}
+		*cycleCounter += memory->waitstatesNonseq16[address >> BASE_OFFSET] + 2;
+		return ((uint8_t*) memory->rom)[address & (GBA_SIZE_ROM0 - 1)];
+	}
+	uint32_t value;
+	int wait = 2;
+	if ((address >> BASE_OFFSET) == GBA_REGION_IWRAM) {
+		value = ((uint8_t*) memory->iwram)[address & (GBA_SIZE_IWRAM - 1)];
+	} else {
+		value = ((uint8_t*) memory->wram)[address & (GBA_SIZE_EWRAM - 1)];
+		wait += memory->waitstatesNonseq16[GBA_REGION_EWRAM];
+	}
+	*cycleCounter += GBAMemoryStall(cpu, wait);
+	return value;
+}
+
+void GBAFastStore32(struct ARMCore* cpu, uint32_t address, int32_t value, int* cycleCounter) {
+#ifdef GS_DIAGNOSTICS
+	// GBAStore32 has a diagnostics watch on some addresses.
+	cpu->memory.store32(cpu, address, value, cycleCounter);
+	return;
+#endif
+	if (UNLIKELY(!_gsFastRam(cpu, address) || cpu->memory.store32 != GBAStore32)) {
+		cpu->memory.store32(cpu, address, value, cycleCounter);
+		return;
+	}
+	struct GBAMemory* memory = &((struct GBA*) cpu->master)->memory;
+	int wait = 1;
+	if ((address >> BASE_OFFSET) == GBA_REGION_IWRAM) {
+		STORE_32(value, address & (GBA_SIZE_IWRAM - 4), memory->iwram);
+	} else {
+		STORE_32(value, address & (GBA_SIZE_EWRAM - 4), memory->wram);
+		wait += memory->waitstatesNonseq32[GBA_REGION_EWRAM];
+	}
+	*cycleCounter += GBAMemoryStall(cpu, wait);
+}
+
+void GBAFastStore16(struct ARMCore* cpu, uint32_t address, int16_t value, int* cycleCounter) {
+	if (UNLIKELY(!_gsFastRam(cpu, address) || cpu->memory.store16 != GBAStore16)) {
+		cpu->memory.store16(cpu, address, value, cycleCounter);
+		return;
+	}
+	struct GBAMemory* memory = &((struct GBA*) cpu->master)->memory;
+	int wait = 1;
+	if ((address >> BASE_OFFSET) == GBA_REGION_IWRAM) {
+		STORE_16(value, address & (GBA_SIZE_IWRAM - 2), memory->iwram);
+	} else {
+		STORE_16(value, address & (GBA_SIZE_EWRAM - 2), memory->wram);
+		wait += memory->waitstatesNonseq16[GBA_REGION_EWRAM];
+	}
+	*cycleCounter += GBAMemoryStall(cpu, wait);
+}
+
+void GBAFastStore8(struct ARMCore* cpu, uint32_t address, int8_t value, int* cycleCounter) {
+	if (UNLIKELY(!_gsFastRam(cpu, address) || cpu->memory.store8 != GBAStore8)) {
+		cpu->memory.store8(cpu, address, value, cycleCounter);
+		return;
+	}
+	struct GBAMemory* memory = &((struct GBA*) cpu->master)->memory;
+	int wait = 1;
+	if ((address >> BASE_OFFSET) == GBA_REGION_IWRAM) {
+		((int8_t*) memory->iwram)[address & (GBA_SIZE_IWRAM - 1)] = value;
+	} else {
+		((int8_t*) memory->wram)[address & (GBA_SIZE_EWRAM - 1)] = value;
+		wait += memory->waitstatesNonseq16[GBA_REGION_EWRAM];
+	}
+	*cycleCounter += GBAMemoryStall(cpu, wait);
+}
+#endif
+
 uint32_t GBAView32(struct ARMCore* cpu, uint32_t address) {
 	struct GBA* gba = (struct GBA*) cpu->master;
 	uint32_t value = 0;
@@ -1217,10 +1399,17 @@ uint8_t GBAView8(struct ARMCore* cpu, uint32_t address) {
 	return value;
 }
 
+// Bumped whenever IWRAM may change other than by an instruction: an IRQ
+// (its handler runs before the CPU gets back), a DMA into IWRAM, a patch,
+// a state load or reset. A native loop stopped for an event that finds it
+// unchanged on resuming knows its code is still there (gs_blend.c).
+uint32_t gsIwramWriteGen;
+
 void GBAPatch32(struct ARMCore* cpu, uint32_t address, int32_t value, int32_t* old) {
 	struct GBA* gba = (struct GBA*) cpu->master;
 	struct GBAMemory* memory = &gba->memory;
 	int32_t oldValue = -1;
+	++gsIwramWriteGen;
 
 	switch (address >> BASE_OFFSET) {
 	case GBA_REGION_EWRAM:
@@ -1295,6 +1484,7 @@ void GBAPatch16(struct ARMCore* cpu, uint32_t address, int16_t value, int16_t* o
 	struct GBA* gba = (struct GBA*) cpu->master;
 	struct GBAMemory* memory = &gba->memory;
 	int16_t oldValue = -1;
+	++gsIwramWriteGen;
 
 	switch (address >> BASE_OFFSET) {
 	case GBA_REGION_EWRAM:
@@ -1376,6 +1566,7 @@ void GBAPatch8(struct ARMCore* cpu, uint32_t address, int8_t value, int8_t* old)
 	struct GBA* gba = (struct GBA*) cpu->master;
 	struct GBAMemory* memory = &gba->memory;
 	int8_t oldValue = -1;
+	++gsIwramWriteGen;
 	int16_t alignedValue;
 
 	switch (address >> BASE_OFFSET) {
@@ -1683,6 +1874,150 @@ uint32_t GBAStoreMultiple(struct ARMCore* cpu, uint32_t address, int mask, enum 
 	return address | addressMisalign;
 }
 
+#ifdef __3DS__
+// Every branch calls setActiveRegion. When it stays in the same, valid
+// region and idle-loop handling is off (Golden Sun ends up IGNORE), the
+// full function only does the four assignments below; do just those here so
+// LTO can inline them into ARMWritePC/ThumbWritePC.
+void GBAFastSetActiveRegion(struct ARMCore* cpu, uint32_t address) {
+	struct GBA* gba = (struct GBA*) cpu->master;
+	struct GBAMemory* memory = &gba->memory;
+	int newRegion = address >> BASE_OFFSET;
+	if (LIKELY(cpu->memory.setActiveRegion == GBASetActiveRegion && gba->idleOptimization < IDLE_LOOP_REMOVE
+	    && newRegion == memory->activeRegion
+	    && (newRegion < GBA_REGION_ROM0 || (address & (GBA_SIZE_ROM0 - 1)) < memory->romSize))) {
+		gba->lastJump = address;
+		memory->lastPrefetchedPc = 0;
+		if (cpu->cpsr.t) {
+			cpu->memory.activeMask |= WORD_SIZE_THUMB;
+		} else {
+			cpu->memory.activeMask &= -WORD_SIZE_ARM;
+		}
+		return;
+	}
+	cpu->memory.setActiveRegion(cpu, address);
+}
+
+// For native paths over ROM code (gs_particles.c): whether a branch within
+// the current region takes the short path above (lastJump, lastPrefetchedPc
+// and activeMask only).
+bool gsPlainBranches(struct ARMCore* cpu) {
+	struct GBA* gba = (struct GBA*) cpu->master;
+	return cpu->memory.setActiveRegion == GBASetActiveRegion && gba->idleOptimization < IDLE_LOOP_REMOVE;
+}
+
+// For native paths storing to VRAM (gs_mixout.c): STORE_VRAM's stall, with
+// cpu->cycles set to where the storing instruction started.
+int32_t gsMemoryStallVRAM(struct GBA* gba, int32_t wait, int extra) {
+	return GBAMemoryStallVRAM(gba, wait, extra);
+}
+
+// LDM/STM (push/pop, block copies) on EWRAM/IWRAM, walking only the listed
+// registers instead of testing all 16 mask bits. Same address math, wait
+// states and prefetch stall as GBALoadMultiple/GBAStoreMultiple; an empty
+// register list, any other region or a replaced callback takes those.
+static inline bool _gsFastMultipleStart(struct ARMCore* cpu, uint32_t* address, int mask, enum LSMDirection direction, int* popcount, int* offset) {
+	*offset = 4;
+	*popcount = 0;
+	if (direction & LSM_D) {
+		*offset = -4;
+		*popcount = popcount32(mask);
+		*address -= (*popcount << 2) - 4;
+	}
+	if (direction & LSM_B) {
+		*address += *offset;
+	}
+	return mask && _gsFastRam(cpu, *address);
+}
+
+static inline uint32_t _gsFastMultipleEnd(uint32_t address, enum LSMDirection direction, int popcount, int offset) {
+	if (direction & LSM_B) {
+		address -= offset;
+	}
+	if (direction & LSM_D) {
+		address -= (popcount << 2) + 4;
+	}
+	return address;
+}
+
+uint32_t GBAFastLoadMultiple(struct ARMCore* cpu, uint32_t address, int mask, enum LSMDirection direction, int* cycleCounter) {
+	if (UNLIKELY(cpu->memory.loadMultiple != GBALoadMultiple)) {
+		return cpu->memory.loadMultiple(cpu, address, mask, direction, cycleCounter);
+	}
+	uint32_t start = address;
+	int popcount, offset;
+	if (!_gsFastMultipleStart(cpu, &address, mask, direction, &popcount, &offset)) {
+		return GBALoadMultiple(cpu, start, mask, direction, cycleCounter);
+	}
+	struct GBAMemory* memory = &((struct GBA*) cpu->master)->memory;
+	uint32_t addressMisalign = address & 0x3;
+	address &= 0xFFFFFFFC;
+	int wait;
+	uint32_t m = mask;
+	if ((address >> BASE_OFFSET) == GBA_REGION_IWRAM) {
+		wait = memory->waitstatesSeq32[GBA_REGION_IWRAM] - memory->waitstatesNonseq32[GBA_REGION_IWRAM];
+		while (m) {
+			int i = 31 - __builtin_clz(m & -m);
+			m &= m - 1;
+			LOAD_32(cpu->gprs[i], address & (GBA_SIZE_IWRAM - 4), memory->iwram);
+			address += 4;
+		}
+		wait += popcount32(mask);
+	} else {
+		int seq = memory->waitstatesSeq32[GBA_REGION_EWRAM];
+		wait = seq - memory->waitstatesNonseq32[GBA_REGION_EWRAM];
+		while (m) {
+			int i = 31 - __builtin_clz(m & -m);
+			m &= m - 1;
+			LOAD_32(cpu->gprs[i], address & (GBA_SIZE_EWRAM - 4), memory->wram);
+			wait += seq + 1;
+			address += 4;
+		}
+	}
+	++wait;
+	*cycleCounter += GBAMemoryStall(cpu, wait);
+	return _gsFastMultipleEnd(address, direction, popcount, offset) | addressMisalign;
+}
+
+uint32_t GBAFastStoreMultiple(struct ARMCore* cpu, uint32_t address, int mask, enum LSMDirection direction, int* cycleCounter) {
+	if (UNLIKELY(cpu->memory.storeMultiple != GBAStoreMultiple)) {
+		return cpu->memory.storeMultiple(cpu, address, mask, direction, cycleCounter);
+	}
+	uint32_t start = address;
+	int popcount, offset;
+	if (!_gsFastMultipleStart(cpu, &address, mask, direction, &popcount, &offset)) {
+		return GBAStoreMultiple(cpu, start, mask, direction, cycleCounter);
+	}
+	struct GBAMemory* memory = &((struct GBA*) cpu->master)->memory;
+	uint32_t addressMisalign = address & 0x3;
+	address &= 0xFFFFFFFC;
+	int wait;
+	uint32_t m = mask;
+	bool iwram = (address >> BASE_OFFSET) == GBA_REGION_IWRAM;
+	// STORE_IWRAM adds no per-register wait; STORE_EWRAM adds the seq one.
+	int seq = iwram ? 0 : memory->waitstatesSeq32[GBA_REGION_EWRAM];
+	int region = address >> BASE_OFFSET;
+	wait = memory->waitstatesSeq32[region] - memory->waitstatesNonseq32[region];
+	while (m) {
+		int i = 31 - __builtin_clz(m & -m);
+		m &= m - 1;
+		uint32_t value = cpu->gprs[i];
+		if (i == ARM_PC) {
+			value += WORD_SIZE_ARM;
+		}
+		if (iwram) {
+			STORE_32(value, address & (GBA_SIZE_IWRAM - 4), memory->iwram);
+		} else {
+			STORE_32(value, address & (GBA_SIZE_EWRAM - 4), memory->wram);
+		}
+		wait += seq + 1;
+		address += 4;
+	}
+	*cycleCounter += GBAMemoryStall(cpu, wait);
+	return _gsFastMultipleEnd(address, direction, popcount, offset) | addressMisalign;
+}
+#endif
+
 void GBAAdjustWaitstates(struct GBA* gba, uint16_t parameters) {
 	struct GBAMemory* memory = &gba->memory;
 	struct ARMCore* cpu = gba->cpu;
@@ -1777,6 +2112,12 @@ void GBAAdjustEWRAMWaitstates(struct GBA* gba, uint16_t parameters) {
 	}
 }
 
+#ifdef __3DS__
+// The prefetch-buffer part out of line: inlined into every load / store
+// handler, its loop made them save nine registers even on the fast path.
+static int32_t _gsMemoryStallPrefetch(struct ARMCore* cpu, int32_t wait) __attribute__((noinline));
+#endif
+
 int32_t GBAMemoryStall(struct ARMCore* cpu, int32_t wait) {
 	struct GBA* gba = (struct GBA*) cpu->master;
 	struct GBAMemory* memory = &gba->memory;
@@ -1785,6 +2126,13 @@ int32_t GBAMemoryStall(struct ARMCore* cpu, int32_t wait) {
 		// The wait is the stall
 		return wait;
 	}
+#ifdef __3DS__
+	return _gsMemoryStallPrefetch(cpu, wait);
+}
+
+static int32_t _gsMemoryStallPrefetch(struct ARMCore* cpu, int32_t wait) {
+	struct GBAMemory* memory = &((struct GBA*) cpu->master)->memory;
+#endif
 
 	int32_t previousLoads = 0;
 

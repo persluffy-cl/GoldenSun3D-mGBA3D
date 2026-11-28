@@ -1,0 +1,2876 @@
+/* Native paths for two always-resident Golden Sun IWRAM ARM routines that
+ * the exact instruction profile (gs_codeprof.c, slot 6 test) showed as ~17%
+ * of everything still interpreted, on the map and in battle alike:
+ *
+ *  - 0x03000B78: the sound mixer's output stage, 88 times a frame (352
+ *    samples, 4 per pass). Packs the 4 mix words at r0 into the 8-bit PCM
+ *    buffers ([r5] and [r5 + 0x630]), then seeds the next frame's mix
+ *    buffer with the echo of the old PCM samples (x >> 18 + old >> 19,
+ *    +40 when negative) and stores it back at r0. A pass whose mix words
+ *    need clipping (any (w ^ w << 1) & 0x80008000) is left to the game's
+ *    own clipping path.
+ *  - 0x030001E8: the integer square root loop (r0 = isqrt(r1), 8 rounds of
+ *    two trial squares).
+ *
+ * Later additions further down, each with its own comment: the mixer's
+ * inner loops, the library's division core, matrix transforms and byte
+ * decoder, and two IWRAM overlay loops (sprite list scan, tile copy).
+ *
+ * Same rules as gs_blend.c: exact registers, flags, memory order and cycle
+ * counts (gs_native.h), a pass only runs when its worst case ends before
+ * the next event, and the code is checked word for word first.
+ */
+#include "gs_native.h"
+
+#include <string.h>
+
+#include "gs_sig.h"
+
+#define GS_MIXOUT_PC 0x03000B78u
+#define GS_MIXOUT_EXIT 0x03000C7Cu
+#define GS_MIXCLIP_PC 0x03000AECu
+#define GS_MIXOUT_LITERAL 0x03000B5Cu // "str lr, [pc]" target, data
+#define GS_MIXLOOP_PC 0x03000920u
+#define GS_MIXLOOP_EXIT 0x0300096Cu
+#define GS2_MIXLOOP_PC 0x03000B48u
+#define GS_ISQRT_PC 0x030001E8u
+#define GS_ISQRT_EXIT 0x03000210u
+
+
+// 0x03000AEC-0x03000B58: the clipping subroutine and the per-word calls.
+
+
+
+#ifdef GS_NO_BLEND_HLE
+bool gsHleMixOutEnabled = false;
+#else
+bool gsHleMixOutEnabled = true;
+#endif
+unsigned gsMixOutPasses = 0;
+unsigned gsIsqrtRounds = 0;
+unsigned gsMixLoopSamples = 0;
+unsigned gsMixClipPasses = 0;
+// The mixing loop (_mixLoopSteps): [5] entries in all, [6] of them inside
+// the loop (resuming); [0] not usable / code differs; stops by reason: [1]
+// mix word not RAM, [2] sample ends (blle), [3] sample byte unreadable, [4]
+// the next event.
+unsigned gsMixLoopFail[7];
+static int gsMixLoopWhy;
+// Output passes run (partly) one instruction at a time (_mixOutSteps).
+unsigned gsMixOutStepRuns = 0;
+
+// The `n` IWRAM words at `pc` hash to `hash` (gs_sig.h).
+#define GS_SIG(N, HASH) (N), (HASH)
+static bool _sigAt(struct GBA* gba, uint32_t pc, int n, uint32_t hash) {
+	return gsSig32((const uint8_t*) gba->memory.iwram + (pc & (GBA_SIZE_IWRAM - 1)), n) == hash;
+}
+
+static inline uint32_t _asr(uint32_t value, int shift) {
+	return (uint32_t) ((int32_t) value >> shift);
+}
+
+// One echo step of the output pass for mix word x (two 16-bit halves) with
+// the old samples' bytes at the top of fp / ip.
+static inline uint32_t _echo(struct GsNative* b, uint32_t x, uint32_t fp, uint32_t ip) {
+	// asrs r6, x, #18; adds r6, r6, fp, asr #19; addmi r6, r6, #40;
+	// ror x, x, #16; asrs r7, x, #18; adds r7, r7, ip, asr #19;
+	// addmi r7, r7, #40; adds x, r7, r6, lsl #16
+	uint32_t* r = b->r;
+	r[6] = gsnAdds(b, _asr(x, 18), _asr(fp, 19));
+	if (b->n) {
+		r[6] += 40;
+	}
+	x = ROR(x, 16);
+	r[7] = gsnAdds(b, _asr(x, 18), _asr(ip, 19));
+	if (b->n) {
+		r[7] += 40;
+	}
+	b->cycles += 8 * b->p;
+	return gsnAdds(b, r[7], r[6] << 16);
+}
+
+// The clipping subroutine at 0x03000AEC on r6 (two 16-bit halves of a mix
+// word whose top bits overflowed), returning with bx lr; the bl's own cost
+// is counted by the caller.
+static void _mixClip(struct GsNative* b) {
+	uint32_t* r = b->r;
+	// ror r7, r6, #16; adds r7, r7, r7; bvc 1f; orr r6, r6, #0x4000;
+	// bic r6, r6, #0x3FC0; submi r6, r6, #0x40
+	r[7] = ROR(r[6], 16);
+	r[7] = gsnAdds(b, r[7], r[7]);
+	b->cycles += 2 * b->p;
+	gsnBranch(b, !b->v);
+	if (b->v) {
+		r[6] |= 0x4000;
+		r[6] &= ~0x3FC0u;
+		if (b->n) {
+			r[6] -= 0x40;
+		}
+		b->cycles += 3 * b->p;
+	}
+	// 1: adds r7, r6, r6; bxvc lr; orr r6, r6, #0x40000000;
+	// bic r6, r6, #0x3FC00000; submi r6, r6, #0x400000; bx lr
+	r[7] = gsnAdds(b, r[6], r[6]);
+	b->cycles += b->p;
+	if (!b->v) {
+		b->cycles += b->p + b->branch;
+		return;
+	}
+	b->cycles += b->p;
+	r[6] |= 0x40000000;
+	r[6] &= ~0x3FC00000u;
+	if (b->n) {
+		r[6] -= 0x400000;
+	}
+	b->cycles += 3 * b->p + b->p + b->branch;
+}
+
+static bool _mixOutPass(struct GsNative* b) {
+	uint32_t* r = b->r;
+	uint32_t mix = r[0];
+	uint32_t pcm = r[5];
+	if (!gsnIwram(mix) || (mix & 3) || (mix & (GBA_SIZE_IWRAM - 1)) > GBA_SIZE_IWRAM - 16 || !gsnRam(pcm) || !gsnRam(pcm + 0x633)) {
+		return false;
+	}
+	// ldm r0, {r1-r4}; up to 4x (eor r6, rN, rN, lsl #1; ands r6, r6, lr)
+	// (eoreq/andseq once one is nonzero; C and V kept: register operand,
+	// no shift); bne to the clipping path at 0x03000B1C if one was.
+	gsnLoadMultiple(b, mix, 1, 4);
+	int i;
+	for (i = 1; i <= 4; ++i) {
+		r[6] = (r[i] ^ (r[i] << 1)) & r[14];
+		if (r[6]) {
+			break;
+		}
+	}
+	b->n = r[6] >> 31;
+	b->z = !r[6];
+	b->cycles += 8 * b->p;
+	gsnBranch(b, !b->z);
+	if (!b->z) {
+		++gsMixClipPasses;
+		// mov r6, rN; bl 0x03000AEC; mov rN, r6 for each word, then
+		// mov lr, #0x80000000; orr lr, lr, lr, lsr #16; str lr, [pc]
+		// (0x03000B5C); b 0x03000BA0
+		for (i = 1; i <= 4; ++i) {
+			b->cycles += b->p + b->p + b->branch;
+			r[6] = r[i];
+			_mixClip(b);
+			r[i] = r[6];
+			b->cycles += b->p;
+		}
+		r[14] = 0x80008000u;
+		b->cycles += 2 * b->p;
+		gsnStore32(b, GS_MIXOUT_LITERAL, r[14]);
+		b->cycles += b->p + b->branch;
+	}
+
+	// Pack to 8-bit PCM: high bytes of each half, two buffers.
+	uint32_t sl = r[10];
+	r[6] = r[8] & ROR(r[1], 15);
+	r[7] = r[8] & ROR(r[2], 15);
+	r[6] = r[7] | (r[6] >> 8);
+	r[11] = r[8] & ROR(r[3], 15);
+	r[7] = r[8] & ROR(r[4], 15);
+	r[7] |= r[11] >> 8;
+	r[11] = r[6] & ~_asr(sl, 15);
+	r[11] |= r[7] << 16;
+	r[7] &= _asr(sl, 15);
+	r[7] |= r[6] >> 16;
+	b->cycles += 10 * b->p;
+	r[12] = gsnLoad32(b, pcm + 0x630);
+	gsnStore32(b, pcm + 0x630, r[11]);
+	r[11] = gsnLoad32(b, pcm);
+	gsnStore32(b, pcm, r[7]);
+	r[5] = pcm + 4;
+
+	// Echo of the old samples into the next mix (r4, r2, r3, r1 in turn).
+	r[4] = _echo(b, r[4], r[11], r[12]);
+	r[11] = ROR(r[11], 16);
+	r[12] = ROR(r[12], 16);
+	r[2] = _echo(b, r[2], r[11], r[12]);
+	r[11] = ROR(r[11], 8);
+	r[12] = ROR(r[12], 8);
+	r[3] = _echo(b, r[3], r[11], r[12]);
+	r[11] = ROR(r[11], 16);
+	r[12] = ROR(r[12], 16);
+	r[1] = _echo(b, r[1], r[11], r[12]);
+	b->cycles += 6 * b->p;
+
+	// stmia r0!, {r1-r4}; subs r9, r9, #4; bgt
+	gsnStoreMultiple(b, mix, 1, 4);
+	r[0] = mix + 16;
+	r[9] = gsnSubs(b, r[9], 4);
+	b->cycles += b->p;
+	gsnBranch(b, gsnGt(b));
+	return true;
+}
+
+/* The output pass one instruction at a time (idx 0-64 = 0x03000B78 + 4 *
+ * idx), for the passes that don't fit before the next event as a whole
+ * (most of them in a battle's effects: an event every ~200 cycles): each
+ * instruction starts only if the interpreter's would (cycles < nextEvent),
+ * so it stops exactly where the interpreter would stop, and is entered
+ * again at any instruction of the pass (arm.c checks the PC range).
+ * Returns the index it stopped at (event), 65 after the closing bgt
+ * (gsnGt tells whether it loops), or -1 after the bne to the clipping path
+ * (left to the interpreter, at 0x03000B1C).
+ */
+#define GS_MIXOUT_CLIP_BRANCH 0x03000B1Cu
+
+static inline void _asrsFlags(struct GsNative* b, uint32_t m, int shift, uint32_t* d) {
+	*d = _asr(m, shift);
+	b->n = *d >> 31;
+	b->z = !*d;
+	b->c = (m >> (shift - 1)) & 1;
+}
+
+static int _mixOutSteps(struct GsNative* b, struct ARMCore* cpu, int idx) {
+	uint32_t* r = b->r;
+	int32_t p = b->p;
+#define GS_STEP(I) \
+	case I: \
+		if (b->cycles >= cpu->nextEvent) { \
+			return I; \
+		}
+// One echo: asrs r6, X, #18; adds r6, r6, fp, asr #19; addmi r6, r6, #40;
+// ror X, X, #16; asrs r7, X, #18; adds r7, r7, ip, asr #19;
+// addmi r7, r7, #40; adds X, r7, r6, lsl #16
+#define GS_ECHO(I, X) \
+	GS_STEP(I) _asrsFlags(b, r[X], 18, &r[6]); b->cycles += p; \
+	GS_STEP(I + 1) r[6] = gsnAdds(b, r[6], _asr(r[11], 19)); b->cycles += p; \
+	GS_STEP(I + 2) if (b->n) { r[6] += 40; } b->cycles += p; \
+	GS_STEP(I + 3) r[X] = ROR(r[X], 16); b->cycles += p; \
+	GS_STEP(I + 4) _asrsFlags(b, r[X], 18, &r[7]); b->cycles += p; \
+	GS_STEP(I + 5) r[7] = gsnAdds(b, r[7], _asr(r[12], 19)); b->cycles += p; \
+	GS_STEP(I + 6) if (b->n) { r[7] += 40; } b->cycles += p; \
+	GS_STEP(I + 7) r[X] = gsnAdds(b, r[7], r[6] << 16); b->cycles += p;
+	switch (idx) {
+	GS_STEP(0) gsnLoadMultiple(b, r[0], 1, 4); // ldm r0, {r1-r4}
+	GS_STEP(1) r[6] = r[1] ^ (r[1] << 1); b->cycles += p; // eor r6, r1, r1, lsl #1
+	// ands r6, r6, lr (C, V kept); then eoreq / andseq for r2-r4
+	GS_STEP(2) r[6] &= r[14]; b->n = r[6] >> 31; b->z = !r[6]; b->cycles += p;
+	GS_STEP(3) if (b->z) { r[6] = r[2] ^ (r[2] << 1); } b->cycles += p;
+	GS_STEP(4) if (b->z) { r[6] &= r[14]; b->n = r[6] >> 31; b->z = !r[6]; } b->cycles += p;
+	GS_STEP(5) if (b->z) { r[6] = r[3] ^ (r[3] << 1); } b->cycles += p;
+	GS_STEP(6) if (b->z) { r[6] &= r[14]; b->n = r[6] >> 31; b->z = !r[6]; } b->cycles += p;
+	GS_STEP(7) if (b->z) { r[6] = r[4] ^ (r[4] << 1); } b->cycles += p;
+	GS_STEP(8) if (b->z) { r[6] &= r[14]; b->n = r[6] >> 31; b->z = !r[6]; } b->cycles += p;
+	GS_STEP(9) // bne 0x03000B1C
+		gsnBranch(b, !b->z);
+		if (!b->z) {
+			return -1;
+		}
+	GS_STEP(10) r[6] = r[8] & ROR(r[1], 15); b->cycles += p; // and r6, r8, r1, ror #15
+	GS_STEP(11) r[7] = r[8] & ROR(r[2], 15); b->cycles += p; // and r7, r8, r2, ror #15
+	GS_STEP(12) r[6] = r[7] | (r[6] >> 8); b->cycles += p; // orr r6, r7, r6, lsr #8
+	GS_STEP(13) r[11] = r[8] & ROR(r[3], 15); b->cycles += p; // and fp, r8, r3, ror #15
+	GS_STEP(14) r[7] = r[8] & ROR(r[4], 15); b->cycles += p; // and r7, r8, r4, ror #15
+	GS_STEP(15) r[7] |= r[11] >> 8; b->cycles += p; // orr r7, r7, fp, lsr #8
+	GS_STEP(16) r[11] = r[6] & ~_asr(r[10], 15); b->cycles += p; // bic fp, r6, sl, asr #15
+	GS_STEP(17) r[11] |= r[7] << 16; b->cycles += p; // orr fp, fp, r7, lsl #16
+	GS_STEP(18) r[7] &= _asr(r[10], 15); b->cycles += p; // and r7, r7, sl, asr #15
+	GS_STEP(19) r[7] |= r[6] >> 16; b->cycles += p; // orr r7, r7, r6, lsr #16
+	GS_STEP(20) r[12] = gsnLoad32(b, r[5] + 0x630); // ldr ip, [r5, #0x630]
+	GS_STEP(21) gsnStore32(b, r[5] + 0x630, r[11]); // str fp, [r5, #0x630]
+	GS_STEP(22) r[11] = gsnLoad32(b, r[5]); // ldr fp, [r5]
+	GS_STEP(23) gsnStore32(b, r[5], r[7]); r[5] += 4; // str r7, [r5], #4
+	GS_ECHO(24, 4)
+	GS_STEP(32) r[11] = ROR(r[11], 16); b->cycles += p;
+	GS_STEP(33) r[12] = ROR(r[12], 16); b->cycles += p;
+	GS_ECHO(34, 2)
+	GS_STEP(42) r[11] = ROR(r[11], 8); b->cycles += p;
+	GS_STEP(43) r[12] = ROR(r[12], 8); b->cycles += p;
+	GS_ECHO(44, 3)
+	GS_STEP(52) r[11] = ROR(r[11], 16); b->cycles += p;
+	GS_STEP(53) r[12] = ROR(r[12], 16); b->cycles += p;
+	GS_ECHO(54, 1)
+	GS_STEP(62) gsnStoreMultiple(b, r[0], 1, 4); r[0] += 16; // stmia r0!, {r1-r4}
+	GS_STEP(63) r[9] = gsnSubs(b, r[9], 4); b->cycles += p; // subs r9, r9, #4
+	GS_STEP(64) gsnBranch(b, gsnGt(b)); // bgt 0x03000B78
+		return 65;
+	default:
+		return idx;
+	}
+#undef GS_ECHO
+#undef GS_STEP
+}
+
+// Exact cycles of the next pass (the addresses are known up front; the
+// final branch counted as taken).
+static int32_t _mixOutCost(struct GsNative* b) {
+	struct GBAMemory* mem = b->mem;
+	int region = b->r[0] >> BASE_OFFSET;
+	int32_t seq = region == GBA_REGION_IWRAM ? 1 : mem->waitstatesSeq32[GBA_REGION_EWRAM] + 1;
+	int32_t multiple = mem->waitstatesSeq32[region] - mem->waitstatesNonseq32[region] + 4 * seq;
+	int32_t pcmWait = gsnIwram(b->r[5]) ? 0 : b->ew32;
+	int32_t cost = 65 * b->p + 6 * b->ns + b->branch + 2 * multiple + 1 + 2 * (2 + pcmWait) + 2 * (1 + pcmWait);
+	// Plus, when a word needs clipping, the worst case of that path: 4x (mov,
+	// bl, 11 instructions with two branches, mov) + mov, orr, str, b, and
+	// the taken bne.
+	uint32_t mix = b->r[0];
+	if (gsnIwram(mix) && !(mix & 3) && (mix & (GBA_SIZE_IWRAM - 1)) <= GBA_SIZE_IWRAM - 16) {
+		const uint8_t* src = (const uint8_t*) mem->iwram + (mix & (GBA_SIZE_IWRAM - 1));
+		int i;
+		for (i = 0; i < 4; ++i) {
+			uint32_t w;
+			LOAD_32(w, i * 4, src);
+			if ((w ^ (w << 1)) & b->r[14]) {
+				cost += 4 * (14 * b->p + 3 * b->branch) + 4 * b->p + b->ns + 1 + 2 * b->branch;
+				break;
+			}
+		}
+	}
+	return cost;
+}
+
+// One round of the square root loop (r0 grows by r2, then by r2 >> 1).
+static void _isqrtRound(struct GsNative* b) {
+	uint32_t* r = b->r;
+	// add r0, r0, r2; mul r3, r0, r0; cmp r3, r1; subhi r0, r0, r2
+	r[0] += r[2];
+	r[3] = gsnMul(b, r[0], r[0]);
+	gsnSubs(b, r[3], r[1]);
+	if (b->c && !b->z) {
+		r[0] -= r[2];
+	}
+	// add r0, r0, r2, lsr #1; mul r3, r0, r0; cmp r3, r1; subhi r0, r0, r2, lsr #1
+	r[0] += r[2] >> 1;
+	r[3] = gsnMul(b, r[0], r[0]);
+	gsnSubs(b, r[3], r[1]);
+	if (b->c && !b->z) {
+		r[0] -= r[2] >> 1;
+	}
+	// lsrs r2, r2, #2 (C = bit 1, V kept); bne
+	b->c = (r[2] >> 1) & 1;
+	r[2] >>= 2;
+	b->n = false;
+	b->z = !r[2];
+	b->cycles += 7 * b->p;
+	gsnBranch(b, !b->z);
+}
+
+/* The channel mixing loop at 0x03000920 (The Lost Age: 0x03000B48) one
+ * instruction at a time, idx 0-18 = base + 4 * idx: linear interpolation
+ * between s0 = r6 and s0 + ip, fraction r7 bits 0-22, step r4, volume fp,
+ * added into the mix word at r5 - r8 * 4. Each instruction starts only if
+ * the interpreter's would (cycles < nextEvent), so a run stops exactly where
+ * the interpreter would, and is entered again at any instruction (arm.c
+ * checks the PC range). Whole samples only, as before, left every sample
+ * that didn't fit before the next event to the interpreter: over half the
+ * entries on the Old 3DS (2026-11-17). Also stops, for the interpreter, at
+ * an access that isn't plain memory / ROM and at the blle into the game's
+ * sample end handling (0x0300097C) when taken. Returns the index it stopped
+ * at, or 19 when the loop ended (r8 reached 0: through the bgt).
+ */
+static int _mixLoopSteps(struct GsNative* b, struct ARMCore* cpu, int idx) {
+	uint32_t* r = b->r;
+	int32_t p = b->p;
+#define GS_STEP(I) \
+	case I: \
+		if (b->cycles >= cpu->nextEvent) { \
+			gsMixLoopWhy = 4; \
+			return I; \
+		}
+	for (;;) {
+		switch (idx) {
+		GS_STEP(0) r[9] = gsnMul(b, r[7], r[12]); // mul r9, r7, ip
+		GS_STEP(1) r[9] = _asr(r[9], 22); b->cycles += p; // asr r9, r9, #22
+		GS_STEP(2) r[9] = gsnAdds(b, r[9], r[6] << 1); b->cycles += p; // adds r9, r9, r6, lsl #1
+		GS_STEP(3) // ldrne r0, [r5, -r8, lsl #2]
+			if (!b->z) {
+				uint32_t a = r[5] - (r[8] << 2);
+				if (!gsnRam(a)) {
+					gsMixLoopWhy = 1;
+					return 3;
+				}
+				r[0] = gsnLoad32(b, a);
+			} else {
+				b->cycles += p;
+			}
+		GS_STEP(4) // mlane r0, fp, r9, r0
+			if (!b->z) {
+				r[0] = gsnMla(b, r[11], r[9], r[0]);
+			} else {
+				b->cycles += p;
+			}
+		GS_STEP(5) // strne r0, [r5, -r8, lsl #2]
+			if (!b->z) {
+				uint32_t a = r[5] - (r[8] << 2);
+				if (!gsnRam(a)) {
+					gsMixLoopWhy = 1;
+					return 5;
+				}
+				gsnStore32(b, a, r[0]);
+			} else {
+				b->cycles += p;
+			}
+		GS_STEP(6) r[7] += r[4]; b->cycles += p; // add r7, r7, r4
+		GS_STEP(7) // lsrs r9, r7, #23 (C = bit 22, V kept)
+			r[9] = r[7] >> 23;
+			b->n = false;
+			b->z = !r[9];
+			b->c = (r[7] >> 22) & 1;
+			b->cycles += p;
+		GS_STEP(8) // beq 0x03000964 (the subs r8)
+			gsnBranch(b, b->z);
+			if (b->z) {
+				idx = 17;
+				continue;
+			}
+		GS_STEP(9) r[2] = gsnSubs(b, r[2], r[7] >> 23); b->cycles += p; // subs r2, r2, r7, lsr #23
+		GS_STEP(10) // blle 0x0300097C: taken, it's the interpreter's
+			if (b->z || b->n != b->v) {
+				gsMixLoopWhy = 2;
+				return 10;
+			}
+			b->cycles += p;
+		GS_STEP(11) r[9] = gsnSubs(b, r[9], 1); b->cycles += p; // subs r9, r9, #1
+		GS_STEP(12) // addeq r6, ip, r6
+			if (b->z) {
+				r[6] = r[12] + r[6];
+			}
+			b->cycles += p;
+		GS_STEP(13) // ldrsbne r6, [r3, r9]!
+			if (!b->z) {
+				uint32_t a = r[3] + r[9];
+				if (!gsnReadable8(b, a)) {
+					gsMixLoopWhy = 3;
+					return 13;
+				}
+				r[3] = a;
+				r[6] = (uint32_t) (int8_t) gsnLoad8Any(b, a);
+			} else {
+				b->cycles += p;
+			}
+		GS_STEP(14) // ldrsb ip, [r3, #1]!
+			if (!gsnReadable8(b, r[3] + 1)) {
+				gsMixLoopWhy = 3;
+				return 14;
+			}
+			r[3] += 1;
+			r[12] = (uint32_t) (int8_t) gsnLoad8Any(b, r[3]);
+		GS_STEP(15) r[12] -= r[6]; b->cycles += p; // sub ip, ip, r6
+		GS_STEP(16) r[7] &= ~0x3F800000u; b->cycles += p; // bic r7, r7, #0x3F800000
+		GS_STEP(17) r[8] = gsnSubs(b, r[8], 1); b->cycles += p; // subs r8, r8, #1
+		GS_STEP(18) // bgt 0x03000920
+			++gsMixLoopSamples;
+			if (!gsnGt(b)) {
+				gsnBranch(b, false);
+				return 19;
+			}
+			gsnBranch(b, true);
+			idx = 0;
+			continue;
+		default:
+			return idx;
+		}
+	}
+#undef GS_STEP
+}
+
+/* The Lost Age's channel mixing loop, 8 samples a pass (0x030009A4-
+ * 0x03000AD8, back to the ldm while r8 > 0): linear interpolation of s0 =
+ * r6 and s0 + ip at fraction r7 (bits 0-22), step r4, volume fp, added into
+ * four mix words at a time (ldm / stmia r5). Before the loop the game copies
+ * one of three 6-word sequences from 0x03000AFC into all eight sample slots,
+ * by the pitch (r4 below 1.0, below 2.0, from 2.0 on); the slots are read and
+ * checked each time. Runs whole passes while the worst case ends before the
+ * next event, the sample bytes (ROM or RAM) and the mix words are plain
+ * memory; stops at the loop head or past its end, as the interpreter would.
+ */
+#define GS2_MIX8_PC 0x030009A4u
+#define GS2_MIX8_EXIT 0x03000ADCu
+unsigned gs2Mix8Passes = 0;
+// Calls, then refusals: [1] PC / disabled / r2, [2] code, [3] first pass.
+unsigned gs2Mix8Dbg[4];
+uint32_t gs2Mix8SeenOp;
+
+static const uint32_t gs2Mix8Var[3][6] = {
+	{ 0xE1A09B49, 0xE0999086, 0xE0977004, 0x508C6006, 0x51F3C0D1, 0x505CC006 },
+	{ 0xE0969BC9, 0xE08C6006, 0xE0977004, 0x51F360D1, 0xE1F3C0D1, 0xE05CC006 },
+	{ 0xE0969BC9, 0xE0877004, 0xE0833BA7, 0xE1D360D0, 0xE1F3C0D1, 0xE05CC006 },
+};
+
+// Which sequence all eight slots hold, -1 if the loop isn't as expected.
+static int _gs2Mix8Variant(struct GBA* gba) {
+	const uint32_t* iw = (const uint32_t*) gba->memory.iwram;
+	if (iw[0x9A4 >> 2] != 0xE8954403u || iw[0xA38 >> 2] != 0xE8A54403u || iw[0xA3C >> 2] != 0xE8954403u ||
+	    iw[0xAD0 >> 2] != 0xE8A54403u || iw[0xAD4 >> 2] != 0xE2588008u || iw[0xAD8 >> 2] != 0xCAFFFFB1u) {
+		return -1;
+	}
+	static const uint32_t mla[4] = { 0x1020099Bu, 0x1021199Bu, 0x102AA99Bu, 0x102EE99Bu };
+	int v = -1;
+	int k;
+	for (k = 0; k < 8; ++k) {
+		const uint32_t* s = &iw[(k < 4 ? 0x9A8 + k * 0x24 : 0xA40 + (k - 4) * 0x24) >> 2];
+		if (s[0] != (k ? 0x10090C97u : 0xE0090C97u) || s[3] != mla[k & 3] || s[8] != 0xE1C770C2u) {
+			return -1;
+		}
+		if (v < 0) {
+			for (v = 0; v < 3; ++v) {
+				const uint32_t* w = gs2Mix8Var[v];
+				if (s[1] == w[0] && s[2] == w[1] && s[4] == w[2] && s[5] == w[3] && s[6] == w[4] && s[7] == w[5]) {
+					break;
+				}
+			}
+			if (v == 3) {
+				return -1;
+			}
+		} else {
+			const uint32_t* w = gs2Mix8Var[v];
+			if (s[1] != w[0] || s[2] != w[1] || s[4] != w[2] || s[5] != w[3] || s[6] != w[4] || s[7] != w[5]) {
+				return -1;
+			}
+		}
+	}
+	return v;
+}
+
+// One sample slot: mul(ne), two patched words, mlane into *acc, four
+// patched words, bic r7, r7, r2, asr #1 (r2 = 0xFF000000).
+static inline void _gs2Mix8Sample(struct GsNative* b, int v, bool first, uint32_t* acc) {
+	uint32_t* r = b->r;
+	if (first || !b->z) {
+		r[9] = gsnMul(b, r[7], r[12]);
+	} else {
+		b->cycles += b->p;
+	}
+	if (v == 0) {
+		// asr r9, r9, #22; adds r9, r9, r6, lsl #1
+		r[9] = (uint32_t) ((int32_t) r[9] >> 22);
+		r[9] = gsnAdds(b, r[9], r[6] << 1);
+	} else {
+		// adds r9, r6, r9, asr #23; then add r6, ip, r6 / add r7, r7, r4
+		r[9] = gsnAdds(b, r[6], (uint32_t) ((int32_t) r[9] >> 23));
+		if (v == 1) {
+			r[6] = r[12] + r[6];
+		} else {
+			r[7] += r[4];
+		}
+	}
+	b->cycles += 2 * b->p;
+	if (!b->z) {
+		*acc = gsnMla(b, r[11], r[9], *acc);
+	} else {
+		b->cycles += b->p;
+	}
+	switch (v) {
+	case 0:
+		// adds r7, r7, r4; addpl r6, ip, r6; ldrsbpl ip, [r3, #1]!; subspl ip, ip, r6
+		r[7] = gsnAdds(b, r[7], r[4]);
+		b->cycles += b->p;
+		if (!b->n) {
+			r[6] = r[12] + r[6];
+			b->cycles += b->p;
+			r[3] += 1;
+			r[12] = (uint32_t) (int8_t) gsnLoad8Any(b, r[3]);
+			r[12] = gsnSubs(b, r[12], r[6]);
+			b->cycles += b->p;
+		} else {
+			b->cycles += 3 * b->p;
+		}
+		break;
+	case 1:
+		// adds r7, r7, r4; ldrsbpl r6, [r3, #1]!; ldrsb ip, [r3, #1]!; subs ip, ip, r6
+		r[7] = gsnAdds(b, r[7], r[4]);
+		b->cycles += b->p;
+		if (!b->n) {
+			r[3] += 1;
+			r[6] = (uint32_t) (int8_t) gsnLoad8Any(b, r[3]);
+		} else {
+			b->cycles += b->p;
+		}
+		r[3] += 1;
+		r[12] = (uint32_t) (int8_t) gsnLoad8Any(b, r[3]);
+		r[12] = gsnSubs(b, r[12], r[6]);
+		b->cycles += b->p;
+		break;
+	default:
+		// add r3, r3, r7, lsr #23; ldrsb r6, [r3]; ldrsb ip, [r3, #1]!; subs ip, ip, r6
+		r[3] += r[7] >> 23;
+		b->cycles += b->p;
+		r[6] = (uint32_t) (int8_t) gsnLoad8Any(b, r[3]);
+		r[3] += 1;
+		r[12] = (uint32_t) (int8_t) gsnLoad8Any(b, r[3]);
+		r[12] = gsnSubs(b, r[12], r[6]);
+		b->cycles += b->p;
+		break;
+	}
+	r[7] &= 0x007FFFFFu;
+	b->cycles += b->p;
+}
+
+// The loop as 13 steps, by where each starts: the head's ldm, samples 0-3,
+// stmia, ldm, samples 4-7, stmia, subs + bgt. A run may start and stop at
+// any of them (the interpreter carries on from there after an event).
+static const uint16_t gs2Mix8StepPc[13] = {
+	0x9A4, 0x9A8, 0x9CC, 0x9F0, 0xA14, 0xA38, 0xA3C, 0xA40, 0xA64, 0xA88, 0xAAC, 0xAD0, 0xAD4,
+};
+
+static int _gs2Mix8Step(uint32_t pc) {
+	int i;
+	for (i = 0; i < 13; ++i) {
+		if (pc == 0x03000000u + gs2Mix8StepPc[i]) {
+			return i;
+		}
+	}
+	return -1;
+}
+
+// Whether four mix words at r5 are plain memory.
+static bool _gs2Mix8WordsOk(struct GsNative* b) {
+	uint32_t mix = b->r[5];
+	return !(mix & 3) && gsnRam(mix) && (mix >> BASE_OFFSET) == ((mix + 15) >> BASE_OFFSET);
+}
+
+// The worst case of a step, 0 if it can't run natively from here (memory).
+static int32_t _gs2Mix8StepMax(struct GsNative* b, int v, int step) {
+	uint32_t* r = b->r;
+	switch (step) {
+	case 0:
+	case 5:
+	case 6:
+	case 11:
+		return _gs2Mix8WordsOk(b) ? b->p + b->ns + 2 + 4 * (2 + b->ew32) : 0;
+	case 12:
+		return 2 * b->p + b->branch;
+	default: {
+		// Furthest sample byte this sample can read: one ahead below 1.0, two
+		// below 2.0, else the whole step plus one.
+		uint64_t adv = 2;
+		if (v == 2) {
+			uint64_t frac = r[7] > 0x7FFFFFu ? r[7] : 0x7FFFFFu;
+			adv = ((frac + r[4]) >> 23) + 1;
+			if (adv > 0x10000) {
+				return 0;
+			}
+		}
+		uint32_t first = r[3];
+		uint32_t last = r[3] + (uint32_t) adv;
+		if (last < first || (first >> BASE_OFFSET) != (last >> BASE_OFFSET) || !gsnReadable8(b, first) ||
+		    !gsnReadable8(b, last)) {
+			return 0;
+		}
+		int32_t load = b->p + b->ns + gsnLoad8Wait(b, first);
+		return 9 * b->p + 9 + 4 * b->ns + 2 * load;
+	}
+	}
+}
+
+// Called at a sample's mul(ne) or a half's ldm inside the loop (arm.c, and
+// gsTryMixOutJump for the first sample's mul).
+__attribute__((noinline)) bool gsTryGs2Mix8Jump(struct ARMCore* cpu) {
+	struct GBA* gba = (struct GBA*) cpu->master;
+	++gs2Mix8Dbg[0];
+	int step = _gs2Mix8Step(cpu->gprs[ARM_PC] - WORD_SIZE_ARM);
+	if (step < 0 || !gsHleMixOutEnabled || !gsnUsable(cpu, gba) || cpu->gprs[2] != 0xFF000000u) {
+		++gs2Mix8Dbg[1];
+		return false;
+	}
+	int v = _gs2Mix8Variant(gba);
+	if (v < 0) {
+		++gs2Mix8Dbg[2];
+		return false;
+	}
+	struct GsNative b;
+	gsnBegin(&b, cpu, gba);
+	uint32_t* r = b.r;
+	unsigned steps = 0;
+	bool done = false;
+	while (!done) {
+		int32_t max = _gs2Mix8StepMax(&b, v, step);
+		if (!max || b.cycles + max > cpu->nextEvent) {
+			break;
+		}
+		switch (step) {
+		case 0:
+		case 6:
+			gsnLoadMask(&b, r[5], 0x4403);
+			break;
+		case 5:
+		case 11:
+			gsnStoreMask(&b, r[5], 0x4403);
+			r[5] += 16;
+			break;
+		case 12: {
+			// subs r8, r8, #8; bgt
+			r[8] = gsnSubs(&b, r[8], 8);
+			b.cycles += b.p;
+			bool more = gsnGt(&b);
+			gsnBranch(&b, more);
+			if (!more) {
+				done = true;
+			}
+			break;
+		}
+		default: {
+			int k = step < 5 ? step - 1 : step - 7;
+			static const uint8_t accReg[4] = { 0, 1, 10, 14 };
+			_gs2Mix8Sample(&b, v, step == 1, &r[accReg[k]]);
+			break;
+		}
+		}
+		++steps;
+		step = step == 12 ? 0 : step + 1;
+	}
+	if (!steps) {
+		return false;
+	}
+	gsnEnd(&b, cpu, done ? GS2_MIX8_EXIT : 0x03000000u + gs2Mix8StepPc[step]);
+	gs2Mix8Passes += steps;
+	return true;
+}
+
+/* The Lost Age's output pass (0x03000DB0-0x03000E64, two samples a pass,
+ * r9 counting down by 2): the mix words at r0 (two 16.16 stereo pairs) are
+ * checked for overflow (bne into the clipping at 0x03000EC0), rounded, packed
+ * into 8-bit samples stored at r5 + r3 / r5 and the word at r5, then the next
+ * mix words start from the echo (ldrsb r5 * r1 + r5 + r3 * r6, the packed
+ * output >> 19) plus the bytes at sl. The game patches the closing bgt to go
+ * back to 0x03000DB0 (rounding adds first) or 0x03000DB8. Runs whole passes
+ * from those or 0x03000DCC; stops at a pass's head when it would clip (the
+ * interpreter clips and comes back at 0x03000DCC) or for the next event.
+ */
+#define GS2_OUT_ADDS 0x03000DB0u
+#define GS2_OUT_CHECK 0x03000DB8u
+#define GS2_OUT_BODY 0x03000DCCu
+#define GS2_OUT_EXIT 0x03000E68u
+unsigned gs2OutPasses = 0;
+
+
+// strh: like gsnStore8 (same 16-bit bus waits), halfword aligned.
+static inline void _gs2Store16(struct GsNative* b, uint32_t address, uint32_t value) {
+	if (gsnIwram(address)) {
+		b->cycles += b->p + b->ns + 1;
+		++gsIwramWriteGen;
+		STORE_16(value, address & (GBA_SIZE_IWRAM - 2), b->mem->iwram);
+	} else {
+		b->cycles += b->p + b->ns + 1 + b->ew16;
+		STORE_16(value, address & (GBA_SIZE_EWRAM - 2), b->mem->wram);
+	}
+}
+
+static inline uint32_t _gs2Ror(uint32_t x, int n) {
+	return (x >> n) | (x << (32 - n));
+}
+
+// Whether a pass's memory is plain: the four bytes at r5 and r5 + r3 (RAM,
+// r5 word aligned), the two at sl and sl + 2, the mix words at r0.
+static bool _gs2OutMemOk(struct GsNative* b) {
+	uint32_t* r = b->r;
+	uint32_t a = r[5], e = r[5] + r[3];
+	if ((a & 3) || !gsnRam(a) || (a >> BASE_OFFSET) != ((a + 3) >> BASE_OFFSET) || !gsnRam(e) ||
+	    (e >> BASE_OFFSET) != ((e + 3) >> BASE_OFFSET)) {
+		return false;
+	}
+	if (!gsnReadable8(b, r[10]) || !gsnReadable8(b, r[10] + 2) || (r[10] >> BASE_OFFSET) != ((r[10] + 2) >> BASE_OFFSET)) {
+		return false;
+	}
+	uint32_t m = r[0];
+	return !(m & 3) && gsnRam(m) && (m >> BASE_OFFSET) == ((m + 15) >> BASE_OFFSET);
+}
+
+__attribute__((noinline)) bool gsTryGs2OutJump(struct ARMCore* cpu) {
+	struct GBA* gba = (struct GBA*) cpu->master;
+	uint32_t pc = cpu->gprs[ARM_PC] - WORD_SIZE_ARM;
+	if ((pc != GS2_OUT_ADDS && pc != GS2_OUT_CHECK && pc != GS2_OUT_BODY) || !gsHleMixOutEnabled || !gsnUsable(cpu, gba) ||
+	    !_sigAt(gba, GS2_OUT_ADDS, GS_SIG(45, 0x72FE77CEu))) {
+		return false;
+	}
+	uint32_t back;
+	LOAD_32(back, 0xE64, gba->memory.iwram);
+	uint32_t head;
+	if (back == 0xCAFFFFD3u) {
+		head = GS2_OUT_CHECK;
+	} else if (back == 0xCAFFFFD1u) {
+		head = GS2_OUT_ADDS;
+	} else {
+		return false;
+	}
+	struct GsNative b;
+	gsnBegin(&b, cpu, gba);
+	uint32_t* r = b.r;
+	int32_t w = b.ew32 > b.ew16 ? b.ew32 : b.ew16;
+	int32_t sw = gsnLoad8Wait(&b, r[10]);
+	int32_t passMax = 48 * b.p + 16 * b.ns + 4 * (2 + w) + 2 * (sw + 2) + 18 + 3 * (1 + w) + 2 * (2 + 2 * (2 + w)) + b.branch;
+	uint32_t entry = pc;
+	unsigned passes = 0;
+	bool done = false;
+	while (!done && b.cycles + passMax <= cpu->nextEvent) {
+		if (pc == GS2_OUT_ADDS) {
+			// add r2, r2, lr, lsr #9; add r4, r4, lr, lsr #9
+			r[2] += r[14] >> 9;
+			r[4] += r[14] >> 9;
+			b.cycles += 2 * b.p;
+			pc = GS2_OUT_CHECK;
+		}
+		if (pc == GS2_OUT_CHECK) {
+			// eor ip, r2, r2, lsl #1; ands ip, ip, lr; eoreq ip, r4, r4, lsl #1;
+			// andseq ip, ip, lr; bne (clip): left to the interpreter.
+			uint32_t t2 = (r[2] ^ (r[2] << 1)) & r[14];
+			uint32_t t4 = (r[4] ^ (r[4] << 1)) & r[14];
+			if (t2 || t4) {
+				break;
+			}
+			r[12] = 0;
+			b.n = false;
+			b.z = true;
+			b.cycles += 5 * b.p;
+			pc = GS2_OUT_BODY;
+		}
+		if (!_gs2OutMemOk(&b)) {
+			break;
+		}
+		uint32_t lr = r[14], m8 = r[8];
+		// Round and pack the left (r2) and right (r4) pairs.
+		uint32_t ip = r[2] & lr;
+		ip = r[2] + (ip >> 9);
+		r[2] = ip - (lr >> 9);
+		ip = m8 & _gs2Ror(ip, 15);
+		r[7] = m8 & _gs2Ror(r[2], 15);
+		ip = r[7] | (ip >> 8);
+		uint32_t fp = r[4] & lr;
+		fp = r[4] + (fp >> 9);
+		r[4] = fp - (lr >> 9);
+		fp = m8 & _gs2Ror(fp, 15);
+		r[7] = m8 & _gs2Ror(r[4], 15);
+		r[7] = r[7] | (fp >> 8);
+		b.cycles += 12 * b.p;
+		// The echo: ldrsb r2, [r5]; mul; ldrsb r4, [r5, #2]; mul;
+		// ldrsb fp, [r5, r3]!; mla; ldrsb fp, [r5, #2]!; mla
+		r[2] = (uint32_t) (int8_t) gsnLoad8(&b, r[5]);
+		r[2] = gsnMul(&b, r[1], r[2]);
+		r[4] = (uint32_t) (int8_t) gsnLoad8(&b, r[5] + 2);
+		r[4] = gsnMul(&b, r[1], r[4]);
+		r[5] += r[3];
+		fp = (uint32_t) (int8_t) gsnLoad8(&b, r[5]);
+		r[2] = gsnMla(&b, r[6], fp, r[2]);
+		r[5] += 2;
+		fp = (uint32_t) (int8_t) gsnLoad8(&b, r[5]);
+		r[4] = gsnMla(&b, r[6], fp, r[4]);
+		// strh r7, [r5], #-2; strh ip, [r5], -r3; then the packed word at r5
+		_gs2Store16(&b, r[5], r[7]);
+		r[5] -= 2;
+		_gs2Store16(&b, r[5], ip);
+		r[5] -= r[3];
+		r[7] &= ~0xFFFFu;
+		r[7] |= ip >> 16;
+		b.cycles += 3 * b.p;
+		gsnStore32(&b, r[5], r[7]);
+		r[5] += 4;
+		// and r7, r7, r8; add r7, r7, r7, lsr #7; add r4, r4, r7, asr #19;
+		// rors r7, r7, #16; add r2, r2, r7, asr #19
+		r[7] &= m8;
+		r[7] += r[7] >> 7;
+		r[4] += (uint32_t) ((int32_t) r[7] >> 19);
+		r[7] = _gs2Ror(r[7], 16);
+		b.n = r[7] >> 31;
+		b.z = !r[7];
+		b.c = r[7] >> 31;
+		r[2] += (uint32_t) ((int32_t) r[7] >> 19);
+		b.cycles += 5 * b.p;
+		// ldrsb fp, [sl], #2; add r2, r2, fp, lsl #21 (twice, into r4)
+		fp = (uint32_t) (int8_t) gsnLoad8Any(&b, r[10]);
+		r[10] += 2;
+		r[2] += fp << 21;
+		fp = (uint32_t) (int8_t) gsnLoad8Any(&b, r[10]);
+		r[10] += 2;
+		r[4] += fp << 21;
+		b.cycles += 2 * b.p;
+		r[11] = fp;
+		r[12] = ip;
+		// stmia r0!, {r2, r4}; subs r9, r9, #2; ldmgt r0, {r2, r4}; bgt
+		gsnStoreMask(&b, r[0], 0x14);
+		r[0] += 8;
+		r[9] = gsnSubs(&b, r[9], 2);
+		b.cycles += b.p;
+		bool more = gsnGt(&b);
+		if (more) {
+			gsnLoadMask(&b, r[0], 0x14);
+		} else {
+			b.cycles += b.p;
+		}
+		gsnBranch(&b, more);
+		++passes;
+		if (more) {
+			pc = head;
+		} else {
+			done = true;
+		}
+	}
+	if (!passes && pc == entry) {
+		return false;
+	}
+	gsnEnd(&b, cpu, done ? GS2_OUT_EXIT : pc);
+	gs2OutPasses += passes;
+	return true;
+}
+
+// Called before every ARM-mode step (arm.c), after gsTryBlendJump.
+__attribute__((noinline)) bool gsTryMixOutJump(struct ARMCore* cpu) {
+	uint32_t op = cpu->prefetch[0];
+	uint32_t pc = cpu->gprs[ARM_PC] - WORD_SIZE_ARM;
+	// The channel mixing loop: GS1's at 0x03000920, at its head or anywhere
+	// inside (where an event stopped it); The Lost Age's same loop at
+	// 0x03000B48, at its head.
+	uint32_t loop = pc - GS_MIXLOOP_PC < (19 * 4) ? GS_MIXLOOP_PC
+	              : (op == 0xE0090C97u && pc == GS2_MIXLOOP_PC) ? GS2_MIXLOOP_PC : 0;
+	if (loop) {
+		struct GBA* gba = (struct GBA*) cpu->master;
+		++gsMixLoopFail[5];
+		if (!gsHleMixOutEnabled || !gsnUsable(cpu, gba) || !_sigAt(gba, loop, GS_SIG(19, 0xE1CD7F20u))) {
+			++gsMixLoopFail[0];
+			return false;
+		}
+		int idx = (pc - loop) >> 2;
+		if (idx) {
+			++gsMixLoopFail[6];
+		}
+		struct GsNative b;
+		gsnBegin(&b, cpu, gba);
+		int stop = _mixLoopSteps(&b, cpu, idx);
+		if (stop == idx && b.cycles == cpu->cycles) {
+			// Nothing run (an access or the blle right here): the interpreter's.
+			++gsMixLoopFail[gsMixLoopWhy];
+			return false;
+		}
+		if (stop < 19) {
+			++gsMixLoopFail[gsMixLoopWhy];
+		}
+		gsnEnd(&b, cpu, stop == 19 ? loop + (GS_MIXLOOP_EXIT - GS_MIXLOOP_PC) : loop + 4 * stop);
+		return true;
+	}
+	if (op == 0xE0090C97u) {
+		if (pc == 0x030009A8u) {
+			return gsTryGs2Mix8Jump(cpu); // the first sample of The Lost Age's 8-sample loop
+		}
+		return false;
+	}
+	bool inOut = pc - GS_MIXOUT_PC < (65 * 4);
+	if (!inOut && op != 0xE0800002u) {
+		return false;
+	}
+	struct GBA* gba = (struct GBA*) cpu->master;
+	if (!gsHleMixOutEnabled || !gsnUsable(cpu, gba)) {
+		return false;
+	}
+	struct GsNative b;
+	if (inOut) {
+		if (!_sigAt(gba, GS_MIXOUT_PC, GS_SIG(65, 0xA0C56653u)) ||
+		    !_sigAt(gba, GS_MIXCLIP_PC, GS_SIG(28, 0x2CADD32Au))) {
+			return false;
+		}
+		gsnBegin(&b, cpu, gba);
+		int idx = (pc - GS_MIXOUT_PC) >> 2;
+		unsigned passes = 0, steps = 0;
+		uint32_t next;
+		while (true) {
+			uint32_t* r = b.r;
+			if (!gsnIwram(r[0]) || (r[0] & 3) || (r[0] & (GBA_SIZE_IWRAM - 1)) > GBA_SIZE_IWRAM - 16 ||
+			    !gsnRam(r[5]) || !gsnRam(r[5] + 0x633)) {
+				next = GS_MIXOUT_PC + idx * 4;
+				break;
+			}
+			if (!idx && b.cycles + _mixOutCost(&b) <= cpu->nextEvent) {
+				_mixOutPass(&b);
+				++passes;
+				if (!gsnGt(&b)) {
+					next = GS_MIXOUT_EXIT;
+					break;
+				}
+				continue;
+			}
+			// Not whole: one instruction at a time, up to the event.
+			int32_t before = b.cycles;
+			int end = _mixOutSteps(&b, cpu, idx);
+			if (b.cycles != before) {
+				++steps;
+			}
+			if (end == -1) {
+				next = GS_MIXOUT_CLIP_BRANCH;
+				break;
+			}
+			if (end == 65) {
+				++passes;
+				if (!gsnGt(&b)) {
+					next = GS_MIXOUT_EXIT;
+					break;
+				}
+				idx = 0;
+				continue;
+			}
+			next = GS_MIXOUT_PC + end * 4;
+			break;
+		}
+		if (!passes && !steps) {
+			return false;
+		}
+		gsnEnd(&b, cpu, next);
+		gsMixOutPasses += passes;
+		gsMixOutStepRuns += steps;
+		return true;
+	}
+	if (pc != GS_ISQRT_PC || !_sigAt(gba, pc, GS_SIG(11, 0x3422C8B9u))) {
+		return false;
+	}
+	gsnBegin(&b, cpu, gba);
+	int32_t max = 2 * (b.p + b.ns + 4) + 8 * b.p + b.branch;
+	unsigned rounds = 0;
+	bool more = true;
+	while (more && b.cycles + max <= cpu->nextEvent) {
+		_isqrtRound(&b);
+		++rounds;
+		more = !b.z;
+	}
+	if (!rounds) {
+		return false;
+	}
+	gsnEnd(&b, cpu, more ? GS_ISQRT_PC : GS_ISQRT_EXIT);
+	gsIsqrtRounds += rounds;
+	return true;
+}
+
+/* The library's unsigned division core at 0x030003FC (reached from the
+ * signed/unsigned divide and modulo entries at 0x03000380-0x030003F8):
+ * r1 = dividend, r2 = divisor, r0 = 0 accumulates the quotient, r1 ends as
+ * the remainder. Seven 4-bit groups from bit 28 down to bit 4, each
+ *   rsbs r3, r2, r1, lsr #g; bcc next group
+ *   4x (rsbs r3, r2, r1, lsr #s; orrcs r0, r0, #1 << s; subcs r1, r1, r2, lsl #s)
+ * then "rsbs r3, r2, r1; bxcc lr" and the last four steps (s = 3..0) before
+ * "bx lr". Run one instruction at a time like _mixOutSteps (stopping exactly
+ * where the interpreter would for an event), entered anywhere in the core
+ * (arm.c checks the PC range); the returning bx / bxcc is the interpreter's.
+ */
+#define GS_DIV_PC 0x030003FCu
+
+
+unsigned gsDivCalls = 0;
+
+// rsbs r3, r2, r1, lsr #s (flags of (r1 >> s) - r2).
+static bool _divTest(struct GsNative* b, int s) {
+	b->r[3] = gsnSubs(b, b->r[1] >> s, b->r[2]);
+	b->cycles += b->p;
+	return b->c;
+}
+
+#define GS_DIV_GROUPS 98 // 7 groups of 14 words
+#define GS_DIV_RET 112 // bx lr
+
+/* From word idx of the core: returns the word it stopped at (an event, the
+ * bxcc taken at 99 or the bx at 112). A group is "rsbs; bcc next group"
+ * then the steps rsbs / orrcs r0, r0, #1 << s / subcs r1, r1, r2, lsl #s.
+ */
+static int _divSteps(struct GsNative* b, struct ARMCore* cpu, int idx) {
+	uint32_t* r = b->r;
+	while (idx < GS_DIV_RET) {
+		if (b->cycles >= cpu->nextEvent) {
+			return idx;
+		}
+		int s, op;
+		if (idx < GS_DIV_GROUPS) {
+			int g = 28 - 4 * (idx / 14);
+			int o = idx % 14;
+			if (o == 0) {
+				_divTest(b, g);
+				++idx;
+				continue;
+			}
+			if (o == 1) {
+				bool skip = !b->c;
+				gsnBranch(b, skip);
+				idx += skip ? 13 : 1;
+				continue;
+			}
+			s = g + 3 - (o - 2) / 3;
+			op = (o - 2) % 3;
+		} else if (idx == GS_DIV_GROUPS) {
+			_divTest(b, 0);
+			++idx;
+			continue;
+		} else if (idx == GS_DIV_GROUPS + 1) {
+			// bxcc lr
+			if (!b->c) {
+				return idx;
+			}
+			b->cycles += b->p;
+			++idx;
+			continue;
+		} else {
+			s = 3 - (idx - GS_DIV_GROUPS - 2) / 3;
+			op = (idx - GS_DIV_GROUPS - 2) % 3;
+		}
+		if (op == 0) {
+			_divTest(b, s);
+		} else {
+			if (b->c) {
+				if (op == 1) {
+					r[0] |= 1u << s;
+				} else {
+					r[1] -= r[2] << s;
+				}
+			}
+			b->cycles += b->p;
+		}
+		++idx;
+	}
+	return idx;
+}
+
+// Called (arm.c) anywhere in the core before its last bx.
+__attribute__((noinline)) bool gsTryDivJump(struct ARMCore* cpu) {
+	uint32_t pc = cpu->gprs[ARM_PC] - WORD_SIZE_ARM;
+	struct GBA* gba = (struct GBA*) cpu->master;
+	if (pc - GS_DIV_PC >= GS_DIV_RET * 4 || !gsHleMixOutEnabled || !gsnUsable(cpu, gba) ||
+	    !_sigAt(gba, GS_DIV_PC, GS_SIG(113, 0xA1558BA4u))) {
+		return false;
+	}
+	struct GsNative b;
+	gsnBegin(&b, cpu, gba);
+	int32_t before = b.cycles;
+	int idx = _divSteps(&b, cpu, (pc - GS_DIV_PC) >> 2);
+	if (b.cycles == before) {
+		return false;
+	}
+	gsnEnd(&b, cpu, GS_DIV_PC + idx * 4);
+	++gsDivCalls;
+	return true;
+}
+
+/* The mixer's synthesized-wave loops, 4 samples a pass into the mix words
+ * at r5 ({r0, r1, sl, lr}), r7 the phase stepping by r4 << 3, fp the
+ * volume:
+ *   0x03000CBC square:   cmp r7, r6; addcc/subcs X, X, fp, lsl #6; adds r7
+ *   0x03000D28 (r2):     adds r7; rsb r9, ip, r7, lsr #24; lsl r6, r7, #1;
+ *                        sub r9, r9, r6, lsr #27; adds r2, r9, r2, asr #1;
+ *                        mlane X, fp, r2, X
+ *   0x03000DA4 triangle: adds r7; rsbpl r9, r6, r7, asr #23;
+ *                        submi r9, ip, r7, lsr #23; mla X, fp, r9, X
+ * then stmia r5!, {r0, r1, sl, lr}; subs r8, r8, #4; bgt. Run one
+ * instruction at a time like _mixOutSteps (stopping exactly where the
+ * interpreter would for an event), entered anywhere in a loop (arm.c PC
+ * range 0x03000CBC-0x03000DF0, the code checked from 0x03000CBC to
+ * 0x03000DF4); the closing b to 0x0300096C is the interpreter's.
+ */
+#define GS_SYNTH_PC 0x03000CBCu
+#define GS_SYNTH_SQUARE 0x03000CBCu
+#define GS_SYNTH_RAMP 0x03000D28u
+#define GS_SYNTH_TRI 0x03000DA4u
+
+
+unsigned gsSynthSteps = 0;
+
+static const uint8_t gsSynthRegs[4] = { 0, 1, 10, 14 };
+
+// ldm r5, {r0, r1, sl, lr} / stmia r5!, {...}: gsnLoadMultiple's and
+// gsnStoreMultiple's costs, into those registers.
+static void _synthLdm(struct GsNative* b) {
+	uint32_t address = b->r[5];
+	int region = address >> BASE_OFFSET;
+	int32_t wait = b->mem->waitstatesSeq32[region] - b->mem->waitstatesNonseq32[region] + 1;
+	int i;
+	for (i = 0; i < 4; ++i) {
+		uint32_t a = address + i * 4;
+		if (region == GBA_REGION_IWRAM) {
+			LOAD_32(b->r[gsSynthRegs[i]], a & (GBA_SIZE_IWRAM - 4), b->mem->iwram);
+			wait += 1;
+		} else {
+			LOAD_32(b->r[gsSynthRegs[i]], a & (GBA_SIZE_EWRAM - 4), b->mem->wram);
+			wait += b->mem->waitstatesSeq32[GBA_REGION_EWRAM] + 1;
+		}
+	}
+	b->cycles += b->p + b->ns + wait;
+}
+
+static void _synthStm(struct GsNative* b) {
+	uint32_t address = b->r[5];
+	int region = address >> BASE_OFFSET;
+	int32_t wait = b->mem->waitstatesSeq32[region] - b->mem->waitstatesNonseq32[region];
+	if (region == GBA_REGION_IWRAM) {
+		++gsIwramWriteGen;
+	}
+	int i;
+	for (i = 0; i < 4; ++i) {
+		uint32_t a = address + i * 4;
+		if (region == GBA_REGION_IWRAM) {
+			STORE_32(b->r[gsSynthRegs[i]], a & (GBA_SIZE_IWRAM - 4), b->mem->iwram);
+			wait += 1;
+		} else {
+			STORE_32(b->r[gsSynthRegs[i]], a & (GBA_SIZE_EWRAM - 4), b->mem->wram);
+			wait += b->mem->waitstatesSeq32[GBA_REGION_EWRAM] + 1;
+		}
+	}
+	b->cycles += b->p + b->ns + wait;
+	b->r[5] = address + 16;
+}
+
+// adds r7, r7, r4, lsl #3
+static inline void _synthStep(struct GsNative* b) {
+	b->r[7] = gsnAdds(b, b->r[7], b->r[4] << 3);
+	b->cycles += b->p;
+}
+
+// One loop from instruction idx; returns where it stopped (event), or -1
+// after the loop's bgt fell through (pc then at the b after it).
+static int _synthSteps(struct GsNative* b, struct ARMCore* cpu, int loop, int idx) {
+	uint32_t* r = b->r;
+	int32_t p = b->p;
+	int n = loop == 1 ? 28 : 20;
+	while (b->cycles < cpu->nextEvent) {
+		if ((idx == 0 || idx == n - 3) && (!gsnRam(r[5]) || (r[5] & 3) || !gsnRam(r[5] + 15))) {
+			return idx;
+		}
+		if (idx == n - 3) {
+			_synthStm(b);
+		} else if (idx == n - 2) {
+			r[8] = gsnSubs(b, r[8], 4);
+			b->cycles += p;
+		} else if (idx == n - 1) {
+			bool more = gsnGt(b);
+			gsnBranch(b, more);
+			if (!more) {
+				return -1;
+			}
+			idx = 0;
+			continue;
+		} else if (idx == 0) {
+			_synthLdm(b);
+		} else if (loop == 0) {
+			// square: 1 + 4k: cmp; addcc; subcs; adds r7
+			int k = (idx - 1) >> 2;
+			int x = gsSynthRegs[k];
+			switch ((idx - 1) & 3) {
+			case 0:
+				gsnSubs(b, r[7], r[6]);
+				break;
+			case 1:
+				if (!b->c) {
+					r[x] += r[11] << 6;
+				}
+				break;
+			case 2:
+				if (b->c) {
+					r[x] -= r[11] << 6;
+				}
+				break;
+			default:
+				_synthStep(b);
+				++idx;
+				continue;
+			}
+			b->cycles += p;
+		} else if (loop == 1) {
+			// 1 + 6k: adds r7; rsb r9; lsl r6; sub r9; adds r2; mlane
+			int k = (idx - 1) / 6;
+			int x = gsSynthRegs[k];
+			switch ((idx - 1) % 6) {
+			case 0:
+				_synthStep(b);
+				++idx;
+				continue;
+			case 1:
+				r[9] = (r[7] >> 24) - r[12];
+				break;
+			case 2:
+				r[6] = r[7] << 1;
+				break;
+			case 3:
+				r[9] -= r[6] >> 27;
+				break;
+			case 4:
+				r[2] = gsnAdds(b, r[9], _asr(r[2], 1));
+				break;
+			default:
+				if (!b->z) {
+					r[x] = gsnMla(b, r[11], r[2], r[x]);
+					++idx;
+					continue;
+				}
+				break;
+			}
+			b->cycles += p;
+		} else {
+			// triangle, 1 + 4k: adds r7; rsbpl r9; submi r9; mla
+			int k = (idx - 1) >> 2;
+			int x = gsSynthRegs[k];
+			switch ((idx - 1) & 3) {
+			case 0:
+				_synthStep(b);
+				++idx;
+				continue;
+			case 1:
+				if (!b->n) {
+					r[9] = _asr(r[7], 23) - r[6];
+				}
+				break;
+			case 2:
+				if (b->n) {
+					r[9] = r[12] - (r[7] >> 23);
+				}
+				break;
+			default:
+				r[x] = gsnMla(b, r[11], r[9], r[x]);
+				++idx;
+				continue;
+			}
+			b->cycles += p;
+		}
+		++idx;
+	}
+	return idx;
+}
+
+// Called (arm.c) for an ARM pc in 0x03000CBC-0x03000DF0.
+__attribute__((noinline)) bool gsTrySynthJump(struct ARMCore* cpu) {
+	uint32_t pc = cpu->gprs[ARM_PC] - WORD_SIZE_ARM;
+	int loop;
+	uint32_t base;
+	if (pc - GS_SYNTH_SQUARE < 20 * 4) {
+		loop = 0;
+		base = GS_SYNTH_SQUARE;
+	} else if (pc - GS_SYNTH_RAMP < 28 * 4) {
+		loop = 1;
+		base = GS_SYNTH_RAMP;
+	} else if (pc - GS_SYNTH_TRI < 20 * 4) {
+		loop = 2;
+		base = GS_SYNTH_TRI;
+	} else {
+		return false;
+	}
+	struct GBA* gba = (struct GBA*) cpu->master;
+	if (!gsHleMixOutEnabled || !gsnUsable(cpu, gba) || !_sigAt(gba, GS_SYNTH_PC, GS_SIG(79, 0xAFBBE50Bu))) {
+		return false;
+	}
+	uint32_t* r = (uint32_t*) cpu->gprs;
+	if (!gsnRam(r[5]) || (r[5] & 3) || !gsnRam(r[5] + 15)) {
+		return false;
+	}
+	struct GsNative b;
+	gsnBegin(&b, cpu, gba);
+	int32_t before = b.cycles;
+	int n = loop == 1 ? 28 : 20;
+	int idx = _synthSteps(&b, cpu, loop, (pc - base) >> 2);
+	if (b.cycles == before) {
+		return false;
+	}
+	gsnEnd(&b, cpu, idx < 0 ? base + n * 4 : base + idx * 4);
+	++gsSynthSteps;
+	return true;
+}
+
+/* The Lost Age's synthesized waves: its square loop does 8 samples a pass
+ * (0x03000F20, ldm / stmia of r0-r3, r9, sl, ip, lr, subs r8, r8, #8); the
+ * ramp (0x03000FD0) and triangle (0x0300104C) loops are GS1's word for word.
+ * Run one instruction at a time like gsTrySynthJump, entered anywhere in a
+ * loop (arm.c PC ranges), each loop's code checked.
+ */
+#define GS2_SYNTH_SQUARE 0x03000F20u
+#define GS2_SYNTH_RAMP 0x03000FD0u
+#define GS2_SYNTH_TRI 0x0300104Cu
+
+
+static const uint8_t gs2SquareRegs[8] = { 0, 1, 2, 3, 9, 10, 12, 14 };
+unsigned gs2SynthSteps = 0;
+
+// The square loop from instruction idx (36 words); as _synthSteps.
+static int _gs2SquareSteps(struct GsNative* b, struct ARMCore* cpu, int idx) {
+	uint32_t* r = b->r;
+	int32_t p = b->p;
+	while (b->cycles < cpu->nextEvent) {
+		if ((idx == 0 || idx == 33) && (!gsnRam(r[5]) || (r[5] & 3) || (r[5] >> BASE_OFFSET) != ((r[5] + 31) >> BASE_OFFSET))) {
+			return idx;
+		}
+		if (idx == 0) {
+			gsnLoadMask(b, r[5], 0x560F);
+		} else if (idx == 33) {
+			gsnStoreMask(b, r[5], 0x560F);
+			r[5] += 32;
+		} else if (idx == 34) {
+			r[8] = gsnSubs(b, r[8], 8);
+			b->cycles += p;
+		} else if (idx == 35) {
+			bool more = gsnGt(b);
+			gsnBranch(b, more);
+			if (!more) {
+				return -1;
+			}
+			idx = 0;
+			continue;
+		} else {
+			// 1 + 4k: cmp r7, r6; addcc X, X, fp, lsl #6; subcs X, X, fp, lsl #6; adds r7, r7, r4, lsl #3
+			int x = gs2SquareRegs[(idx - 1) >> 2];
+			switch ((idx - 1) & 3) {
+			case 0:
+				gsnSubs(b, r[7], r[6]);
+				break;
+			case 1:
+				if (!b->c) {
+					r[x] += r[11] << 6;
+				}
+				break;
+			case 2:
+				if (b->c) {
+					r[x] -= r[11] << 6;
+				}
+				break;
+			default:
+				_synthStep(b);
+				++idx;
+				continue;
+			}
+			b->cycles += p;
+		}
+		++idx;
+	}
+	return idx;
+}
+
+// Called (arm.c) for an ARM pc in one of the three loops.
+__attribute__((noinline)) bool gsTryGs2SynthJump(struct ARMCore* cpu) {
+	uint32_t pc = cpu->gprs[ARM_PC] - WORD_SIZE_ARM;
+	int loop;
+	uint32_t base;
+	int n;
+	uint32_t sigN, sigH;
+	if (pc - GS2_SYNTH_SQUARE < 36 * 4) {
+		loop = 3;
+		base = GS2_SYNTH_SQUARE;
+		n = 36;
+		sigN = 36;
+		sigH = 0x635DA7E3u;
+	} else if (pc - GS2_SYNTH_RAMP < 28 * 4) {
+		loop = 1;
+		base = GS2_SYNTH_RAMP;
+		n = 28;
+		sigN = 28;
+		sigH = 0x3296C2E1u;
+	} else if (pc - GS2_SYNTH_TRI < 20 * 4) {
+		loop = 2;
+		base = GS2_SYNTH_TRI;
+		n = 20;
+		sigN = 20;
+		sigH = 0x1D83A912u;
+	} else {
+		return false;
+	}
+	struct GBA* gba = (struct GBA*) cpu->master;
+	if (!gsHleMixOutEnabled || !gsnUsable(cpu, gba) || !_sigAt(gba, base, sigN, sigH)) {
+		return false;
+	}
+	struct GsNative b;
+	gsnBegin(&b, cpu, gba);
+	int32_t before = b.cycles;
+	int idx = (pc - base) >> 2;
+	if (loop == 3) {
+		idx = _gs2SquareSteps(&b, cpu, idx);
+	} else {
+		uint32_t* r = b.r;
+		if (!gsnRam(r[5]) || (r[5] & 3) || !gsnRam(r[5] + 15)) {
+			return false;
+		}
+		idx = _synthSteps(&b, cpu, loop, idx);
+	}
+	if (b.cycles == before) {
+		return false;
+	}
+	gsnEnd(&b, cpu, idx < 0 ? base + n * 4 : base + idx * 4);
+	++gs2SynthSteps;
+	return true;
+}
+
+/* The resident library's fixed-point transforms against the current matrix
+ * at 0x03000350 (the 3x3 in 16.16, row by row, then the translation), two
+ * leaf routines of smull / smlal triples:
+ *  - 0x03000250: [r1] = [r0] * M + T for the vector at r0, r1 += 12
+ *  - 0x030002C0: M = A * M in place for the 3x3 + translation A at r0 (the
+ *    rows go to a 36-byte stack buffer, then all 12 words are stored back)
+ * Run one instruction at a time like _mixOutSteps (stopping exactly where
+ * the interpreter would for an event), entered anywhere before the
+ * returning bx (arm.c checks the PC range), which is the interpreter's, as
+ * is any block load or store that isn't in RAM.
+ */
+#define GS_MATVEC_PC 0x03000250u
+#define GS_MATVEC_RET 27 // bx lr
+#define GS_MATMUL_PC 0x030002C0u
+#define GS_MATMUL_LOOP 3 // add r1, pc, #124
+#define GS_MATMUL_RET 35 // bx lr
+#define GS_MAT_DATA 0x03000350u
+
+
+unsigned gsMatSteps = 0;
+
+// The three accumulators (r8:r9, sl:fp, ip:lr), low and high words.
+static const int8_t gsMatLo[3] = { 8, 10, 12 };
+static const int8_t gsMatHi[3] = { 9, 11, 14 };
+
+static inline bool _matRam(uint32_t address, uint32_t size) {
+	return gsnRam(address) && gsnRam(address + size - 1);
+}
+
+// The shared tails: lsr lo, lo, #16 / orr lo, lo, hi, lsl #16 (i = 0-5).
+static inline void _matShift(struct GsNative* b, int i) {
+	int lo = gsMatLo[i >> 1];
+	if (i & 1) {
+		b->r[lo] |= b->r[gsMatHi[i >> 1]] << 16;
+	} else {
+		b->r[lo] >>= 16;
+	}
+	b->cycles += b->p;
+}
+
+static int _matVecSteps(struct GsNative* b, struct ARMCore* cpu, int idx) {
+	uint32_t* r = b->r;
+	for (; idx < GS_MATVEC_RET; ++idx) {
+		if (b->cycles >= cpu->nextEvent) {
+			return idx;
+		}
+		switch (idx) {
+		case 0: // push {r5-fp, lr}
+			if (!_matRam(r[13] - 32, 32)) {
+				return idx;
+			}
+			r[13] -= 32;
+			gsnStoreMask(b, r[13], 0x4FE0);
+			break;
+		case 1: // ldm r0, {r2-r4}
+			if (!_matRam(r[0], 12)) {
+				return idx;
+			}
+			gsnLoadMask(b, r[0], 0x1C);
+			break;
+		case 2: // add r0, pc, #240
+			r[0] = GS_MAT_DATA;
+			b->cycles += b->p;
+			break;
+		case 3:
+		case 7:
+		case 11:
+		case 21: // ldm r0!, {r5-r7}
+			if (!_matRam(r[0], 12)) {
+				return idx;
+			}
+			gsnLoadMask(b, r[0], 0xE0);
+			r[0] += 12;
+			break;
+		case 4:
+		case 5:
+		case 6: // smull lo, hi, r2, r5+k
+			gsnSmull(b, gsMatLo[idx - 4], gsMatHi[idx - 4], r[2], r[1 + idx]);
+			break;
+		case 8:
+		case 9:
+		case 10: // smlal lo, hi, r3, r5+k
+			gsnSmlal(b, gsMatLo[idx - 8], gsMatHi[idx - 8], r[3], r[idx - 3]);
+			break;
+		case 12:
+		case 13:
+		case 14: // smlal lo, hi, r4, r5+k
+			gsnSmlal(b, gsMatLo[idx - 12], gsMatHi[idx - 12], r[4], r[idx - 7]);
+			break;
+		case 22:
+		case 23:
+		case 24: // add r5+k, r5+k, lo
+			r[idx - 17] += r[gsMatLo[idx - 22]];
+			b->cycles += b->p;
+			break;
+		case 25: // stmia r1!, {r5-r7}
+			if (!_matRam(r[1], 12)) {
+				return idx;
+			}
+			gsnStoreMask(b, r[1], 0xE0);
+			r[1] += 12;
+			break;
+		case 26: // pop {r5-fp, lr}
+			if (!_matRam(r[13], 32)) {
+				return idx;
+			}
+			gsnLoadMask(b, r[13], 0x4FE0);
+			r[13] += 32;
+			break;
+		default: // 15-20
+			_matShift(b, idx - 15);
+			break;
+		}
+	}
+	return idx;
+}
+
+static int _matMulSteps(struct GsNative* b, struct ARMCore* cpu, int idx) {
+	uint32_t* r = b->r;
+	while (idx < GS_MATMUL_RET) {
+		if (b->cycles >= cpu->nextEvent) {
+			return idx;
+		}
+		switch (idx) {
+		case 0: // push {r5-fp, lr}
+			if (!_matRam(r[13] - 32, 32)) {
+				return idx;
+			}
+			r[13] -= 32;
+			gsnStoreMask(b, r[13], 0x4FE0);
+			break;
+		case 1: // sub sp, sp, #36
+			r[13] -= 36;
+			b->cycles += b->p;
+			break;
+		case 2: // mov r4, sp
+			r[4] = r[13];
+			b->cycles += b->p;
+			break;
+		case 3: // add r1, pc, #124
+			r[1] = GS_MAT_DATA;
+			b->cycles += b->p;
+			break;
+		case 4: // ldm r0!, {r2, r3}
+			if (!_matRam(r[0], 8)) {
+				return idx;
+			}
+			gsnLoadMask(b, r[0], 0xC);
+			r[0] += 8;
+			break;
+		case 5:
+		case 9:
+		case 13:
+		case 28: // ldm r1!, {r5-r7}
+			if (!_matRam(r[1], 12)) {
+				return idx;
+			}
+			gsnLoadMask(b, r[1], 0xE0);
+			r[1] += 12;
+			break;
+		case 6:
+		case 7:
+		case 8: // smull lo, hi, r5+k, r2
+			gsnSmull(b, gsMatLo[idx - 6], gsMatHi[idx - 6], r[idx - 1], r[2]);
+			break;
+		case 10:
+		case 11:
+		case 12: // smlal lo, hi, r5+k, r3
+			gsnSmlal(b, gsMatLo[idx - 10], gsMatHi[idx - 10], r[idx - 5], r[3]);
+			break;
+		case 14: // ldr r2, [r0], #4
+			if (!_matRam(r[0], 4)) {
+				return idx;
+			}
+			r[2] = gsnLoad32(b, r[0]);
+			r[0] += 4;
+			break;
+		case 15:
+		case 16:
+		case 17: // smlal lo, hi, r5+k, r2
+			gsnSmlal(b, gsMatLo[idx - 15], gsMatHi[idx - 15], r[idx - 10], r[2]);
+			break;
+		case 24: // sub r2, r4, sp
+			r[2] = r[4] - r[13];
+			b->cycles += b->p;
+			break;
+		case 25: // cmp r2, #36
+			gsnSubs(b, r[2], 36);
+			b->cycles += b->p;
+			break;
+		case 26: // stmiane r4!, {r8, sl, ip}
+			if (b->z) {
+				b->cycles += b->p;
+				break;
+			}
+			if (!_matRam(r[4], 12)) {
+				return idx;
+			}
+			gsnStoreMask(b, r[4], 0x1500);
+			r[4] += 12;
+			break;
+		case 27: // bne the next row
+			gsnBranch(b, !b->z);
+			if (!b->z) {
+				idx = GS_MATMUL_LOOP;
+				continue;
+			}
+			break;
+		case 29: // add ip, ip, r7
+			r[12] += r[7];
+			b->cycles += b->p;
+			break;
+		case 30: // add fp, sl, r6
+			r[11] = r[10] + r[6];
+			b->cycles += b->p;
+			break;
+		case 31: // add sl, r8, r5
+			r[10] = r[8] + r[5];
+			b->cycles += b->p;
+			break;
+		case 32: // pop {r0, r2-r9}
+			if (!_matRam(r[13], 36)) {
+				return idx;
+			}
+			gsnLoadMask(b, r[13], 0x3FD);
+			r[13] += 36;
+			break;
+		case 33: // stmdb r1, {r0, r2-ip}
+			if (!_matRam(r[1] - 48, 48)) {
+				return idx;
+			}
+			gsnStoreMask(b, r[1] - 48, 0x1FFD);
+			break;
+		case 34: // pop {r5-fp, lr}
+			if (!_matRam(r[13], 32)) {
+				return idx;
+			}
+			gsnLoadMask(b, r[13], 0x4FE0);
+			r[13] += 32;
+			break;
+		default: // 18-23
+			_matShift(b, idx - 18);
+			break;
+		}
+		++idx;
+	}
+	return idx;
+}
+
+// Called (arm.c) anywhere in 0x03000250-0x0300034F.
+__attribute__((noinline)) bool gsTryMatJump(struct ARMCore* cpu) {
+	uint32_t pc = cpu->gprs[ARM_PC] - WORD_SIZE_ARM;
+	struct GBA* gba = (struct GBA*) cpu->master;
+	bool vec = pc < GS_MATMUL_PC;
+	uint32_t base = vec ? GS_MATVEC_PC : GS_MATMUL_PC;
+	int ret = vec ? GS_MATVEC_RET : GS_MATMUL_RET;
+	int idx = (pc - base) >> 2;
+	if (pc - GS_MATVEC_PC >= 0x100 || idx >= ret || !gsHleMixOutEnabled || !gsnUsable(cpu, gba) ||
+	    !(vec ? _sigAt(gba, base, GS_SIG(28, 0x1A63D16Bu)) : _sigAt(gba, base, GS_SIG(36, 0xB74BBC11u)))) {
+		return false;
+	}
+	struct GsNative b;
+	gsnBegin(&b, cpu, gba);
+	int32_t before = b.cycles;
+	idx = vec ? _matVecSteps(&b, cpu, idx) : _matMulSteps(&b, cpu, idx);
+	if (b.cycles == before) {
+		return false;
+	}
+	gsnEnd(&b, cpu, base + idx * 4);
+	++gsMatSteps;
+	return true;
+}
+
+/* The sprite list build at 0x0300247C (IWRAM overlay, once a frame): scans
+ * the 256 bucket heads below 0x03001800 four at a time from the top
+ *   L: ldmdb r2!, {r3-r6}; 4x (movs r6, rX; blne W); subs ip, ip, #1; bne L
+ * and for each non-empty bucket walks its list of {next, attr01, attr2}
+ * nodes into the OAM buffer at r0, at most r1 (128) entries:
+ *   W: 2x (ldm r6, {r6-r8}; stmia r0!, {r7, r8}; subs r1, r1, #1;
+ *          beq 0x03002508; cmp r6, #0; bxeq lr); b W
+ * Most buckets are empty, so it was ~5% of everything still interpreted in
+ * the replay. Run one instruction at a time like _mixOutSteps from
+ * anywhere in 0x03002490-0x03002504 (arm.c checks the PC range); the
+ * routine's prologue, the fill after the scan and the exit at 0x03002508
+ * are the interpreter's, as is any load or store outside RAM. The battle
+ * overlay has the same code at 0x03004300 (~2.3M instructions in the
+ * recorded battle); only the scan and the walk are checked there.
+ */
+#define GS_OAMSCAN_PC 0x03002490u
+#define GS_OAMSCAN_PC2 0x03004300u
+#define GS_OAMSCAN_DONE 11 // 0x030024BC, the fill after the scan
+#define GS_OAMSCAN_WALK 17 // 0x030024D4
+#define GS_OAMSCAN_FULL 30 // 0x03002508, entries used up
+#define GS_OAMSCAN_END 30
+
+// A lossy 16-bit hint per instruction (gs_sig.h), for the quick opcode check.
+static const uint16_t gsOamScanCodeHint[] = {
+	0x0793, 0xBD9F, 0xB3D1, 0x1F67, 0x7762, 0x8130, 0x3AF3, 0xE2F8, 0xFE84, 0x3718, 0x4066, 0x9A71,
+	0x9E1F, 0x08A9, 0xE418, 0xE99E, 0x870B, 0x96CA, 0xC9D6, 0xD8D3, 0xDBBB, 0xD476, 0xD536, 0x96CA,
+	0xC9D6, 0xD8D3, 0x266E, 0xD476, 0xD536, 0xD3F7,
+};
+
+unsigned gsOamScanSteps = 0;
+
+static int _oamScanSteps(struct GsNative* b, struct ARMCore* cpu, uint32_t base, int idx) {
+	uint32_t* r = b->r;
+	while (idx < GS_OAMSCAN_END) {
+		if (b->cycles >= cpu->nextEvent) {
+			return idx;
+		}
+		if (idx > GS_OAMSCAN_WALK) {
+			// The walk's second copy, as its first.
+			int w = idx - GS_OAMSCAN_WALK;
+			if (w >= 6) {
+				if (w == 12) {
+					// b W
+					gsnBranch(b, true);
+					idx = GS_OAMSCAN_WALK;
+					continue;
+				}
+				w -= 6;
+			}
+			switch (w) {
+			case 1: // stmia r0!, {r7, r8}
+				if (!gsnRam(r[0]) || !gsnRam(r[0] + 7)) {
+					return idx;
+				}
+				gsnStoreMask(b, r[0], 0x180);
+				r[0] += 8;
+				break;
+			case 2: // subs r1, r1, #1
+				r[1] = gsnSubs(b, r[1], 1);
+				b->cycles += b->p;
+				break;
+			case 3: // beq 0x03002508
+				gsnBranch(b, b->z);
+				if (b->z) {
+					return GS_OAMSCAN_FULL;
+				}
+				break;
+			case 4: // cmp r6, #0
+				gsnSubs(b, r[6], 0);
+				b->cycles += b->p;
+				break;
+			case 5: // bxeq lr, back into the scan
+				if (b->z) {
+					uint32_t back = r[14] - base;
+					if (back > 9 * 4 || (back & 3)) {
+						return idx;
+					}
+					gsnBranch(b, true);
+					idx = back >> 2;
+					continue;
+				}
+				b->cycles += b->p;
+				break;
+			default: // 0: ldm r6, {r6-r8}
+				if (!gsnRam(r[6]) || !gsnRam(r[6] + 11)) {
+					return idx;
+				}
+				gsnLoadMask(b, r[6], 0x1C0);
+				break;
+			}
+			++idx;
+			continue;
+		}
+		switch (idx) {
+		case 0: // ldmdb r2!, {r3-r6}
+			if (!gsnRam(r[2] - 16) || !gsnRam(r[2] - 1)) {
+				return idx;
+			}
+			r[2] -= 16;
+			gsnLoadMask(b, r[2], 0x78);
+			break;
+		case 1:
+		case 3:
+		case 5:
+		case 7: // movs r6, rX (r6, r5, r4, r3)
+			r[6] = r[6 - (idx >> 1)];
+			b->n = r[6] >> 31;
+			b->z = !r[6];
+			b->cycles += b->p;
+			break;
+		case 2:
+		case 4:
+		case 6:
+		case 8: // blne W
+			gsnBranch(b, !b->z);
+			if (!b->z) {
+				r[14] = base + (idx + 1) * 4;
+				idx = GS_OAMSCAN_WALK;
+				continue;
+			}
+			break;
+		case 9: // subs ip, ip, #1
+			r[12] = gsnSubs(b, r[12], 1);
+			b->cycles += b->p;
+			break;
+		case 10: // bne L
+			gsnBranch(b, !b->z);
+			if (!b->z) {
+				idx = 0;
+				continue;
+			}
+			return GS_OAMSCAN_DONE;
+		case GS_OAMSCAN_WALK: // ldm r6, {r6-r8}
+			if (!gsnRam(r[6]) || !gsnRam(r[6] + 11)) {
+				return idx;
+			}
+			gsnLoadMask(b, r[6], 0x1C0);
+			break;
+		default: // 11-16, the fill's setup
+			return idx;
+		}
+		++idx;
+	}
+	return idx;
+}
+
+// Called (arm.c) anywhere in 0x03002490-0x03002507 or 0x03004300-0x03004377.
+__attribute__((noinline)) bool gsTryOamScanJump(struct ARMCore* cpu) {
+	uint32_t pc = cpu->gprs[ARM_PC] - WORD_SIZE_ARM;
+	struct GBA* gba = (struct GBA*) cpu->master;
+	uint32_t base = pc - GS_OAMSCAN_PC < GS_OAMSCAN_END * 4 ? GS_OAMSCAN_PC : GS_OAMSCAN_PC2;
+	int idx = (pc - base) >> 2;
+	// Another overlay at these addresses fails on the opcode, not the whole check.
+	if (pc - base >= GS_OAMSCAN_END * 4 || (idx >= GS_OAMSCAN_DONE && idx < GS_OAMSCAN_WALK) ||
+	    gsHint16(cpu->prefetch[0]) != gsOamScanCodeHint[idx] || !gsHleMixOutEnabled || !gsnUsable(cpu, gba)) {
+		return false;
+	}
+	if (base == GS_OAMSCAN_PC ? !_sigAt(gba, base, GS_SIG(30, 0x72954691u))
+	                          : !_sigAt(gba, base, GS_SIG(11, 0x4C54383Au)) ||
+	                                !_sigAt(gba, base + GS_OAMSCAN_WALK * 4, GS_SIG(13, 0x7F56845Du))) {
+		return false;
+	}
+	struct GsNative b;
+	gsnBegin(&b, cpu, gba);
+	int32_t before = b.cycles;
+	idx = _oamScanSteps(&b, cpu, base, idx);
+	if (b.cycles == before) {
+		return false;
+	}
+	gsnEnd(&b, cpu, base + idx * 4);
+	++gsOamScanSteps;
+	return true;
+}
+
+/* The resident library's word fill at 0x03000180 (r0 = destination, r1 =
+ * bytes, r2-r9 the value): a computed jump into eight stmia r0!, {r2-r9},
+ * then 256 bytes a pass:
+ *   L: 8x stmia r0!, {r2-r9}; subs r1, r1, #0x100; bpl L
+ * (~1.4M instructions in the recorded battle, more in the replay). One
+ * instruction at a time like _oamScanSteps from anywhere in 0x03000194-
+ * 0x030001BB (arm.c checks the PC range); aligned RAM destinations (not
+ * over the routine itself) or BG VRAM; the tail at 0x030001BC is the
+ * interpreter's.
+ */
+#define GS_WORDFILL_PC 0x03000194u
+#define GS_WORDFILL_END 10
+
+// A lossy 16-bit hint per instruction (gs_sig.h), for the quick opcode check.
+static const uint16_t gsWordFillCodeHint[] = {
+	0xDBA8, 0xDBA8, 0xDBA8, 0xDBA8, 0xDBA8, 0xDBA8, 0xDBA8, 0xDBA8, 0x7287, 0x1E9D,
+};
+
+unsigned gsWordFillSteps = 0;
+unsigned gsWordFillMiss = 0;
+uint32_t gsWordFillMissAt = 0;
+
+static int32_t _vramStoreCost(struct GsNative* b, struct ARMCore* cpu, struct GBA* gba, int32_t start, int count);
+static void _vramStore(struct GsNative* b, struct GBA* gba, uint32_t address, int first, int count, int32_t cost);
+
+static int _wordFillSteps(struct GsNative* b, struct ARMCore* cpu, struct GBA* gba, int idx) {
+	uint32_t* r = b->r;
+	while (idx < GS_WORDFILL_END) {
+		if (b->cycles >= cpu->nextEvent) {
+			return idx;
+		}
+		if (idx < 8) {
+			// stmia r0!, {r2-r9}: RAM, or BG VRAM (STORE_VRAM with its PPU stall)
+			uint32_t to = r[0];
+			if (!(to & 3) && gsnRam(to) && gsnRam(to + 31) &&
+			    !(gsnIwram(to) && (to & (GBA_SIZE_IWRAM - 1)) - 0x160u < 0x60u)) {
+				gsnStoreMask(b, to, 0x3FC);
+			} else if (!(to & 3) && (to >> BASE_OFFSET) == GBA_REGION_VRAM && (to & 0x0001FFFF) + 31 < 0x00010000) {
+				_vramStore(b, gba, to, 2, 8, _vramStoreCost(b, cpu, gba, b->cycles, 8));
+			} else {
+				++gsWordFillMiss;
+				gsWordFillMissAt = to;
+				return idx;
+			}
+			r[0] = to + 32;
+		} else if (idx == 8) {
+			// subs r1, r1, #0x100
+			r[1] = gsnSubs(b, r[1], 0x100);
+			b->cycles += b->p;
+		} else {
+			// bpl L
+			gsnBranch(b, !b->n);
+			if (!b->n) {
+				idx = 0;
+				continue;
+			}
+		}
+		++idx;
+	}
+	return idx;
+}
+
+// Called (arm.c) anywhere in 0x03000194-0x030001BB.
+__attribute__((noinline)) bool gsTryWordFillJump(struct ARMCore* cpu) {
+	uint32_t pc = cpu->gprs[ARM_PC] - WORD_SIZE_ARM;
+	struct GBA* gba = (struct GBA*) cpu->master;
+	int idx = (pc - GS_WORDFILL_PC) >> 2;
+	if (pc - GS_WORDFILL_PC >= GS_WORDFILL_END * 4 || gsHint16(cpu->prefetch[0]) != gsWordFillCodeHint[idx] || !gsHleMixOutEnabled ||
+	    !gsnUsable(cpu, gba) || !_sigAt(gba, GS_WORDFILL_PC, GS_SIG(10, 0xFF7048AAu))) {
+		return false;
+	}
+	struct GsNative b;
+	gsnBegin(&b, cpu, gba);
+	int32_t before = b.cycles;
+	idx = _wordFillSteps(&b, cpu, gba, idx);
+	if (b.cycles == before) {
+		return false;
+	}
+	gsnEnd(&b, cpu, GS_WORDFILL_PC + idx * 4);
+	++gsWordFillSteps;
+	return true;
+}
+
+/* The resident library's byte decoder at 0x030005C0 (r0 = data, its first
+ * halfword the offset of the flag stream r2; r1 = destination): flag bits
+ * from the low end, 1 = a literal from r0, 0 = a copy of (n >> 12) + 1
+ * bytes (16 + one more byte when that is 0) from r6 - (n & 0xFFF), r6 the
+ * data start; n = 0 ends. Bytes above 0xDF skip that many minus 0xDF
+ * destination bytes instead (transparent runs):
+ *   0x030005E0: ldrb r3, [r2], #1; orr r3, r3, #0x100
+ *   0x030005E8: lsrs r3, r3, #1; bcc copy; beq 0x030005E0
+ *               ldrb r4, [r0], #1; subs r5, r4, #0xDF; addhi r1, r1, r5;
+ *               strbls r4, [r1], #1; b 0x030005E8
+ *   copy:       ldrb r4, [r2], #1; ldrb ip, [r2], #1; orrs r4, ip, r4, lsl #8;
+ *               beq 0x0300064C; bic ip, r4, #0xF000; sub ip, r6, ip;
+ *               lsrs r4, r4, #12; ldrbeq r4, [r2], #1; addeq r4, r4, #16;
+ *               add r4, r4, #1
+ *   0x03000630: ldrb r5, [ip], #1; subs r7, r5, #0xDF; addhi r1, r1, r7;
+ *               strbls r5, [r1], #1; subs r4, r4, #1; bpl 0x03000630;
+ *               b 0x030005E8
+ * Run one instruction at a time like _mixOutSteps from anywhere in
+ * 0x030005E0-0x03000648 (arm.c checks the PC range); the end at 0x0300064C
+ * is the interpreter's, as is a load from outside RAM / ROM or a store
+ * outside RAM.
+ */
+#define GS_LZ_PC 0x030005E0u
+#define GS_LZ_END 27 // 0x0300064C: pop {r5-r7}; mov r0, #0; bx lr
+
+
+unsigned gsLzSteps = 0;
+
+// ldrb rd, [rn], #1 from RAM or ROM; false (nothing done) for anything else.
+static inline bool _lzLoad(struct GsNative* b, int rd, int rn) {
+	uint32_t address = b->r[rn];
+	if (!gsnReadable8(b, address)) {
+		return false;
+	}
+	b->r[rd] = gsnLoad8Any(b, address);
+	b->r[rn] = address + 1;
+	return true;
+}
+
+// strbls rd, [r1], #1 after subs (addhi r1, r1, skip otherwise, one step
+// earlier): false (nothing done) for a store outside RAM.
+static inline bool _lzStoreLs(struct GsNative* b, int rd) {
+	if (b->c && !b->z) {
+		b->cycles += b->p;
+		return true;
+	}
+	if (!gsnRam(b->r[1])) {
+		return false;
+	}
+	gsnStore8(b, b->r[1], b->r[rd]);
+	b->r[1] += 1;
+	return true;
+}
+
+static int _lzSteps(struct GsNative* b, struct ARMCore* cpu, int idx) {
+	uint32_t* r = b->r;
+	while (idx < GS_LZ_END) {
+		if (b->cycles >= cpu->nextEvent) {
+			return idx;
+		}
+		switch (idx) {
+		case 0: // ldrb r3, [r2], #1
+			if (!_lzLoad(b, 3, 2)) {
+				return idx;
+			}
+			break;
+		case 1: // orr r3, r3, #0x100
+			r[3] |= 0x100;
+			b->cycles += b->p;
+			break;
+		case 2: // lsrs r3, r3, #1
+			b->c = r[3] & 1;
+			r[3] >>= 1;
+			b->n = 0;
+			b->z = !r[3];
+			b->cycles += b->p;
+			break;
+		case 3: // bcc copy
+			gsnBranch(b, !b->c);
+			if (!b->c) {
+				idx = 10;
+				continue;
+			}
+			break;
+		case 4: // beq 0x030005E0
+			gsnBranch(b, b->z);
+			if (b->z) {
+				idx = 0;
+				continue;
+			}
+			break;
+		case 5: // ldrb r4, [r0], #1
+			if (!_lzLoad(b, 4, 0)) {
+				return idx;
+			}
+			break;
+		case 6: // subs r5, r4, #0xDF
+			r[5] = gsnSubs(b, r[4], 0xDF);
+			b->cycles += b->p;
+			break;
+		case 7: // addhi r1, r1, r5
+			if (b->c && !b->z) {
+				r[1] += r[5];
+			}
+			b->cycles += b->p;
+			break;
+		case 8: // strbls r4, [r1], #1
+			if (!_lzStoreLs(b, 4)) {
+				return idx;
+			}
+			break;
+		case 9:
+		case 26: // b 0x030005E8
+			gsnBranch(b, true);
+			idx = 2;
+			continue;
+		case 10: // ldrb r4, [r2], #1
+			if (!_lzLoad(b, 4, 2)) {
+				return idx;
+			}
+			break;
+		case 11: // ldrb ip, [r2], #1
+			if (!_lzLoad(b, 12, 2)) {
+				return idx;
+			}
+			break;
+		case 12: // orrs r4, ip, r4, lsl #8 (the shifter's carry: bit 24 of r4)
+			b->c = (r[4] >> 24) & 1;
+			r[4] = r[12] | (r[4] << 8);
+			b->n = r[4] >> 31;
+			b->z = !r[4];
+			b->cycles += b->p;
+			break;
+		case 13: // beq 0x0300064C
+			gsnBranch(b, b->z);
+			if (b->z) {
+				return GS_LZ_END;
+			}
+			break;
+		case 14: // bic ip, r4, #0xF000
+			r[12] = r[4] & ~0xF000u;
+			b->cycles += b->p;
+			break;
+		case 15: // sub ip, r6, ip
+			r[12] = r[6] - r[12];
+			b->cycles += b->p;
+			break;
+		case 16: // lsrs r4, r4, #12
+			b->c = (r[4] >> 11) & 1;
+			r[4] >>= 12;
+			b->n = 0;
+			b->z = !r[4];
+			b->cycles += b->p;
+			break;
+		case 17: // ldrbeq r4, [r2], #1
+			if (!b->z) {
+				b->cycles += b->p;
+			} else if (!_lzLoad(b, 4, 2)) {
+				return idx;
+			}
+			break;
+		case 18: // addeq r4, r4, #16
+			if (b->z) {
+				r[4] += 16;
+			}
+			b->cycles += b->p;
+			break;
+		case 19: // add r4, r4, #1
+			r[4] += 1;
+			b->cycles += b->p;
+			break;
+		case 20: // ldrb r5, [ip], #1
+			if (!_lzLoad(b, 5, 12)) {
+				return idx;
+			}
+			break;
+		case 21: // subs r7, r5, #0xDF
+			r[7] = gsnSubs(b, r[5], 0xDF);
+			b->cycles += b->p;
+			break;
+		case 22: // addhi r1, r1, r7
+			if (b->c && !b->z) {
+				r[1] += r[7];
+			}
+			b->cycles += b->p;
+			break;
+		case 23: // strbls r5, [r1], #1
+			if (!_lzStoreLs(b, 5)) {
+				return idx;
+			}
+			break;
+		case 24: // subs r4, r4, #1
+			r[4] = gsnSubs(b, r[4], 1);
+			b->cycles += b->p;
+			break;
+		case 25: // bpl 0x03000630
+			gsnBranch(b, !b->n);
+			if (!b->n) {
+				idx = 20;
+				continue;
+			}
+			break;
+		}
+		++idx;
+	}
+	return idx;
+}
+
+// Called (arm.c) anywhere in 0x030005E0-0x03000648.
+__attribute__((noinline)) bool gsTryLzJump(struct ARMCore* cpu) {
+	uint32_t pc = cpu->gprs[ARM_PC] - WORD_SIZE_ARM;
+	struct GBA* gba = (struct GBA*) cpu->master;
+	if (pc - GS_LZ_PC >= GS_LZ_END * 4 || !gsHleMixOutEnabled || !gsnUsable(cpu, gba) ||
+	    !_sigAt(gba, GS_LZ_PC, GS_SIG(27, 0xD74D3394u))) {
+		return false;
+	}
+	struct GsNative b;
+	gsnBegin(&b, cpu, gba);
+	int32_t before = b.cycles;
+	int idx = _lzSteps(&b, cpu, (pc - GS_LZ_PC) >> 2);
+	if (b.cycles == before) {
+		return false;
+	}
+	gsnEnd(&b, cpu, GS_LZ_PC + idx * 4);
+	++gsLzSteps;
+	return true;
+}
+
+/* A tile copy in the 0x03002000 overlay: r2 rows x r1 bytes of an 8bpp
+ * bitmap at r0 (stride r1) into 8x8 tiles at r3, 64 bytes a tile:
+ *   0x03002010: mov ip, r1
+ *   0x03002014: 2x (4x (ldm r0, {2 regs}; add r0, r0, r1) with the last
+ *               ldm r0!; stmia r3!, {r4-fp}); subs ip, ip, #8;
+ *               subgt r0, r0, r1, lsl #3; bgt 0x03002014
+ *               sub r0, r0, r1; subs r2, r2, #8; bgt 0x03002010
+ * Run one instruction at a time like _mixOutSteps from anywhere in
+ * 0x03002010-0x03002070 (arm.c checks the PC range); the pop at 0x03002074
+ * is the interpreter's, as is a block load or store outside RAM.
+ */
+#define GS_TILECOPY_PC 0x03002010u
+#define GS_TILECOPY_END 25 // 0x03002074: pop {r5-fp}; bx lr
+
+// A lossy 16-bit hint per instruction (gs_sig.h), for the quick opcode check.
+static const uint16_t gsTileCopyCodeHint[] = {
+	0xD91C, 0x85F6, 0x56B7, 0x852B, 0x56B7, 0x81FD, 0x56B7, 0x7544, 0x56B7, 0x77D6, 0x85F6, 0x56B7,
+	0x852B, 0x56B7, 0x81FD, 0x56B7, 0xAB64, 0x56B7, 0x77D6, 0x8A9C, 0x1DAE, 0xC23B, 0xEA77, 0x1DA3,
+	0x495D,
+};
+
+unsigned gsTileCopySteps = 0;
+unsigned gsTileCopyStops = 0; // stmia outside RAM
+
+static int _tileCopySteps(struct GsNative* b, struct ARMCore* cpu, int idx) {
+	uint32_t* r = b->r;
+	while (idx < GS_TILECOPY_END) {
+		if (b->cycles >= cpu->nextEvent) {
+			return idx;
+		}
+		switch (idx) {
+		case 0: // mov ip, r1
+			r[12] = r[1];
+			b->cycles += b->p;
+			break;
+		case 1:
+		case 3:
+		case 5:
+		case 7:
+		case 10:
+		case 12:
+		case 14:
+		case 16: { // ldm r0, {r4 + 2k, r5 + 2k} (ldm r0! at 16)
+			int k = (idx < 9 ? idx - 1 : idx - 10) >> 1;
+			if (!gsnRam(r[0]) || !gsnRam(r[0] + 7)) {
+				return idx;
+			}
+			gsnLoadMask(b, r[0], 0x30u << (2 * k));
+			if (idx == 16) {
+				r[0] += 8;
+			}
+			break;
+		}
+		case 9:
+		case 18: // stmia r3!, {r4-fp}
+			if (!gsnRam(r[3]) || !gsnRam(r[3] + 31)) {
+				++gsTileCopyStops;
+				return idx;
+			}
+			gsnStoreMask(b, r[3], 0xFF0);
+			r[3] += 32;
+			break;
+		case 19: // subs ip, ip, #8
+			r[12] = gsnSubs(b, r[12], 8);
+			b->cycles += b->p;
+			break;
+		case 20: // subgt r0, r0, r1, lsl #3
+			if (gsnGt(b)) {
+				r[0] -= r[1] << 3;
+			}
+			b->cycles += b->p;
+			break;
+		case 21: // bgt 0x03002014
+			gsnBranch(b, gsnGt(b));
+			if (gsnGt(b)) {
+				idx = 1;
+				continue;
+			}
+			break;
+		case 22: // sub r0, r0, r1
+			r[0] -= r[1];
+			b->cycles += b->p;
+			break;
+		case 23: // subs r2, r2, #8
+			r[2] = gsnSubs(b, r[2], 8);
+			b->cycles += b->p;
+			break;
+		case 24: // bgt 0x03002010
+			gsnBranch(b, gsnGt(b));
+			if (gsnGt(b)) {
+				idx = 0;
+				continue;
+			}
+			break;
+		default: // add r0, r0, r1
+			r[0] += r[1];
+			b->cycles += b->p;
+			break;
+		}
+		++idx;
+	}
+	return idx;
+}
+
+// Called (arm.c) anywhere in 0x03002010-0x03002070.
+__attribute__((noinline)) bool gsTryTileCopyJump(struct ARMCore* cpu) {
+	uint32_t pc = cpu->gprs[ARM_PC] - WORD_SIZE_ARM;
+	struct GBA* gba = (struct GBA*) cpu->master;
+	// Another overlay at these addresses fails on the opcode, not the whole check.
+	if (pc - GS_TILECOPY_PC >= GS_TILECOPY_END * 4 || gsHint16(cpu->prefetch[0]) != gsTileCopyCodeHint[(pc - GS_TILECOPY_PC) >> 2] ||
+	    !gsHleMixOutEnabled || !gsnUsable(cpu, gba) ||
+	    !_sigAt(gba, GS_TILECOPY_PC, GS_SIG(25, 0x6C25CAA9u))) {
+		return false;
+	}
+	struct GsNative b;
+	gsnBegin(&b, cpu, gba);
+	int32_t before = b.cycles;
+	int idx = _tileCopySteps(&b, cpu, (pc - GS_TILECOPY_PC) >> 2);
+	if (b.cycles == before) {
+		return false;
+	}
+	gsnEnd(&b, cpu, GS_TILECOPY_PC + idx * 4);
+	++gsTileCopySteps;
+	return true;
+}
+
+/* The library's 16.16 multiply at 0x03000118, called from Thumb with the
+ * return in ip (~1.7M calls in the replay):
+ *   smull r2, r0, r1, r0; lsl r0, r0, #16; orr r0, r0, r2, lsr #16;
+ *   add ip, ip, #1; bx ip
+ * The four before the bx, one at a time (stopping for an event like the
+ * others); the bx back to Thumb is the interpreter's.
+ */
+#define GS_MUL16_PC 0x03000118u
+#define GS_MUL16_RET 4
+
+
+unsigned gsMul16Calls = 0;
+
+// Called (arm.c) anywhere in 0x03000118-0x03000124.
+__attribute__((noinline)) bool gsTryMul16Jump(struct ARMCore* cpu) {
+	uint32_t pc = cpu->gprs[ARM_PC] - WORD_SIZE_ARM;
+	struct GBA* gba = (struct GBA*) cpu->master;
+	int idx = (pc - GS_MUL16_PC) >> 2;
+	if (pc - GS_MUL16_PC >= GS_MUL16_RET * 4 || !gsHleMixOutEnabled || !gsnUsable(cpu, gba) ||
+	    !_sigAt(gba, GS_MUL16_PC, GS_SIG(5, 0x368B314Fu))) {
+		return false;
+	}
+	struct GsNative b;
+	gsnBegin(&b, cpu, gba);
+	uint32_t* r = b.r;
+	for (; idx < GS_MUL16_RET && b.cycles < cpu->nextEvent; ++idx) {
+		switch (idx) {
+		case 0: // smull r2, r0, r1, r0
+			gsnSmull(&b, 2, 0, r[1], r[0]);
+			break;
+		case 1: // lsl r0, r0, #16
+			r[0] <<= 16;
+			b.cycles += b.p;
+			break;
+		case 2: // orr r0, r0, r2, lsr #16
+			r[0] |= r[2] >> 16;
+			b.cycles += b.p;
+			break;
+		default: // add ip, ip, #1
+			r[12] += 1;
+			b.cycles += b.p;
+			break;
+		}
+	}
+	gsnEnd(&b, cpu, GS_MUL16_PC + idx * 4);
+	++gsMul16Calls;
+	return true;
+}
+
+/* Battle palette brightening, a routine the game copies onto the stack
+ * (seen at 0x03007BCC; the address follows the stack, so it is found by
+ * its code): 4 words (8 colors) a pass, kept at r2 and brightened in place
+ * with per-byte clamping (r1 = 0x01010101, ip the step):
+ *   L: ldm r0, {r4-r7}; stmia r2!, {r4-r7}
+ *      4x (add r8, X, ip; and r3, r1, r8, lsr #7; rsb r3, r3, r3, lsl #7;
+ *          and X, r8, r3)
+ *      stmia r0!, {r4-r7}; cmp r0, lr; bne L
+ * ~145K passes in a mini-boss battle, most of its action-phase frames.
+ * Whole passes from the loop head (arm.c: its two opcodes) while they end
+ * by the next event; RAM only.
+ */
+#define GS_PALADD_WORDS 21
+
+unsigned gsPalAddPasses = 0;
+unsigned gsPalAddStops = 0; // a block outside RAM / palette RAM
+uint32_t gsPalAddStopR0, gsPalAddStopR2;
+unsigned gsPalAddMiss = 0; // the opcodes but not the code
+
+// ldm / stm of n words at `address` in RAM or palette RAM: GBALoadMultiple /
+// GBAStoreMultiple's cost (one sequential wait more per word, the region's
+// S-N first, one more cycle for a load).
+static inline int32_t _blockCost(struct GsNative* b, uint32_t address, int n, bool load) {
+	int region = address >> BASE_OFFSET;
+	int32_t per = 1 + b->mem->waitstatesSeq32[region];
+	return b->p + b->ns + b->mem->waitstatesSeq32[region] - b->mem->waitstatesNonseq32[region] + (load ? 1 : 0) + n * per;
+}
+
+static inline bool _palBlockOk(uint32_t address) {
+	uint32_t end = address + 15;
+	return (gsnRam(address) && gsnRam(end)) ||
+	       ((address >> BASE_OFFSET) == GBA_REGION_PALETTE_RAM && (end >> BASE_OFFSET) == GBA_REGION_PALETTE_RAM);
+}
+
+// ldm X, {r4-r7} / stm X, {r4-r7}, RAM through gs_native.h, palette RAM as
+// LOAD_PALETTE_RAM / STORE_PALETTE_RAM (the renderer told about changed
+// words, high half first).
+static void _palLoad4(struct GsNative* b, struct GBA* gba, uint32_t address) {
+	if (gsnRam(address)) {
+		gsnLoadMask(b, address, 0xF0);
+		return;
+	}
+	b->cycles += _blockCost(b, address, 4, true);
+	int i;
+	for (i = 0; i < 4; ++i) {
+		LOAD_32(b->r[4 + i], (address + i * 4) & (GBA_SIZE_PALETTE_RAM - 4), gba->video.palette);
+	}
+}
+
+static void _palStore4(struct GsNative* b, struct GBA* gba, uint32_t address) {
+	if (gsnRam(address)) {
+		gsnStoreMask(b, address, 0xF0);
+		return;
+	}
+	b->cycles += _blockCost(b, address, 4, false);
+	int i;
+	for (i = 0; i < 4; ++i) {
+		uint32_t a = (address + i * 4) & (GBA_SIZE_PALETTE_RAM - 4);
+		uint32_t value = b->r[4 + i], old;
+		LOAD_32(old, a, gba->video.palette);
+		if (old != value) {
+			STORE_32(value, a, gba->video.palette);
+			gba->video.renderer->writePalette(gba->video.renderer, a + 2, value >> 16);
+			gba->video.renderer->writePalette(gba->video.renderer, a, value);
+		}
+	}
+}
+
+// The copy's stmia may go to BG VRAM (seen at 0x06007FF0): STORE_VRAM's
+// cost, its PPU stall included (memory.c, from the video event's timing
+// with cpu->cycles where the stmia starts, as the interpreter has it), so
+// it can be known before storing anything.
+extern int32_t gsMemoryStallVRAM(struct GBA* gba, int32_t wait, int extra);
+
+static inline bool _bgVram16(uint32_t address) {
+	return (address >> BASE_OFFSET) == GBA_REGION_VRAM && (address & 0x0001FFFF) + 15 < 0x00010000;
+}
+
+static int32_t _vramStoreCost(struct GsNative* b, struct ARMCore* cpu, struct GBA* gba, int32_t start, int count) {
+	int32_t saved = cpu->cycles;
+	cpu->cycles = start;
+	int32_t wait = b->mem->waitstatesSeq32[GBA_REGION_VRAM] - b->mem->waitstatesNonseq32[GBA_REGION_VRAM];
+	int i;
+	for (i = 0; i < count; ++i) {
+		++wait;
+		if (gba->video.stallMask) {
+			wait += gsMemoryStallVRAM(gba, wait, 1);
+		}
+		++wait;
+	}
+	cpu->cycles = saved;
+	return b->p + b->ns + wait;
+}
+
+static void _vramStore(struct GsNative* b, struct GBA* gba, uint32_t address, int first, int count, int32_t cost) {
+	int i;
+	for (i = 0; i < count; ++i) {
+		uint32_t a = (address + i * 4) & 0x0001FFFC;
+		uint32_t value = b->r[first + i], old;
+		LOAD_32(old, a, gba->video.vram);
+		if (old != value) {
+			STORE_32(value, a, gba->video.vram);
+			gba->video.renderer->writeVRAM(gba->video.renderer, a + 2);
+			gba->video.renderer->writeVRAM(gba->video.renderer, a);
+		}
+	}
+	b->cycles += cost;
+}
+
+__attribute__((noinline)) bool gsTryPalAddJump(struct ARMCore* cpu) {
+	uint32_t pc = cpu->gprs[ARM_PC] - WORD_SIZE_ARM;
+	struct GBA* gba = (struct GBA*) cpu->master;
+	if (!gsHleMixOutEnabled || !gsnUsable(cpu, gba) || !gsnIwram(pc)) {
+		return false;
+	}
+	if (!_sigAt(gba, pc, GS_SIG(21, 0xB1F70E6Au))) {
+		++gsPalAddMiss;
+		return false;
+	}
+	struct GsNative b;
+	gsnBegin(&b, cpu, gba);
+	uint32_t* r = b.r;
+	unsigned passes = 0;
+	bool more = true;
+	while (more) {
+		bool vram = _bgVram16(r[2]);
+		if (!_palBlockOk(r[0]) || (!vram && !_palBlockOk(r[2]))) {
+			++gsPalAddStops;
+			gsPalAddStopR0 = r[0];
+			gsPalAddStopR2 = r[2];
+			break;
+		}
+		more = r[0] + 16 != r[14];
+		int32_t load = _blockCost(&b, r[0], 4, true);
+		int32_t copy = vram ? _vramStoreCost(&b, cpu, gba, b.cycles + load, 4) : _blockCost(&b, r[2], 4, false);
+		int32_t cost = load + copy + 18 * b.p + _blockCost(&b, r[0], 4, false) + (more ? b.branch : 0);
+		if (b.cycles + cost > cpu->nextEvent) {
+			more = true;
+			break;
+		}
+		_palLoad4(&b, gba, r[0]);
+		if (vram) {
+			_vramStore(&b, gba, r[2], 4, 4, copy);
+		} else {
+			_palStore4(&b, gba, r[2]);
+		}
+		r[2] += 16;
+		int k;
+		for (k = 4; k <= 7; ++k) {
+			r[8] = r[k] + r[12];
+			r[3] = r[1] & (r[8] >> 7);
+			r[3] = (r[3] << 7) - r[3];
+			r[k] = r[8] & r[3];
+		}
+		b.cycles += 16 * b.p;
+		_palStore4(&b, gba, r[0]);
+		r[0] += 16;
+		gsnSubs(&b, r[0], r[14]);
+		b.cycles += b.p;
+		gsnBranch(&b, more);
+		++passes;
+	}
+	if (!passes) {
+		return false;
+	}
+	gsnEnd(&b, cpu, more ? pc : pc + GS_PALADD_WORDS * 4);
+	gsPalAddPasses += passes;
+	return true;
+}
+
+/* A byte back-copy found in several overlays (LZ decoders):
+ *   L: ldrb r4, [r1, -r2]; strb r4, [r1], #1; subs r3, r3, #1; bne L
+ * Whole passes from its head (arm.c: the first two opcodes) while they end
+ * by the next event; RAM only.
+ */
+
+unsigned gsBackCopyBytes = 0;
+
+__attribute__((noinline)) bool gsTryBackCopyJump(struct ARMCore* cpu) {
+	uint32_t pc = cpu->gprs[ARM_PC] - WORD_SIZE_ARM;
+	struct GBA* gba = (struct GBA*) cpu->master;
+	if (!gsHleMixOutEnabled || !gsnUsable(cpu, gba) || !gsnIwram(pc) ||
+	    !_sigAt(gba, pc, GS_SIG(4, 0x29C09A35u))) {
+		return false;
+	}
+	struct GsNative b;
+	gsnBegin(&b, cpu, gba);
+	uint32_t* r = b.r;
+	unsigned bytes = 0;
+	bool more = true;
+	while (more) {
+		uint32_t from = r[1] - r[2];
+		if (!gsnRam(from) || !gsnRam(r[1])) {
+			break;
+		}
+		more = r[3] != 1;
+		int32_t cost = 4 * b.p + 2 * b.ns + 3 + (gsnIwram(from) ? 0 : b.ew16) + (gsnIwram(r[1]) ? 0 : b.ew16) +
+		               (more ? b.branch : 0);
+		if (b.cycles + cost > cpu->nextEvent) {
+			more = true;
+			break;
+		}
+		r[4] = gsnLoad8(&b, from);
+		gsnStore8(&b, r[1], r[4]);
+		r[1] += 1;
+		r[3] = gsnSubs(&b, r[3], 1);
+		b.cycles += b.p;
+		gsnBranch(&b, more);
+		++bytes;
+	}
+	if (!bytes) {
+		return false;
+	}
+	gsnEnd(&b, cpu, more ? pc : pc + 16);
+	gsBackCopyBytes += bytes;
+	return true;
+}
+
+/* A battle overlay's sprite blit (0x030063xx): for whole 8-pixel runs,
+ *   0x03006448: 8x (ldrb r5, [r1], #1; strb r5, [r9], #1);
+ *               add r9, r9, #56; subs ip, ip, #1; bne 0x03006448
+ * (one 8x8 tile row a pass, ~2.7M instructions in the mini-boss's action
+ * phase). One instruction at a time like _mixOutSteps from anywhere in the
+ * block (arm.c: PC range and the opcode first); loads from RAM or ROM,
+ * stores to RAM only, the exit at 0x03006494 the interpreter's.
+ */
+#define GS_ROWCOPY_PC 0x03006448u
+#define GS_ROWCOPY_END 19
+
+// A lossy 16-bit hint per instruction (gs_sig.h), for the quick opcode check.
+static const uint16_t gsRowCopyCodeHint[] = {
+	0xF1BF, 0x2437, 0xF1BF, 0x2437, 0xF1BF, 0x2437, 0xF1BF, 0x2437, 0xF1BF, 0x2437, 0xF1BF, 0x2437,
+	0xF1BF, 0x2437, 0xF1BF, 0x2437, 0x324F, 0x3718, 0x4EAA,
+};
+
+unsigned gsRowCopySteps = 0;
+
+static int _rowCopySteps(struct GsNative* b, struct ARMCore* cpu, int idx) {
+	uint32_t* r = b->r;
+	while (idx < GS_ROWCOPY_END) {
+		if (b->cycles >= cpu->nextEvent) {
+			return idx;
+		}
+		if (idx < 16) {
+			if (!(idx & 1)) {
+				// ldrb r5, [r1], #1
+				if (!gsnReadable8(b, r[1])) {
+					return idx;
+				}
+				r[5] = gsnLoad8Any(b, r[1]);
+				r[1] += 1;
+			} else {
+				// strb r5, [r9], #1
+				if (!gsnRam(r[9])) {
+					return idx;
+				}
+				gsnStore8(b, r[9], r[5]);
+				r[9] += 1;
+			}
+		} else if (idx == 16) {
+			r[9] += 56;
+			b->cycles += b->p;
+		} else if (idx == 17) {
+			r[12] = gsnSubs(b, r[12], 1);
+			b->cycles += b->p;
+		} else {
+			gsnBranch(b, !b->z);
+			if (!b->z) {
+				idx = 0;
+				continue;
+			}
+		}
+		++idx;
+	}
+	return idx;
+}
+
+// Called (arm.c) anywhere in 0x03006448-0x03006490.
+__attribute__((noinline)) bool gsTryRowCopyJump(struct ARMCore* cpu) {
+	uint32_t pc = cpu->gprs[ARM_PC] - WORD_SIZE_ARM;
+	struct GBA* gba = (struct GBA*) cpu->master;
+	int idx = (pc - GS_ROWCOPY_PC) >> 2;
+	// Other overlays at these addresses fail on the opcode, not the whole check.
+	if (pc - GS_ROWCOPY_PC >= GS_ROWCOPY_END * 4 || gsHint16(cpu->prefetch[0]) != gsRowCopyCodeHint[idx] || !gsHleMixOutEnabled ||
+	    !gsnUsable(cpu, gba) || !_sigAt(gba, GS_ROWCOPY_PC, GS_SIG(19, 0x0600E311u))) {
+		return false;
+	}
+	struct GsNative b;
+	gsnBegin(&b, cpu, gba);
+	int32_t before = b.cycles;
+	idx = _rowCopySteps(&b, cpu, idx);
+	if (b.cycles == before) {
+		return false;
+	}
+	gsnEnd(&b, cpu, GS_ROWCOPY_PC + idx * 4);
+	++gsRowCopySteps;
+	return true;
+}
+
+/* The same blit's transparent variant (another overlay at these addresses):
+ *   0x03006450: 8x (ldrb r5, [r1], #1; cmp r5, #0; strbne r5, [r9, #k]);
+ *               add r9, r9, #8; add r9, r9, #56; subs ip, ip, #1;
+ *               bne 0x03006450
+ * One instruction at a time like gsTryRowCopyJump; exit 0x030064C0.
+ */
+#define GS_KEYCOPY_PC 0x03006450u
+#define GS_KEYCOPY_END 28
+
+// A lossy 16-bit hint per instruction (gs_sig.h), for the quick opcode check.
+static const uint16_t gsKeyCopyCodeHint[] = {
+	0xF1BF, 0x5AC5, 0x6700, 0xF1BF, 0x5AC5, 0x0537, 0xF1BF, 0x5AC5, 0xA36F, 0xF1BF, 0x5AC5, 0x41A6,
+	0xF1BF, 0x5AC5, 0xDFDE, 0xF1BF, 0x5AC5, 0x7E15, 0xF1BF, 0x5AC5, 0x1C4D, 0xF1BF, 0x5AC5, 0xBA84,
+	0x87E8, 0x324F, 0x3718, 0xBEB7,
+};
+
+unsigned gsKeyCopySteps = 0;
+
+static int _keyCopySteps(struct GsNative* b, struct ARMCore* cpu, int idx) {
+	uint32_t* r = b->r;
+	while (idx < GS_KEYCOPY_END) {
+		if (b->cycles >= cpu->nextEvent) {
+			return idx;
+		}
+		if (idx < 24) {
+			switch (idx % 3) {
+			case 0: // ldrb r5, [r1], #1
+				if (!gsnReadable8(b, r[1])) {
+					return idx;
+				}
+				r[5] = gsnLoad8Any(b, r[1]);
+				r[1] += 1;
+				break;
+			case 1: // cmp r5, #0
+				gsnSubs(b, r[5], 0);
+				b->cycles += b->p;
+				break;
+			default: // strbne r5, [r9, #k]
+				if (b->z) {
+					b->cycles += b->p;
+				} else {
+					uint32_t address = r[9] + idx / 3;
+					if (!gsnRam(address)) {
+						return idx;
+					}
+					gsnStore8(b, address, r[5]);
+				}
+				break;
+			}
+		} else if (idx == 24) {
+			r[9] += 8;
+			b->cycles += b->p;
+		} else if (idx == 25) {
+			r[9] += 56;
+			b->cycles += b->p;
+		} else if (idx == 26) {
+			r[12] = gsnSubs(b, r[12], 1);
+			b->cycles += b->p;
+		} else {
+			gsnBranch(b, !b->z);
+			if (!b->z) {
+				idx = 0;
+				continue;
+			}
+		}
+		++idx;
+	}
+	return idx;
+}
+
+// Called (arm.c) anywhere in 0x03006450-0x030064BC.
+__attribute__((noinline)) bool gsTryKeyCopyJump(struct ARMCore* cpu) {
+	uint32_t pc = cpu->gprs[ARM_PC] - WORD_SIZE_ARM;
+	struct GBA* gba = (struct GBA*) cpu->master;
+	int idx = (pc - GS_KEYCOPY_PC) >> 2;
+	if (pc - GS_KEYCOPY_PC >= GS_KEYCOPY_END * 4 || gsHint16(cpu->prefetch[0]) != gsKeyCopyCodeHint[idx] || !gsHleMixOutEnabled ||
+	    !gsnUsable(cpu, gba) || !_sigAt(gba, GS_KEYCOPY_PC, GS_SIG(28, 0x8D7259FBu))) {
+		return false;
+	}
+	struct GsNative b;
+	gsnBegin(&b, cpu, gba);
+	int32_t before = b.cycles;
+	idx = _keyCopySteps(&b, cpu, idx);
+	if (b.cycles == before) {
+		return false;
+	}
+	gsnEnd(&b, cpu, GS_KEYCOPY_PC + idx * 4);
+	++gsKeyCopySteps;
+	return true;
+}
+
+/* A run-length fill in a battle overlay (seen at 0x03006620; found by its
+ * opcodes): bytes above 0xDF skip that many minus 0xDF destination bytes,
+ * the others store the fill byte r2, until a zero byte:
+ *   L: subs r3, r3, #0xDF; addhi r1, r1, r3; strbls r2, [r1], #1;
+ *      ldrb r3, [r0], #1; cmp r3, #0; bne L
+ * Whole passes from the head (arm.c: its first two opcodes) while they end
+ * by the next event; loads from RAM or ROM, stores to RAM only.
+ */
+
+unsigned gsSkipFillPasses = 0;
+
+__attribute__((noinline)) bool gsTrySkipFillJump(struct ARMCore* cpu) {
+	uint32_t pc = cpu->gprs[ARM_PC] - WORD_SIZE_ARM;
+	struct GBA* gba = (struct GBA*) cpu->master;
+	if (!gsHleMixOutEnabled || !gsnUsable(cpu, gba) || !gsnIwram(pc) ||
+	    !_sigAt(gba, pc, GS_SIG(6, 0x7FE4BB17u))) {
+		return false;
+	}
+	struct GsNative b;
+	gsnBegin(&b, cpu, gba);
+	uint32_t* r = b.r;
+	unsigned passes = 0;
+	bool more = true;
+	while (more) {
+		uint32_t d = r[3] - 0xDF;
+		bool hi = r[3] > 0xDF; // subs: C && !Z
+		uint32_t to = hi ? r[1] + d : r[1];
+		if ((!hi && !gsnRam(to)) || !gsnReadable8(&b, r[0])) {
+			break;
+		}
+		int32_t cost = 4 * b.p + (hi ? b.p : b.p + b.ns + 1 + (gsnIwram(to) ? 0 : b.ew16)) + b.p + b.ns +
+		               gsnLoad8Wait(&b, r[0]);
+		uint32_t next;
+		if (gsnRam(r[0])) {
+			next = *gsnByte(&b, r[0]);
+		} else {
+			next = ((uint8_t*) b.mem->rom)[r[0] & (GBA_SIZE_ROM0 - 1)];
+		}
+		more = next != 0;
+		if (more) {
+			cost += b.branch;
+		}
+		if (b.cycles + cost > cpu->nextEvent) {
+			more = true;
+			break;
+		}
+		// subs; addhi; strbls
+		gsnSubs(&b, r[3], 0xDF);
+		r[3] = d;
+		b.cycles += b.p;
+		if (hi) {
+			r[1] += d;
+			b.cycles += 2 * b.p;
+		} else {
+			b.cycles += b.p;
+			gsnStore8(&b, r[1], r[2]);
+			r[1] += 1;
+		}
+		// ldrb; cmp; bne
+		r[3] = gsnLoad8Any(&b, r[0]);
+		r[0] += 1;
+		gsnSubs(&b, r[3], 0);
+		b.cycles += b.p;
+		gsnBranch(&b, more);
+		++passes;
+	}
+	if (!passes) {
+		return false;
+	}
+	gsnEnd(&b, cpu, more ? pc : pc + 6 * 4);
+	gsSkipFillPasses += passes;
+	return true;
+}

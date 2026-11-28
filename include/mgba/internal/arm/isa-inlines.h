@@ -10,6 +10,15 @@
 
 #include "arm.h"
 
+// On 3DS, branches take GBAFastSetActiveRegion (gba/memory.c), which handles
+// same-region jumps inline and otherwise calls the setActiveRegion callback.
+#if defined(__3DS__) && defined(M_CORE_GBA) && !defined(GS_NO_FASTMEM)
+void GBAFastSetActiveRegion(struct ARMCore* cpu, uint32_t address);
+#define GS_SET_ACTIVE_REGION GBAFastSetActiveRegion
+#else
+#define GS_SET_ACTIVE_REGION(CPU, ADDRESS) (CPU)->memory.setActiveRegion(CPU, ADDRESS)
+#endif
+
 #define ARM_COND_EQ (cpu->cpsr.z)
 #define ARM_COND_NE (!cpu->cpsr.z)
 #define ARM_COND_CS (cpu->cpsr.c)
@@ -72,7 +81,7 @@
 
 static inline int32_t ARMWritePC(struct ARMCore* cpu) {
 	uint32_t pc = cpu->gprs[ARM_PC] & -WORD_SIZE_THUMB;
-	cpu->memory.setActiveRegion(cpu, pc);
+	GS_SET_ACTIVE_REGION(cpu, pc);
 	LOAD_32(cpu->prefetch[0], pc & cpu->memory.activeMask, cpu->memory.activeRegion);
 	pc += WORD_SIZE_ARM;
 	LOAD_32(cpu->prefetch[1], pc & cpu->memory.activeMask, cpu->memory.activeRegion);
@@ -82,7 +91,7 @@ static inline int32_t ARMWritePC(struct ARMCore* cpu) {
 
 static inline int32_t ThumbWritePC(struct ARMCore* cpu) {
 	uint32_t pc = cpu->gprs[ARM_PC] & -WORD_SIZE_THUMB;
-	cpu->memory.setActiveRegion(cpu, pc);
+	GS_SET_ACTIVE_REGION(cpu, pc);
 	LOAD_16(cpu->prefetch[0], pc & cpu->memory.activeMask, cpu->memory.activeRegion);
 	pc += WORD_SIZE_THUMB;
 	LOAD_16(cpu->prefetch[1], pc & cpu->memory.activeMask, cpu->memory.activeRegion);

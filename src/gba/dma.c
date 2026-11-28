@@ -12,6 +12,39 @@
 
 mLOG_DEFINE_CATEGORY(GBA_DMA, "GBA DMA", "gba.dma");
 
+#if defined(__3DS__) && defined(GS_DIAGNOSTICS)
+#include <3ds.h>
+float gsDmaAccumMs = 0;
+#define GS_DMA_TIME_START() u64 _gsDmT0 = svcGetSystemTick()
+#define GS_DMA_TIME_END() gsDmaAccumMs += (float) ((svcGetSystemTick() - _gsDmT0) / CPU_TICKS_PER_MSEC)
+// Investigation: DMA cost spiked to ~9ms while just walking (vs ~1-2ms
+// typical), never explained. GBADMAService is called once per transferred
+// UNIT (one word/halfword), so counting calls this frame per destination
+// region directly gives total words moved there this frame -- cheap single
+// array increment, no behavior change. Regions follow BASE_OFFSET's shift
+// (addr>>24 & 0xF): 0=BIOS 2=EWRAM 3=IWRAM 4=IO 5=PALETTE 6=VRAM 7=OAM
+// 8+=ROM. Also bucket by GBA DMA timing mode (0=immediate 1=vblank
+// 2=hblank 3=special) and by channel (0-3), reset each frame alongside
+// gsDmaAccumMs.
+uint32_t gsDmaDestRegionCount[16];
+uint32_t gsDmaTimingCount[4];
+uint32_t gsDmaChannelCount[4];
+#else
+#define GS_DMA_TIME_START()
+#define GS_DMA_TIME_END()
+#endif
+
+#if defined(__3DS__) && defined(GS_HOST_TIME)
+// DMA events and units moved per channel (gui-runner.c reads and resets
+// them), next to core/timing.c's time for the "GBA DMA" event.
+uint32_t gsHtDmaEv[4], gsHtDmaUnits[4];
+#define GS_HT_DMA_EV(N) ++gsHtDmaEv[(N) & 3]
+#define GS_HT_DMA_UNITS(N, U) gsHtDmaUnits[(N) & 3] += (U)
+#else
+#define GS_HT_DMA_EV(N)
+#define GS_HT_DMA_UNITS(N, U)
+#endif
+
 static void _dmaEvent(struct mTiming* timing, void* context, uint32_t cyclesLate);
 
 static void GBADMAService(struct GBA* gba, int number, struct GBADMA* info);
@@ -196,8 +229,152 @@ void GBADMARunDisplayStart(struct GBA* gba, int32_t cycles) {
 	}
 }
 
+#ifdef GS_NO_DMA_BATCH
+bool gsDmaBatchEnabled = false;
+#else
+bool gsDmaBatchEnabled = true;
+#endif
+unsigned gsDmaBatchedUnits = 0;
+
+// Regions a batched unit may read or write: plain memory only. I/O (timers,
+// FIFOs, DMA registers...) can depend on the current time or start other
+// transfers, and ROM2_EX/SRAM may be EEPROM/save hardware.
+static bool _gsDmaPlainSource(uint32_t region) {
+	return (region >= GBA_REGION_EWRAM && region <= GBA_REGION_IWRAM)
+		|| (region >= GBA_REGION_PALETTE_RAM && region <= GBA_REGION_ROM2);
+}
+
+// ... plus the sound FIFOs (32-bit units): a FIFO write only queues the word
+// (GBAAudioWriteFIFO), nothing there depends on the time. The sound DMAs
+// move 4 words per transfer, so this saves 3 of their 5 events.
+static bool _gsDmaPlainDest(uint32_t dest, struct GBADMA* dma) {
+	uint32_t region = dest >> BASE_OFFSET;
+	if ((region >= GBA_REGION_EWRAM && region <= GBA_REGION_IWRAM)
+		|| (region >= GBA_REGION_PALETTE_RAM && region <= GBA_REGION_OAM)) {
+		return true;
+	}
+	// The display registers from BG0CNT up to the sound ones (scroll, affine,
+	// windows, mosaic, blending): GBAIOWrite hands them straight to the
+	// renderer, which keeps them in write order (the per-scanline HBlank DMAs
+	// of the field effects).
+	uint32_t width = 2 << GBADMARegisterGetWidth(dma->reg);
+	if (dest >= GBA_BASE_IO + GBA_REG_BG0CNT && dest + width <= GBA_BASE_IO + GBA_REG_SOUND1CNT_LO) {
+		return true;
+	}
+	return (dest == GBA_BASE_IO + GBA_REG_FIFO_A_LO || dest == GBA_BASE_IO + GBA_REG_FIFO_B_LO)
+		&& GBADMARegisterGetWidth(dma->reg);
+}
+
+// mGBA moves one unit per timing event. When the transfer's next unit is
+// also the very next event in the queue, nothing else can run in between
+// (the CPU is blocked during DMA), so servicing it right away instead of
+// going back through mTimingTick gives the same writes in the same order at
+// the same emulated times (each unit's time lives in dma->when). The last
+// unit always goes through the queue: it raises the IRQ with cyclesLate.
+static bool _gsDmaCanBatch(struct GBA* gba, struct mTiming* timing, int number, struct GBADMA* dma) {
+	struct GBAMemory* memory = &gba->memory;
+	return memory->activeDMA == number && (dma->nextCount & 0xFFFFF) && timing->root == &memory->dmaEvent
+		&& !timing->reroot && !gba->earlyExit && _gsDmaPlainSource(dma->nextSource >> BASE_OFFSET)
+		&& _gsDmaPlainDest(dma->nextDest, dma);
+}
+
+// Services the transfer's following units back to back, each exactly as
+// GBADMAService would (same reads/writes, latch, bus, cycle accounting and
+// pushing of other channels' start times), for as long as each unit's start
+// time stays before the next queued event and no other channel would take
+// over. Reschedules the DMA event once at the end instead of per unit. The
+// caller has already taken the DMA event off the queue.
+static void _gsDmaBurst(struct GBA* gba, struct mTiming* timing, int number, struct GBADMA* info) {
+	struct GBAMemory* memory = &gba->memory;
+	struct ARMCore* cpu = gba->cpu;
+	struct mTimingEvent* other = timing->root;
+	uint32_t width = 2 << GBADMARegisterGetWidth(info->reg);
+	enum mMemoryAccessSource oldAccess = cpu->memory.accessSource;
+	gba->performingDMA = 1 | (number << 1);
+	cpu->memory.accessSource = mACCESS_DMA;
+	unsigned units = 0;
+	while (info->nextCount & 0xFFFFF) {
+		if (other && (int32_t) (info->when - other->when) >= 0) {
+			break;
+		}
+		uint32_t source = info->nextSource;
+		uint32_t dest = info->nextDest;
+		uint32_t sourceRegion = source >> BASE_OFFSET;
+		uint32_t destRegion = dest >> BASE_OFFSET;
+		if (!_gsDmaPlainSource(sourceRegion) || !_gsDmaPlainDest(dest, info)) {
+			break;
+		}
+		int i;
+		bool preempted = false;
+		for (i = 0; i < 4; ++i) {
+			struct GBADMA* dma = &memory->dma[i];
+			if (i != number && GBADMARegisterIsEnable(dma->reg) && dma->nextCount) {
+				int32_t time = dma->when - info->when;
+				if (time < 0 || (time == 0 && i < number)) {
+					preempted = true;
+				}
+			}
+		}
+		if (preempted) {
+			break;
+		}
+
+		info->when += 2 + info->cycles;
+		if (destRegion == GBA_REGION_IWRAM) {
+			++gsIwramWriteGen;
+		}
+		if (width == 4) {
+			info->latch = cpu->memory.load32(cpu, source, 0);
+			cpu->memory.store32(cpu, dest, info->latch, 0);
+			gba->bus = info->latch;
+		} else {
+			info->latch = cpu->memory.load16(cpu, source, 0);
+			info->latch |= info->latch << 16;
+			cpu->memory.store16(cpu, dest, info->latch >> (8 * (dest & 2)), 0);
+			gba->bus = (info->latch & 0xFFFF) | (info->latch << 16);
+		}
+
+		info->nextSource += info->sourceOffset;
+		info->nextDest += info->destOffset;
+		if (UNLIKELY(sourceRegion != info->nextSource >> BASE_OFFSET) || UNLIKELY(destRegion != info->nextDest >> BASE_OFFSET)) {
+			if (info->nextSource >= GBA_BASE_ROM0 && info->nextSource < GBA_BASE_SRAM) {
+				info->sourceOffset = width;
+			} else {
+				info->sourceOffset = DMA_OFFSET[GBADMARegisterGetSrcControl(info->reg)] * width;
+			}
+			if (width == 4) {
+				info->cycles = memory->waitstatesSeq32[info->nextSource >> BASE_OFFSET] + memory->waitstatesSeq32[info->nextDest >> BASE_OFFSET];
+			} else {
+				info->cycles = memory->waitstatesSeq16[info->nextSource >> BASE_OFFSET] + memory->waitstatesSeq16[info->nextDest >> BASE_OFFSET];
+			}
+		}
+		--info->nextCount;
+
+		for (i = 0; i < 4; ++i) {
+			struct GBADMA* dma = &memory->dma[i];
+			if (GBADMARegisterIsEnable(dma->reg) && dma->nextCount) {
+				int32_t time = dma->when - info->when;
+				if (time < 0) {
+					dma->when = info->when;
+				}
+			}
+		}
+		if (!info->nextCount) {
+			info->nextCount |= 0x80000000;
+			if (sourceRegion < GBA_REGION_ROM0 || destRegion < GBA_REGION_ROM0) {
+				info->when += 2;
+			}
+		}
+		++units;
+	}
+	gba->performingDMA = 0;
+	cpu->memory.accessSource = oldAccess;
+	gsDmaBatchedUnits += units;
+	GS_HT_DMA_UNITS(number, units);
+	GBADMAUpdate(gba);
+}
+
 void _dmaEvent(struct mTiming* timing, void* context, uint32_t cyclesLate) {
-	UNUSED(timing);
 	UNUSED(cyclesLate);
 	struct GBA* gba = context;
 	struct GBAMemory* memory = &gba->memory;
@@ -205,8 +382,16 @@ void _dmaEvent(struct mTiming* timing, void* context, uint32_t cyclesLate) {
 	if (dma->nextCount == dma->count) {
 		dma->when = mTimingCurrentTime(&gba->timing);
 	}
+	GS_HT_DMA_EV(memory->activeDMA);
 	if (dma->nextCount & 0xFFFFF) {
-		GBADMAService(gba, memory->activeDMA, dma);
+		int number = memory->activeDMA;
+		GBADMAService(gba, number, dma);
+		GS_HT_DMA_UNITS(number, 1);
+		if (gsDmaBatchEnabled && _gsDmaCanBatch(gba, timing, number, dma)) {
+			// What mTimingTick does before calling us again.
+			timing->root = memory->dmaEvent.next;
+			_gsDmaBurst(gba, timing, number, dma);
+		}
 	} else {
 		dma->nextCount = 0;
 		bool noRepeat = !GBADMARegisterIsRepeat(dma->reg);
@@ -257,6 +442,7 @@ void GBADMAUpdate(struct GBA* gba) {
 }
 
 void GBADMAService(struct GBA* gba, int number, struct GBADMA* info) {
+	GS_DMA_TIME_START();
 	struct GBAMemory* memory = &gba->memory;
 	struct ARMCore* cpu = gba->cpu;
 	uint32_t width = 2 << GBADMARegisterGetWidth(info->reg);
@@ -264,8 +450,16 @@ void GBADMAService(struct GBA* gba, int number, struct GBADMA* info) {
 	uint32_t dest = info->nextDest;
 	uint32_t sourceRegion = source >> BASE_OFFSET;
 	uint32_t destRegion = dest >> BASE_OFFSET;
+#if defined(__3DS__) && defined(GS_DIAGNOSTICS)
+	++gsDmaDestRegionCount[destRegion & 0xF];
+	++gsDmaTimingCount[GBADMARegisterGetTiming(info->reg) & 0x3];
+	++gsDmaChannelCount[number & 0x3];
+#endif
 	enum mMemoryAccessSource oldAccess = cpu->memory.accessSource;
 	int32_t cycles = 2;
+	if (destRegion == GBA_REGION_IWRAM) {
+		++gsIwramWriteGen;
+	}
 
 	gba->cpuBlocked = true;
 	gba->performingDMA = 1 | (number << 1);
@@ -355,6 +549,7 @@ void GBADMAService(struct GBA* gba, int number, struct GBADMA* info) {
 		}
 	}
 	GBADMAUpdate(gba);
+	GS_DMA_TIME_END();
 }
 
 void GBADMARecalculateCycles(struct GBA* gba) {

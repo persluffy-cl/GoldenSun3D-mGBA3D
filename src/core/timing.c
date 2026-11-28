@@ -5,6 +5,33 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 #include <mgba/core/timing.h>
 
+#if defined(__3DS__) && defined(GS_HOST_TIME)
+// Host time per event type (gui-runner.c reads and resets it), keyed by the
+// event's name pointer; the last slot takes whatever doesn't fit. Every
+// event is counted, about one in 4 timed (gsHtEvTimed); gsHtEvTimedNow
+// tells the event being run whether it is (audio.c's own split skips those).
+#include <3ds/svc.h>
+#define GS_HT_EVENTS 16
+const char* gsHtEvName[GS_HT_EVENTS];
+uint64_t gsHtEvTicks[GS_HT_EVENTS];
+uint32_t gsHtEvCalls[GS_HT_EVENTS], gsHtEvTimed[GS_HT_EVENTS];
+bool gsHtEvTimedNow;
+
+static inline int _gsHtEvSlot(const char* name) {
+	int i;
+	for (i = 0; i < GS_HT_EVENTS - 1; ++i) {
+		if (gsHtEvName[i] == name) {
+			return i;
+		}
+		if (!gsHtEvName[i]) {
+			gsHtEvName[i] = name;
+			return i;
+		}
+	}
+	return GS_HT_EVENTS - 1;
+}
+#endif
+
 void mTimingInit(struct mTiming* timing, int32_t* relativeCycles, int32_t* nextEvent) {
 	timing->root = NULL;
 	timing->reroot = NULL;
@@ -114,7 +141,32 @@ int32_t mTimingTick(struct mTiming* timing, int32_t cycles) {
 			return nextWhen;
 		}
 		timing->root = next->next;
+#if defined(__3DS__) && defined(GS_PERF_LOG)
+		// gs_hostprof.c: which event the host is in.
+		extern volatile const char* gsHostEvent;
+		gsHostEvent = next->name;
+#endif
+#if defined(__3DS__) && defined(GS_HOST_TIME)
+		int gsSlot = _gsHtEvSlot(next->name);
+		static uint32_t gsSeq;
+		gsSeq = gsSeq * 1664525u + 1013904223u;
+		++gsHtEvCalls[gsSlot];
+		if (gsSeq >> 30) {
+			next->callback(timing, next->context, -nextWhen);
+		} else {
+			gsHtEvTimedNow = true;
+			uint64_t gsT = svcGetSystemTick();
+			next->callback(timing, next->context, -nextWhen);
+			gsHtEvTicks[gsSlot] += svcGetSystemTick() - gsT;
+			++gsHtEvTimed[gsSlot];
+			gsHtEvTimedNow = false;
+		}
+#else
 		next->callback(timing, next->context, -nextWhen);
+#endif
+#if defined(__3DS__) && defined(GS_PERF_LOG)
+		gsHostEvent = NULL;
+#endif
 	}
 	if (UNLIKELY(timing->reroot)) {
 		timing->root = timing->reroot;

@@ -482,10 +482,25 @@ void _updateFrame(struct mTiming* timing, void* user, uint32_t cyclesLate) {
 #endif
 }
 
+#if defined(__3DS__) && defined(GS_PERF_LOG)
+// Which PSG channels play when the GBA sample event runs them (perf_det.log
+// "psg" line): [0] runs, [1..4] ch1-ch4 playing.
+unsigned gsPsgRuns[5];
+#endif
+
 void GBAudioRun(struct GBAudio* audio, int32_t timestamp, int channels) {
 	if (!audio->enable) {
 		return;
 	}
+#if defined(__3DS__) && defined(GS_PERF_LOG)
+	if (channels == 0xF) {
+		++gsPsgRuns[0];
+		gsPsgRuns[1] += audio->playingCh1 && audio->ch1.envelope.dead != 2;
+		gsPsgRuns[2] += audio->playingCh2 && audio->ch2.envelope.dead != 2;
+		gsPsgRuns[3] += audio->playingCh3;
+		gsPsgRuns[4] += audio->playingCh4;
+	}
+#endif
 	if (audio->p && channels != 0x1F && timestamp - audio->lastSample > (int) (SAMPLE_INTERVAL * audio->timingFactor)) {
 		GBAudioSample(audio, timestamp);
 	}
@@ -583,7 +598,7 @@ void GBAudioRun(struct GBAudio* audio, int32_t timestamp, int channels) {
 		}
 	}
 	if (audio->playingCh4 && (channels & 0x8)) {
-		const uint16_t noiseMaskTable[0x40] = {
+		static const uint16_t noiseMaskTable[0x40] = {
 			0x3f, 0x3e, 0x3c, 0x3d, 0x39, 0x38, 0x3a, 0x3b,
 			0x33, 0x32, 0x30, 0x31, 0x35, 0x34, 0x36, 0x37,
 			0x27, 0x26, 0x24, 0x25, 0x21, 0x20, 0x22, 0x23,
@@ -593,7 +608,7 @@ void GBAudioRun(struct GBAudio* audio, int32_t timestamp, int channels) {
 			0x17, 0x16, 0x14, 0x15, 0x11, 0x10, 0x12, 0x13,
 			0x1b, 0x1a, 0x18, 0x19, 0x1d, 0x1c, 0x1e, 0x1f
 		};
-		const uint16_t noisePopulationTable[0x40] = {
+		static const uint16_t noisePopulationTable[0x40] = {
 			6, 5, 4, 5, 4, 3, 4, 5, 4, 3, 2, 3, 4, 3, 4, 5,
 			4, 3, 2, 3, 2, 1, 2, 3, 4, 3, 2, 3, 4, 3, 4, 5,
 			4, 3, 2, 3, 2, 1, 2, 3, 2, 1, 0, 1, 2, 1, 2, 3,
@@ -1044,6 +1059,21 @@ void GBAudioPSGSerialize(const struct GBAudio* audio, struct GBSerializedPSGStat
 	STORE_32LE(flags, 0, flagsOut);
 }
 
+// Before a state's sound registers are written back: the channel fields the
+// state doesn't hold (sweep step, wave window, current outputs...) start from
+// their reset values, not from whatever ran before the load, so loading the
+// same state twice gives the same audio.
+void GBAudioClearChannels(struct GBAudio* audio) {
+	audio->ch1 = (struct GBAudioSquareChannel) { .sweep = { .time = 8 }, .envelope = { .dead = 2 } };
+	audio->ch2 = (struct GBAudioSquareChannel) { .envelope = { .dead = 2 } };
+	audio->ch3 = (struct GBAudioWaveChannel) { .bank = 0 };
+	audio->ch4 = (struct GBAudioNoiseChannel) { .envelope = { .dead = 2 } };
+	audio->playingCh1 = false;
+	audio->playingCh2 = false;
+	audio->playingCh3 = false;
+	audio->playingCh4 = false;
+}
+
 void GBAudioPSGDeserialize(struct GBAudio* audio, const struct GBSerializedPSGState* state, const uint32_t* flagsIn) {
 	uint32_t flags;
 	uint32_t sweep;
@@ -1120,6 +1150,12 @@ void GBAudioPSGDeserialize(struct GBAudio* audio, const struct GBSerializedPSGSt
 	}
 	audio->ch4.nSamples = 0;
 	audio->ch4.samples = 0;
+	// The channels' current output isn't in the state: recompute it, or a load
+	// keeps whatever ran before it (a second load of the same state sounded
+	// different from the first). The last LFSR bit shifted in is bit 14.
+	_updateSquareSample(&audio->ch1);
+	_updateSquareSample(&audio->ch2);
+	audio->ch4.sample = ((audio->ch4.lfsr >> 14) & 1) * audio->ch4.envelope.currentVolume;
 }
 
 void GBAudioSerialize(const struct GBAudio* audio, struct GBSerializedState* state) {

@@ -6,10 +6,24 @@
 
 #include <mgba/core/core.h>
 #include <mgba/core/serialize.h>
+#include <stdio.h>
+
+#ifdef MGBA_PGO_GENERATE
+// Embedded/newlib targets don't reliably run gcov's atexit-registered dump,
+// so force it explicitly before the program exits.
+extern void __gcov_dump(void);
+#endif
+// Writes the rolling per-frame cpu/render/draw timing history (see
+// src/feature/gui/gui-runner.c) to sdmc:/3ds/mgba/perf_history.log. Single
+// file write on clean exit, not per-frame.
+extern void gsDumpHistory(void);
+extern void gsDumpPcHistogram(void);
+extern void gsShadowDump(void);
 #ifdef M_CORE_GBA
 #include <mgba/gba/interface.h>
 #include <mgba/internal/gba/gba.h>
 #include <mgba/internal/gba/input.h>
+#include <mgba/internal/gba/renderers/video-software.h>
 #endif
 #ifdef M_CORE_GB
 #include <mgba/internal/gb/gb.h>
@@ -25,12 +39,18 @@
 #include <mgba-util/platform/3ds/3ds-vfs.h>
 #include <mgba-util/threading.h>
 #include "ctr-gpu.h"
+#include "../../gba/gs_rom.h"
+#include "gs-title.h"
 
 #include <3ds.h>
 #include <3ds/gpu/gx.h>
 
 mLOG_DECLARE_CATEGORY(GUI_3DS);
 mLOG_DEFINE_CATEGORY(GUI_3DS, "3DS", "gui.3ds");
+
+// Wide view needs room for GBA_VIDEO_HORIZONTAL_PIXELS (240) + GBA_VIDEO_WIDE_MARGIN (120) = 360;
+// textures/buffers are kept at a convenient power-of-two stride.
+#define GBA_OUTPUT_STRIDE 512
 
 static enum ScreenMode {
 	SM_PA_BOTTOM,
@@ -60,9 +80,34 @@ static enum DarkenMode {
 
 #define _3DS_INPUT 0x3344534B
 
+#ifdef GS_AUDIO_32K
+// Half the samples at half the rate keeps each DSP buffer at ~19.5ms, so the
+// cushion and rate control behave exactly as they did at 65536Hz.
+#define AUDIO_SAMPLES 640
+#else
 #define AUDIO_SAMPLES 1280
+#endif
 #define AUDIO_SAMPLE_BUFFER (AUDIO_SAMPLES * 16)
-#define DSP_BUFFERS 4
+// Bumped from 4 -- user report: audio sounds bad specifically during frames
+// that aren't hitting a stable ~58-59fps, suggesting DSP buffer underrun
+// (not an HLE formula bug -- those were separately found/fixed and verified
+// 0 mismatches) when the emulator falls behind real-time for more than the
+// old 4*1280-sample (~156ms @ 32728Hz) cushion. More buffers = more
+// jitter-absorbing headroom at the cost of a little extra audio latency.
+// Must stay a power of 2 (see _postAudioBuffer's "& (DSP_BUFFERS - 1)").
+#define DSP_BUFFERS 8
+// Buffers (~39ms each) the DSP queue is refilled to after running dry, and
+// the depth dynamic rate control steers toward.
+#define GS_AUDIO_CUSHION_BUFFERS 4
+// Dynamic rate control: playback rate nudged by this fraction per buffer of
+// queue depth away from the target, capped at +/- GS_AUDIO_DRC_MAX. Real
+// hardware showed emulation producing ~0.5% faster than the DSP consumed,
+// filling the queue until audio had to be dropped.
+#define GS_AUDIO_DRC_GAIN 0.005f
+#define GS_AUDIO_DRC_MAX 0.01f
+// Configure > Slow audio (see _postAudioBuffer) and when audio last came in.
+static int gsSlowAudio = 0;
+static u64 gsAudioLastPost = 0;
 
 static struct m3DSRotationSource {
 	struct mRotationSource d;
@@ -78,6 +123,11 @@ static struct m3DSImageSource {
 	void* buffer;
 	unsigned cam;
 } camera;
+// `cam:u` is left uninitialized until a game actually requests the camera
+// peripheral (most GBA games, including Golden Sun, never do): holding an
+// open camera session appears to make the New3DS's QTM (face-tracking /
+// Super-Stable 3D) service back off, even with no camera actually active.
+static bool camInitialized = false;
 
 static enum {
 	NO_SOUND,
@@ -91,15 +141,650 @@ static struct mAVStream stream;
 static int16_t* audioLeft = NULL;
 static size_t audioPos = 0;
 static double fpsRatio;
+static void _setAudioBaseRate(unsigned sampleRate);
+// libctru has no getter for this; tracked so the speedup check can restore it.
+static bool gsSpeedupRequested = false;
 static C3D_Tex outputTexture[2];
 static int activeOutputTexture = 0;
+static C3D_Tex spriteTexture;
+static uint16_t* spriteTexBuffer = NULL;
+extern uint16_t* gsSpriteTexRows;
+extern bool gsSpriteRowUsed[160];
 static ndspWaveBuf dspBuffer[DSP_BUFFERS];
 static int bufferId = 0;
+
+// Writes a buffer the GPU/DSP will read back to memory with the kernel call
+// instead of GSPGPU_/DSP_FlushDataCache: those are IPC requests to the
+// gsp/dsp services, which can keep the emulation thread waiting.
+static inline void _gsFlushForDevice(const void* data, u32 size) {
+	svcFlushProcessDataCache(CUR_PROCESS_HANDLE, (u32) data, size);
+}
 static bool frameLimiter = true;
 static u32 frameCounter;
 
 static C3D_RenderTarget* topScreen;
+static C3D_RenderTarget* topScreenRight;
 static C3D_RenderTarget* bottomScreen;
+static C3D_RenderTarget* gsCurrentEyeTarget = NULL;
+static bool gsStereoEnabled = true;
+// Golden Sun bottom-screen minimap (gs-minimap.c), config "gsMinimap".
+static bool gsMinimapEnabled = true;
+// The dialog box style chosen in the menu (masks for gsDialogHideMask /
+// gsDialogBlendMask); applied frame by frame, to dialogs only.
+static uint16_t gsDialogHideStyle = 0;
+static uint16_t gsDialogBlendStyle = 0;
+// Golden Sun windows on the bottom screen outside battle: 0 no, 1 dialogs
+// (menus stay on top), 2 dialogs and menus, 3 menus (dialogs stay on top).
+static int gsUiFieldStyle = 0;
+// In battle: 0 no, 1 HUD and commands (messages stay on top), 2 all.
+static int gsUiBattleStyle = 0;
+static bool gsIsGoldenSun = false;
+// The windows-to-the-bottom-screen and dialog options work in Golden Sun and
+// La Edad Perdida, from these EWRAM offsets: the field menu flag, the battle
+// phase (2 choosing commands; 0: not known), the map ID, and BG1CNT of the
+// map screen (R).
+static struct {
+	bool on;
+	uint32_t menu, phase, mapId;
+	uint16_t mapCnt;
+} gsUiGame;
+
+// Field leader (config gsLeaderSprite 1): the map sprite follows the party
+// order (EWRAM 0x02000438, one character id per member, the leader first).
+// The field sprite table in ROM has 0x14-byte entries (size, a count,
+// frames, animations; 0 Isaac, 1-3 Garet, Ivan, Mia). Each sprite state
+// (0x18 bytes, at the array whose address is at IWRAM 0x03001E5C: IWRAM
+// 0x03002E00 in areas, EWRAM 0x020337A4 on the world map) holds u16 id,
+// type 5 for the party, frames table, animation list, running script.
+// Only the player's frames table is changed: the game's logic (stairs,
+// scenes) waits on Isaac's own scripts, and changing the list or the id
+// hung or crashed it there. Isaac's animations index his 210 frames; the
+// table given instead maps each of those indices to the leader's frame
+// for the same animation (the two lists matched animation by animation,
+// in steps of 5 (a pose's 5 directions) or one by one after an F0 command,
+// a pose's standing frame where nothing matches). The tables (3 x 210
+// pointers) go in the zero-filled end of the loaded ROM.
+// Isaac's single-frame poses the leader has no match for (stairs, ladders,
+// scenes; frames 135 on) show the leader's back, one frame for all of them
+// (each frame's own direction spun the sprite round), or with config value
+// 2 Isaac himself.
+static bool gsLeaderSprite = false;
+static bool gsLeaderIsaacSpecial = false;
+static bool gsLeaderOk = false;
+// Perf builds: sdmc:/3ds/mgba/leader.on (a digit) forces that leader, to
+// test without reordering the party.
+static int gsLeaderForce = -1;
+// The game's numbers: Golden Sun (the walker Isaac, 210 frames, 25
+// animations) or La Edad Perdida (table 0x08300000, eight characters, the
+// walker Felix with 204 frames, party at 0x02000458, the sprite states'
+// pointer at IWRAM 0x0300000C; 0x02030F02 is 1 while the field menu is up;
+// 0x02030186/0x0203015A looked like it but stay 1 once a menu was opened).
+#define GS_LEADER_CHARS 8
+#define GS_LEADER_FRAMES_MAX 256
+struct GSLeaderGame {
+	uint32_t table; // ROM offset of the field sprite table
+	int chars; // its entries the party can have
+	int base; // the walker's id
+	uint32_t party; // EWRAM offset of the party order
+	uint32_t states; // IWRAM offset of the sprite states' address
+	uint32_t menu, menu2; // EWRAM offsets of the field menu flag (either one set)
+	int frames; // the walker's frame count
+	int anims; // animations every character's list has
+	bool gs2;
+};
+static struct GSLeaderGame gsL;
+static uint32_t gsLeaderTable[GS_LEADER_CHARS]; // GBA address of each leader's table
+// The characters' own frames tables: an earlier build put them on Isaac's
+// state, which states saved then still have.
+static uint32_t gsLeaderOwn[GS_LEADER_CHARS];
+static uint32_t gsLeaderOwnAnims[GS_LEADER_CHARS];
+// How each character's frames are packed (entry +10, copied by the game to
+// the sprite state's +7): 3 compressed, 0 raw (La Edad Perdida's Felix).
+static uint8_t gsLeaderPacking[GS_LEADER_CHARS];
+
+// The frame indices script `at` shows, in order (up to 16), and whether it
+// is in single-frame mode (an F0 command first).
+static int _gsLeaderScript(const uint8_t* rom, uint32_t romSize, uint32_t script, int* out, bool* single) {
+	uint32_t at = script & 0x01FFFFFF;
+	*single = false;
+	if ((script >> 24) != 0x08 || at + 40 > romSize) {
+		return 0;
+	}
+	const uint8_t* s = rom + at;
+	int i = 0, n = 0;
+	if (s[0] == 0xF0) {
+		*single = true;
+		i = 2;
+	}
+	for (; i < 38 && n < 16 && s[i] < 0xF0; i += 2) {
+		out[n++] = s[i];
+	}
+	return n;
+}
+
+// Whether every frame of a normal script starts one of the leader's
+// 5-direction poses.
+static bool _gsLeaderPosed(const int* fk, int nk, const bool* lone, int count) {
+	int j;
+	for (j = 0; j < nk; ++j) {
+		if (fk[j] + 4 >= count || lone[fk[j]]) {
+			return false;
+		}
+	}
+	return true;
+}
+
+static void _gsLeaderSetup(struct mGUIRunner* runner) {
+	gsLeaderOk = false;
+	struct GBA* gba = runner->core->board;
+	const struct GBACartridge* cart = (const struct GBACartridge*) gba->memory.rom;
+	uint8_t* rom = (uint8_t*) gba->memory.rom;
+	uint32_t romSize = gba->memory.romSize;
+	// The game's numbers (the comment above has their meaning).
+	bool gs2 = gsRomIsGs2((const char*) &cart->id, romSize);
+	if (gs2) {
+		gsL = (struct GSLeaderGame) {
+			.table = 0x300000, .chars = 8, .base = 4, .party = 0x458, .states = 0x000C, .menu = 0x30F02, .menu2 = 0x30F02,
+			.frames = 204, .anims = 31, .gs2 = true
+		};
+	} else if (gsIsGoldenSun) {
+		// Spain's table and Reloaded 1's (the same entries, the data moved).
+		gsL = (struct GSLeaderGame) {
+			.table = 0x187824, .chars = 4, .base = 0, .party = 0x438, .states = 0x1E5C, .menu = 0x30172, .menu2 = 0x30172,
+			.frames = 210, .anims = 25, .gs2 = false
+		};
+		if (gsRomGameOf((const char*) &cart->id, romSize) == GS_GAME_RELOADED1) {
+			gsL.table = 0x185024;
+		}
+	} else {
+		return;
+	}
+	uint32_t frames[GS_LEADER_CHARS], anims[GS_LEADER_CHARS];
+	int k;
+	for (k = 0; k < gsL.chars; ++k) {
+		const uint8_t* e = rom + gsL.table + k * 0x14;
+		if (e[0] != 32 || e[1] != 32 || e[4] != 5) {
+			return;
+		}
+		memcpy(&frames[k], e + 12, 4);
+		memcpy(&anims[k], e + 16, 4);
+		gsLeaderPacking[k] = e[10];
+		if ((frames[k] & 0x01FFFFFF) + gsL.frames * 4 > romSize || (anims[k] & 0x01FFFFFF) + gsL.anims * 4 > romSize) {
+			return;
+		}
+	}
+	memcpy(gsLeaderOwn, frames, sizeof(frames));
+	memcpy(gsLeaderOwnAnims, anims, sizeof(anims));
+	int n = gsL.frames;
+	// Room at the ROM's end: zeros, or our tables from an earlier setup (the
+	// config is reloaded after every pause), marked by a tag after them.
+	uint32_t room = (romSize - (gsL.chars - 1) * n * 4 - 64) & ~3u;
+	uint8_t* tag = rom + room + (gsL.chars - 1) * n * 4;
+	if (memcmp(tag, "GSLD", 4)) {
+		uint32_t i;
+		for (i = room; i < romSize; ++i) {
+			if (rom[i]) {
+				return; // not free
+			}
+		}
+	}
+	const uint8_t* baseList = rom + (anims[gsL.base] & 0x01FFFFFF);
+	const uint8_t* baseFrames = rom + (frames[gsL.base] & 0x01FFFFFF);
+	int a, f;
+	// La Edad Perdida: what Golden Sun's rules below take from Isaac's frame
+	// numbers comes from the walker's own animations instead. Each frame of
+	// a 5-direction pose has its direction; the stairs are animations 23-26
+	// (25 going down into one, its back shown; the rest arrivals).
+	static int8_t dirOf[GS_LEADER_FRAMES_MAX];
+	static bool stairs[GS_LEADER_FRAMES_MAX], back[GS_LEADER_FRAMES_MAX];
+	memset(dirOf, -1, sizeof(dirOf));
+	memset(stairs, 0, sizeof(stairs));
+	memset(back, 0, sizeof(back));
+	for (a = 0; a < gsL.anims; ++a) {
+		uint32_t si;
+		memcpy(&si, baseList + a * 4, 4);
+		int fi[16];
+		bool singleI;
+		int ni = _gsLeaderScript(rom, romSize, si, fi, &singleI);
+		int j, d;
+		for (j = 0; j < ni; ++j) {
+			if (singleI) {
+				if (fi[j] < n && gsL.gs2 && a >= 23 && a <= 26) {
+					stairs[fi[j]] = true;
+					back[fi[j]] = a == 25;
+				}
+				continue;
+			}
+			for (d = 0; d < 5; ++d) {
+				if (fi[j] + d < n && dirOf[fi[j] + d] < 0) {
+					dirOf[fi[j] + d] = d;
+				}
+			}
+		}
+	}
+	if (!gsL.gs2) {
+		for (f = 180; f <= 191; ++f) {
+			stairs[f] = true;
+			back[f] = f >= 184 && f <= 187;
+		}
+	}
+	// Frames tables sit one after another: a character's ends at the next
+	// one's (or where the entries stop being ROM pointers).
+	for (k = 0; k < gsL.chars; ++k) {
+		if (k == gsL.base) {
+			gsLeaderTable[k] = frames[k];
+			continue;
+		}
+		int map[GS_LEADER_FRAMES_MAX];
+		for (f = 0; f < n; ++f) {
+			map[f] = -1;
+		}
+		uint32_t* out = (uint32_t*) (rom + room + (k - (k > gsL.base)) * n * 4);
+		const uint8_t* kFrames = rom + (frames[k] & 0x01FFFFFF);
+		// The leader's own frame count (Garet 93, Ivan 76, Mia 77 in Golden
+		// Sun). Indices past it would hand the game graphics data as pointers.
+		int count = 0;
+		int limit = GS_LEADER_FRAMES_MAX;
+		int h;
+		for (h = 0; h < gsL.chars; ++h) {
+			uint32_t next = frames[h] & 0x01FFFFFF, mine = frames[k] & 0x01FFFFFF;
+			if (next > mine && (int) ((next - mine) / 4) < limit) {
+				limit = (next - mine) / 4;
+			}
+		}
+		while (count < limit) {
+			uint32_t p;
+			memcpy(&p, kFrames + count * 4, 4);
+			if ((p >> 24) != 0x08 || (p & 0x01FFFFFF) >= romSize) {
+				break;
+			}
+			++count;
+		}
+		if (count < 5) {
+			return;
+		}
+		const uint8_t* list = rom + (anims[k] & 0x01FFFFFF);
+		// Its frames that start a 5-direction pose: not one shown on its own
+		// (an F0 script's; Garet's 90-92, arms up, also sit in a normal
+		// script, whose directions would run past his last frame).
+		bool lone[GS_LEADER_FRAMES_MAX] = { false };
+		for (a = 0; a < gsL.anims; ++a) {
+			uint32_t sk;
+			memcpy(&sk, list + a * 4, 4);
+			int fk[16];
+			bool singleK;
+			int nk = _gsLeaderScript(rom, romSize, sk, fk, &singleK);
+			int j;
+			for (j = 0; singleK && j < nk; ++j) {
+				if (fk[j] < GS_LEADER_FRAMES_MAX) {
+					lone[fk[j]] = true;
+				}
+			}
+		}
+		for (a = 0; a < gsL.anims; ++a) {
+			uint32_t si, sk;
+			memcpy(&si, baseList + a * 4, 4);
+			memcpy(&sk, list + a * 4, 4);
+			int fi[16], fk[16];
+			bool singleI, singleK;
+			int ni = _gsLeaderScript(rom, romSize, si, fi, &singleI);
+			int nk = _gsLeaderScript(rom, romSize, sk, fk, &singleK);
+			if (!ni || ni != nk || singleI != singleK || (!singleK && !_gsLeaderPosed(fk, nk, lone, count))) {
+				continue;
+			}
+			int j, d;
+			for (j = 0; j < ni; ++j) {
+				for (d = 0; d < (singleI ? 1 : 5); ++d) {
+					if (fi[j] + d < n && map[fi[j] + d] < 0) {
+						map[fi[j] + d] = fk[j] + d;
+					}
+				}
+			}
+		}
+		// Then the animations whose lengths differ (pushing is Isaac's own,
+		// the others walk instead): the walker's poses take the leader's in
+		// turn, in the same direction, where nothing matched them above.
+		// Where the leader's is a single frame or nothing (Isaac's landing
+		// after a jump, anim 18), the leader stands facing the same way.
+		for (a = 0; a < gsL.anims; ++a) {
+			uint32_t si, sk;
+			memcpy(&si, baseList + a * 4, 4);
+			memcpy(&sk, list + a * 4, 4);
+			int fi[16], fk[16];
+			bool singleI, singleK;
+			int ni = _gsLeaderScript(rom, romSize, si, fi, &singleI);
+			int nk = _gsLeaderScript(rom, romSize, sk, fk, &singleK);
+			if (!ni) {
+				continue;
+			}
+			if (singleI) {
+				// Single frames (casting Psynergy; Isaac's 135-143): the
+				// leader's own frames for that animation in turn, facing
+				// front if they are poses. The stairs are below.
+				if (!nk || (!singleK && !_gsLeaderPosed(fk, nk, lone, count))) {
+					continue;
+				}
+				int j;
+				for (j = 0; j < ni; ++j) {
+					if (fi[j] < n && !stairs[fi[j]] && map[fi[j]] < 0) {
+						map[fi[j]] = fk[j % nk];
+					}
+				}
+				continue;
+			}
+			bool stand = !nk || singleK || !_gsLeaderPosed(fk, nk, lone, count);
+			int j, d;
+			for (j = 0; j < ni; ++j) {
+				for (d = 0; d < 5; ++d) {
+					if (fi[j] + d < n && map[fi[j] + d] < 0) {
+						map[fi[j] + d] = (stand ? 0 : fk[j % nk]) + d;
+					}
+				}
+			}
+		}
+		for (f = 0; f < n; ++f) {
+			if (map[f] >= 0 && map[f] < count) {
+				memcpy(&out[f], kFrames + map[f] * 4, 4);
+			} else if (gsL.gs2 ? dirOf[f] >= 0 : f < 135) {
+				// A pose's frame: the leader standing that way.
+				memcpy(&out[f], kFrames + (gsL.gs2 ? dirOf[f] : f % 5) * 4, 4);
+			} else if (gsLeaderIsaacSpecial) {
+				memcpy(&out[f], baseFrames + f * 4, 4);
+			} else {
+				// Back (frame 4) going down a stairway; front (frame 0) for
+				// the rest: the arrivals after the stairs and the frames no
+				// animation lists, which scenes set themselves (Isaac's
+				// 192-209, getting a djinn).
+				memcpy(&out[f], kFrames + (back[f] ? 4 : 0) * 4, 4);
+			}
+		}
+		gsLeaderTable[k] = 0x08000000 + room + (k - (k > gsL.base)) * n * 4;
+	}
+	memcpy(tag, "GSLD", 4);
+	gsLeaderOk = true;
+#ifdef GS_PERF_LOG
+	gsLeaderForce = -1;
+	FILE* lf = fopen("sdmc:/3ds/mgba/leader.on", "r");
+	if (lf) {
+		int c = fgetc(lf);
+		if (c >= '0' && c < '0' + gsL.chars) {
+			gsLeaderForce = c - '0';
+		}
+		fclose(lf);
+	}
+#endif
+}
+
+// Every frame: the walker's state (his id, list and scripts) gets the
+// wanted leader's frames table (his own with the option off).
+static void _gsLeaderUpdate(struct mGUIRunner* runner) {
+	if (!gsLeaderOk) {
+		return;
+	}
+	struct GBA* gba = runner->core->board;
+	if ((gba->memory.io[0] & 7) == 1) {
+		return; // battles reuse that memory
+	}
+	const uint8_t* ew = (const uint8_t*) gba->memory.wram;
+	bool menu = ew[gsL.menu] || ew[gsL.menu2];
+	if (menu && !gsL.gs2) {
+		return; // the menus' party sprites are the characters themselves
+	}
+	int lead = gsLeaderSprite ? ((const uint8_t*) gba->memory.wram)[gsL.party] : gsL.base;
+	if (menu) {
+		// La Edad Perdida's menu shows the walker's own sprite state as his
+		// picture: it gets his frames back while the menu is up.
+		lead = gsL.base;
+	}
+	if (lead >= gsL.chars) {
+		lead = gsL.base;
+	}
+	if (gsLeaderForce >= 0 && !menu) {
+		lead = gsLeaderForce;
+	}
+	uint32_t base;
+	memcpy(&base, (const uint8_t*) gba->memory.iwram + gsL.states, 4);
+	uint8_t* states;
+	if ((base >> 24) == 3 && (base & 0xFFFFFF) + 64 * 0x18 <= 0x8000) {
+		states = (uint8_t*) gba->memory.iwram + (base & 0x7FFF);
+	} else if ((base >> 24) == 2 && (base & 0xFFFFFF) + 64 * 0x18 <= 0x40000) {
+		states = (uint8_t*) gba->memory.wram + (base & 0x3FFFF);
+	} else {
+		return;
+	}
+	int o;
+	for (o = 0; o < 64; ++o) {
+		uint8_t* d = states + o * 0x18;
+		int id = d[0] | (d[1] << 8);
+		if (id >= gsL.chars || d[4] != 5) {
+			continue;
+		}
+		uint32_t frames, anims;
+		memcpy(&frames, d + 8, 4);
+		memcpy(&anims, d + 12, 4);
+		// States saved by earlier builds, which swapped ids and lists: a
+		// party state running another character's list gets its own back,
+		// at the same animation (frames go with it below).
+		if (anims != gsLeaderOwnAnims[id]) {
+			int h;
+			for (h = 0; h < gsL.chars && anims != gsLeaderOwnAnims[h]; ++h) {
+			}
+			if (h == gsL.chars) {
+				continue;
+			}
+			uint32_t script, start, best = 0;
+			memcpy(&script, d + 16, 4);
+			const uint8_t* from = (const uint8_t*) gba->memory.rom + (anims & 0x01FFFFFF);
+			int a, anim = 0;
+			for (a = 0; a < gsL.anims; ++a) {
+				memcpy(&start, from + a * 4, 4);
+				if (start <= script && start >= best) {
+					best = start;
+					anim = a;
+				}
+			}
+			memcpy(&script, (const uint8_t*) gba->memory.rom + (gsLeaderOwnAnims[id] & 0x01FFFFFF) + anim * 4, 4);
+			memcpy(d + 12, &gsLeaderOwnAnims[id], 4);
+			memcpy(d + 16, &script, 4);
+		}
+		uint32_t want = id == gsL.base ? gsLeaderTable[lead] : gsLeaderOwn[id];
+		if (frames != want) {
+			memcpy(d + 8, &want, 4);
+		}
+		// The frames' packing goes with them.
+		d[7] = gsLeaderPacking[id == gsL.base ? lead : id];
+	}
+}
+
+// Golden Sun -> La Edad Perdida transfer by Gold password, within each pair:
+// the originals (AGSS -> AGFS) and the Reloaded hacks (AGSI -> AGFI). GS1's
+// password screen builds its 260 characters (indices into the game's
+// 64-letter alphabet) in IWRAM 0x03007C7C; once they hold still for half a
+// second they go to the SD. La Edad Perdida's Gold entry keeps them at EWRAM
+// 0x0200A73E (99 = empty) and the page on screen (50) at 0x02036E80: when
+// both are empty, the saved password is written in and the player confirms.
+#define GS_XFER_LEN 260
+#define GS_XFER_EMPTY 99
+#define GS_XFER_PAGE 50
+enum { GS_XFER_NONE, GS_XFER_SEND, GS_XFER_RECEIVE };
+static int gsXferRole = GS_XFER_NONE;
+static const char* gsXferPath = NULL;
+static uint8_t gsXferPassword[GS_XFER_LEN];
+static bool gsXferHave = false;
+static uint8_t gsXferCandidate[GS_XFER_LEN];
+static int gsXferStable = 0;
+// GS1's title menu hides Send behind Left+R+B: while the menu is up a button
+// on the bottom screen offers it, and touching it presses those keys for
+// the player (frames of the sequence so far, -1 when not pressing).
+static int gsXferReveal = -1;
+static bool gsXferButton = false;
+#define GS_XFER_REVEAL_FRAMES 60
+#define GS_XFER_BUTTON_Y 168
+
+static void _gsXferSetup(const char* code, size_t romSize) {
+	gsXferRole = GS_XFER_NONE;
+	gsXferStable = 0;
+	gsXferHave = false;
+	if (!memcmp(code, "AGSS", 4) || (!memcmp(code, "AGSI", 4) && romSize > 0x800000)) {
+		gsXferRole = GS_XFER_SEND;
+	} else if (!memcmp(code, "AGFS", 4) || (!memcmp(code, "AGFI", 4) && romSize > 0x1000000)) {
+		gsXferRole = GS_XFER_RECEIVE;
+	} else {
+		return;
+	}
+	gsXferPath = code[3] == 'I' ? "sdmc:/3ds/mgba/gs_password_hard.bin" : "sdmc:/3ds/mgba/gs_password_normal.bin";
+	FILE* f = fopen(gsXferPath, "rb");
+	if (f) {
+		gsXferHave = fread(gsXferPassword, 1, GS_XFER_LEN, f) == GS_XFER_LEN;
+		fclose(f);
+	}
+}
+
+static bool _gsXferAll(const uint8_t* p, int n, uint8_t value) {
+	int i;
+	for (i = 0; i < n; ++i) {
+		if (p[i] != value) {
+			return false;
+		}
+	}
+	return true;
+}
+
+static void _gsXferUpdate(struct mGUIRunner* runner) {
+	if (gsXferRole == GS_XFER_NONE) {
+		return;
+	}
+	struct GBA* gba = runner->core->board;
+	if (gsXferRole == GS_XFER_RECEIVE) {
+		uint8_t* entry = (uint8_t*) gba->memory.wram + 0xA73E;
+		uint8_t* page = (uint8_t*) gba->memory.wram + 0x36E80;
+		if (gsXferHave && _gsXferAll(entry, GS_XFER_LEN, GS_XFER_EMPTY) && _gsXferAll(page, GS_XFER_PAGE, GS_XFER_EMPTY)) {
+			memcpy(entry, gsXferPassword, GS_XFER_LEN);
+			memcpy(page, gsXferPassword, GS_XFER_PAGE);
+		}
+		return;
+	}
+	// The title menu: its picture's layers, 3 icons in its count and 9 in
+	// the value after (the password screen has 3 and 7).
+	const uint8_t* ew = (const uint8_t*) gba->memory.wram;
+	gsXferButton = gba->memory.io[0] == 0x1540 && gba->memory.io[6] == 0x0681 && ew[0x3684A] == 3 && ew[0x3684C] == 9;
+	// The touch's start (input is scanned more than once a frame, so
+	// hidKeysDown can miss it).
+	static bool touching = false;
+	bool touched = (hidKeysHeld() & KEY_TOUCH) && !touching;
+	touching = hidKeysHeld() & KEY_TOUCH;
+	if (gsXferButton && gsXferReveal < 0 && touched) {
+		touchPosition touch;
+		hidTouchRead(&touch);
+#ifdef GS_PERF_LOG
+		FILE* lf = fopen("sdmc:/3ds/mgba/xfer.log", "a");
+		if (lf) {
+			fprintf(lf, "touch %d,%d\n", touch.px, touch.py);
+			fclose(lf);
+		}
+#endif
+		if (touch.py >= GS_XFER_BUTTON_Y) {
+			gsXferReveal = 0;
+		}
+	}
+	if (gsXferReveal >= 0) {
+		// Left+R held, B tapped in the middle (as long as by hand: the menu
+		// misses a shorter press).
+		mGUIExtraKeys |= (1 << GBA_KEY_LEFT) | (1 << GBA_KEY_R);
+		if (gsXferReveal >= 24 && gsXferReveal < 34) {
+			mGUIExtraKeys |= 1 << GBA_KEY_B;
+		}
+#ifdef GS_PERF_LOG
+		FILE* lf = fopen("sdmc:/3ds/mgba/xfer.log", "a");
+		if (lf) {
+			fprintf(lf, "reveal %d keys %X keyinput %X\n", gsXferReveal, mGUIExtraKeys, gba->memory.io[0x130 >> 1]);
+			fclose(lf);
+		}
+#endif
+		if (++gsXferReveal == GS_XFER_REVEAL_FRAMES) {
+			gsXferReveal = -1;
+		}
+	}
+	// A password: every character a letter, few of them the first one (the
+	// stack there otherwise holds addresses and zeros).
+	const uint8_t* pw = (const uint8_t*) gba->memory.iwram + 0x7C7C;
+	int i, zeros = 0;
+	for (i = 0; i < GS_XFER_LEN && pw[i] < 64; ++i) {
+		zeros += !pw[i];
+	}
+	if (i < GS_XFER_LEN || zeros > 16) {
+		gsXferStable = 0;
+		return;
+	}
+	if (!gsXferStable || memcmp(pw, gsXferCandidate, GS_XFER_LEN)) {
+		memcpy(gsXferCandidate, pw, GS_XFER_LEN);
+		gsXferStable = 1;
+		return;
+	}
+	if (++gsXferStable != 30 || (gsXferHave && !memcmp(gsXferCandidate, gsXferPassword, GS_XFER_LEN))) {
+		return;
+	}
+	FILE* f = fopen(gsXferPath, "wb");
+	if (f) {
+		if (fwrite(gsXferCandidate, 1, GS_XFER_LEN, f) == GS_XFER_LEN) {
+			memcpy(gsXferPassword, gsXferCandidate, GS_XFER_LEN);
+			gsXferHave = true;
+		}
+		fclose(f);
+	}
+}
+
+// With menus on the bottom screen, the top one shows the picture taken when
+// the menu opened (gsMenuSnap, and the stereo sprite layer's) while one of
+// its full-screen pages is up: the game reuses VRAM and palettes for those
+// and hides the people (some frames before the page covers the screen),
+// which its windows used to cover. The main menu bar stays live.
+static bool gsTopFrozen = false;
+// The snapshot has been taken for the menu that's up.
+static bool gsMenuSnapTaken = false;
+static mColor* gsMenuSnap = NULL;
+static uint16_t* gsMenuSpriteSnap = NULL;
+static bool gsMenuSnapSprite = false;
+// Scene sprites on screen in the snapshot: fewer now means the game has
+// started hiding them for a menu page.
+static int gsMenuSnapScene = 0;
+// A menu is up and the snapshot taken: _drawFrame decides per frame.
+static bool gsMenuSnapLive = false;
+bool gsMinimapInit(void);
+void gsMinimapGameLoaded(struct mCore* core, int sprites);
+void gsMinimapDraw(struct mCore* core, C3D_RenderTarget* target);
+void gsUiDraw(C3D_RenderTarget* target);
+#define GS_STEREO_MAX_OFFSET 10
+bool gsStripBaseSprites = false;
+// _drawTex: skip the upscale pass (second stereo eye, see _drawFrame).
+static bool gsReuseUpscale = false;
+#if defined(GS_DIAGNOSTICS) || defined(GS_PERF_LOG)
+// Perf investigation (read-only measurement, no behavior change): how much
+// does the stereo-3D-only work actually cost per frame? gsSpriteConvMs is
+// just the CPU color-conversion loop (stereoActive block below); gsStereoMs
+// is the whole stereo branch (sprite texture upload + both eyes' _drawTex +
+// both _drawSpriteLayer calls) measured as a single span, for comparison
+// against gsDrawMs's single-eye cost when 3D is off. Both 0 when not in
+// stereo. Shown on the perf overlay (see gui-runner.c) next to the existing
+// fps/cpu/render/draw line -- always on, doesn't touch gsShadowDiagnosticsEnabled.
+// gsFrameLimiterMs specifically needs to exist under GS_PERF_LOG alone too
+// (not just GS_DIAGNOSTICS) since gui-runner.c's gsHistoryPush call always
+// reads it once GS_PERF_LOG is on -- the actual measurement below (where
+// this gets assigned a real value) stays GS_DIAGNOSTICS-only, so it's just
+// the 0-initialized placeholder under GS_PERF_LOG alone.
+float gsSpriteConvMs = 0;
+float gsStereoMs = 0;
+// 3D slider position of the last drawn frame (0 = 3D off), for perf_det.log.
+float gsLastSlider3D = 0;
+// Where the stereo draw time goes, per frame (perf_det.log averages them):
+// waiting for the sprite-conversion thread, the synchronous sprite texture
+// upload, and building/submitting both eyes' draws.
+float gsStereoConvWaitMs = 0;
+float gsStereoUploadMs = 0;
+float gsStereoEyesMs = 0;
+float gsFrameLimiterMs = 0;
+#endif
+
 static bool frameStarted = false;
 
 static C3D_RenderTarget* upscaleBuffer;
@@ -108,19 +793,33 @@ static bool interframeBlending = false;
 static bool sgbCrop = false;
 
 static bool core2;
+int ctrThreadFallbackCore = -1;
+// Old 3DS (no core 2, 268MHz): drawing every other frame by default.
+static bool gsOld3DS = false;
+// The New3DS speedup (804MHz + L2): only asked for on a New. A real Old
+// ignores it, but Azahar in Old 3DS mode closes on ptm:sysm ConfigureNew3DSCPU.
+static void _gsSetSpeedup(bool on) {
+	if (!gsOld3DS) {
+		osSetSpeedupEnable(on);
+	}
+}
 
 static bool _initGpu(void) {
-	if (!C3D_Init(C3D_DEFAULT_CMDBUF_SIZE)) {
+	if (!C3D_Init(C3D_DEFAULT_CMDBUF_SIZE * 4)) {
 		return false;
 	}
 
+	gfxSet3D(true);
+
 	if (gfxIsWide()) {
 		topScreen = C3D_RenderTargetCreate(240, 800, GPU_RB_RGB8, 0);
+		topScreenRight = C3D_RenderTargetCreate(240, 800, GPU_RB_RGB8, 0);
 	} else {
 		topScreen = C3D_RenderTargetCreate(240, 400, GPU_RB_RGB8, 0);
+		topScreenRight = C3D_RenderTargetCreate(240, 400, GPU_RB_RGB8, 0);
 	}
 	bottomScreen = C3D_RenderTargetCreate(240, 320, GPU_RB_RGB8, 0);
-	if (!topScreen || !bottomScreen) {
+	if (!topScreen || !topScreenRight || !bottomScreen) {
 		return false;
 	}
 
@@ -129,7 +828,10 @@ static bool _initGpu(void) {
 	C3D_RenderTargetClear(bottomScreen, C3D_CLEAR_COLOR, 0, 0);
 	C3D_FrameDrawOn(topScreen);
 	C3D_RenderTargetClear(topScreen, C3D_CLEAR_COLOR, 0, 0);
+	C3D_FrameDrawOn(topScreenRight);
+	C3D_RenderTargetClear(topScreenRight, C3D_CLEAR_COLOR, 0, 0);
 	C3D_RenderTargetSetOutput(topScreen, GFX_TOP, GFX_LEFT, GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGB8) | GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB8));
+	C3D_RenderTargetSetOutput(topScreenRight, GFX_TOP, GFX_RIGHT, GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGB8) | GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB8));
 	C3D_RenderTargetSetOutput(bottomScreen, GFX_BOTTOM, GFX_LEFT, GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGB8) | GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB8));
 	C3D_FrameEnd(0);
 
@@ -155,12 +857,24 @@ static void _cleanup(void) {
 		linearFree(outputBuffer);
 		outputBuffer = NULL;
 	}
+	int s;
+	for (s = 0; s < 2; ++s) {
+		if (gsDisplay[s].frame) {
+			linearFree(gsDisplay[s].frame);
+			gsDisplay[s].frame = NULL;
+		}
+		if (gsDisplay[s].spriteRows) {
+			linearFree(gsDisplay[s].spriteRows);
+			gsDisplay[s].spriteRows = NULL;
+		}
+	}
 	if (screenshotBuffer) {
 		linearFree(screenshotBuffer);
 		screenshotBuffer = NULL;
 	}
 
 	C3D_RenderTargetDelete(topScreen);
+	C3D_RenderTargetDelete(topScreenRight);
 	C3D_RenderTargetDelete(bottomScreen);
 	C3D_RenderTargetDelete(upscaleBuffer);
 	C3D_TexDelete(&upscaleBufferTex);
@@ -172,15 +886,20 @@ static void _cleanup(void) {
 
 	gfxExit();
 
+	// Stop the DSP before freeing the memory its queued buffers point at --
+	// with the audio cushion several buffers can still be pending here.
+	if (hasSound == DSP_SUPPORTED) {
+		ndspChnWaveBufClear(0);
+		ndspExit();
+	}
+
 	if (hasSound != NO_SOUND) {
 		linearFree(audioLeft);
 	}
 
-	if (hasSound == DSP_SUPPORTED) {
-		ndspExit();
+	if (camInitialized) {
+		camExit();
 	}
-
-	camExit();
 	ndspExit();
 	ptmuExit();
 	mcuHwcExit();
@@ -197,6 +916,15 @@ static void _drawStart(void) {
 	frameStarted = true;
 
 	int screen = screenMode >= SM_PA_TOP ? GSP_SCREEN_TOP : GSP_SCREEN_BOTTOM;
+	// Perf investigation: this wait falls in the gap between gsCoreMs's end
+	// and gsDrawMs's start in gui-runner.c's per-frame timing, so it was
+	// completely unmeasured -- real-hardware data showed frames at matching
+	// measured cpu/render/draw cost but wildly different actual fps (13fps
+	// to 59fps, same ~17-19ms of "known" work), meaning whatever's actually
+	// gating fps lives in an untimed gap. This is the main candidate.
+#if defined(GS_DIAGNOSTICS) || defined(GS_PERF_LOG)
+	u64 _flT0 = svcGetSystemTick();
+#endif
 	if (frameLimiter) {
 		u32 oldFrame = frameCounter;
 		frameCounter = C3D_FrameCounter(screen);
@@ -207,13 +935,29 @@ static void _drawStart(void) {
 	} else {
 		frameCounter = C3D_FrameCounter(screen);
 	}
+#ifdef GS_DIAGNOSTICS
+	gsFrameLimiterMs = (float) ((svcGetSystemTick() - _flT0) / CPU_TICKS_PER_MSEC);
+#endif
+#ifdef GS_PERF_LOG
+	// Parts of the frame's "dstart" in perf_det.log (gui-runner.c).
+	extern uint64_t gsFtTicks[];
+	u64 _fbT0 = svcGetSystemTick();
+	gsFtTicks[8] += _fbT0 - _flT0; // GS_FT_LIMIT
+#endif
 	C3D_FrameBegin(0);
+#ifdef GS_PERF_LOG
+	gsFtTicks[9] += svcGetSystemTick() - _fbT0; // GS_FT_BEGIN
+#endif
 	ctrStartFrame();
 
 	C3D_FrameDrawOn(bottomScreen);
 	C3D_RenderTargetClear(bottomScreen, C3D_CLEAR_COLOR, 0, 0);
 	C3D_FrameDrawOn(topScreen);
 	C3D_RenderTargetClear(topScreen, C3D_CLEAR_COLOR, 0, 0);
+	// Without this the right eye's letterbox borders keep stale pixels (e.g. from
+	// an earlier stretch-fill frame) whenever stereo is on in a bordered mode.
+	C3D_FrameDrawOn(topScreenRight);
+	C3D_RenderTargetClear(topScreenRight, C3D_CLEAR_COLOR, 0, 0);
 }
 
 static void _drawEnd(void) {
@@ -276,6 +1020,15 @@ static void _setup(struct mGUIRunner* runner) {
 		mCoreConfigSetDefaultIntValue(&runner->config, "threadedVideo.flushScanline", 0);
 		mCoreLoadForeignConfig(runner->core, &runner->config);
 	}
+	mCoreConfigSetDefaultIntValue(&runner->config, "fpsCounter", 1);
+	if (gsOld3DS) {
+		// The renderer (on core 1 there) took longer than the emulation:
+		// with every other frame drawn the game runs nearer full speed.
+		// Configure > Frameskip changes it.
+		mCoreConfigSetDefaultIntValue(&runner->config, "frameskip", 1);
+		// ... or, by default, only while the game falls behind (gui-runner.c).
+		mCoreConfigSetDefaultIntValue(&runner->config, "gsAutoFrameskip", 1);
+	}
 
 	runner->core->setPeripheral(runner->core, mPERIPH_ROTATION, &rotation.d);
 	runner->core->setPeripheral(runner->core, mPERIPH_IMAGE_SOURCE, &camera.d);
@@ -294,8 +1047,15 @@ static void _setup(struct mGUIRunner* runner) {
 	_map3DSKey(&runner->core->inputMap, KEY_L, GBA_KEY_L);
 	_map3DSKey(&runner->core->inputMap, KEY_R, GBA_KEY_R);
 
-	memset(outputBuffer, 0, 256 * 224 * sizeof(mColor));
-	runner->core->setVideoBuffer(runner->core, outputBuffer, 256);
+	memset(outputBuffer, 0, GBA_OUTPUT_STRIDE * 224 * sizeof(mColor));
+	runner->core->setVideoBuffer(runner->core, outputBuffer, GBA_OUTPUT_STRIDE);
+	// Wide view (extending BG rendering past the normal screen edge) is kept
+	// disabled and hidden from the menu for now: it caused screen-adaptation
+	// issues when combined with the AF/SF stereo paths. The underlying
+	// support (GBA_VIDEO_WIDE_MARGIN, core.c's wideView option, etc.) is left
+	// in place in case this gets revisited later for a wide-map-view feature.
+	mCoreConfigSetIntValue(&runner->config, "wideView", 0);
+	runner->core->reloadConfigOption(runner->core, "wideView", &runner->config);
 
 	unsigned mode;
 	if (mCoreConfigGetUIntValue(&runner->config, "screenMode", &mode) && mode < SM_MAX) {
@@ -340,7 +1100,8 @@ static void _gameLoaded(struct mGUIRunner* runner) {
 	default:
 		break;
 	}
-	osSetSpeedupEnable(true);
+	_gsSetSpeedup(true);
+	gsSpeedupRequested = true;
 
 	if (hasSound != NO_SOUND) {
 		audioPos = 0;
@@ -351,8 +1112,9 @@ static void _gameLoaded(struct mGUIRunner* runner) {
 			sampleRate = 32768;
 		}
 		fpsRatio = mCoreCalculateFramerateRatio(runner->core, 16756991. / 280095.);
-		ndspChnSetRate(0, sampleRate * fpsRatio);
-		memset(audioLeft, 0, AUDIO_SAMPLE_BUFFER * 2 * sizeof(int16_t));
+		_setAudioBaseRate(sampleRate);
+		// Size of the audioLeft allocation; AUDIO_SAMPLE_BUFFER is twice that.
+		memset(audioLeft, 0, AUDIO_SAMPLES * DSP_BUFFERS * 2 * sizeof(int16_t));
 	}
 	unsigned mode;
 	if (mCoreConfigGetUIntValue(&runner->config, "screenMode", &mode) && mode < SM_MAX) {
@@ -369,6 +1131,159 @@ static void _gameLoaded(struct mGUIRunner* runner) {
 	if (mCoreConfigGetUIntValue(&runner->config, "darkenMode", &mode) && mode < DM_MAX) {
 		darkenMode = mode;
 	}
+#ifdef M_CORE_GBA
+	// GBA LCD color correction: rebuild the palette LUT only when the level
+	// changes, then re-convert every palette entry through it (the game
+	// itself may not rewrite them for a long time).
+	if (runner->core->platform(runner->core) == mPLATFORM_GBA) {
+		static int gsColorLevel = -1;
+		unsigned level = 0;
+		mCoreConfigGetUIntValue(&runner->config, "gsColorCorrection", &level);
+		if ((int) level != gsColorLevel) {
+			extern void gsSetColorCorrection(int level);
+			gsColorLevel = level;
+			gsSetColorCorrection(level);
+			struct GBA* gba = runner->core->board;
+			struct GBAVideoRenderer* renderer = gba->video.renderer;
+			int i;
+			for (i = 0; i < GBA_SIZE_PALETTE_RAM / 2; ++i) {
+				renderer->writePalette(renderer, i << 1, gba->video.palette[i]);
+			}
+		}
+	}
+#endif
+	int minimap = 1;
+	mCoreConfigGetIntValue(&runner->config, "gsMinimap", &minimap);
+	gsMinimapEnabled = minimap;
+	int minimapSprites = 1;
+	mCoreConfigGetIntValue(&runner->config, "gsMinimapSprites", &minimapSprites);
+	gsMinimapGameLoaded(runner->core, minimapSprites);
+	// Dialog boxes (Golden Sun only): 1 = no background, the window fill
+	// and its bevel (BG0 palette 15, indices 4-10) see-through; 2 = text
+	// only, the whole window (border too) see-through; 3 = semi-transparent,
+	// the fill and bevel mixed half and half with the scene.
+	int dialogStyle = 0;
+	mCoreConfigGetIntValue(&runner->config, "gsDialogStyle", &dialogStyle);
+	gsDialogHideStyle = 0;
+	gsDialogBlendStyle = 0;
+	gsIsGoldenSun = false;
+	gsUiGame.on = false;
+	if (runner->core->platform(runner->core) == mPLATFORM_GBA) {
+		struct mGameInfo info;
+		memset(&info, 0, sizeof(info));
+		runner->core->getGameInfo(runner->core, &info);
+		const struct GBA* gba = runner->core->board;
+		gsIsGoldenSun = gsRomGameOf(info.code, gba->memory.romSize) != GS_GAME_OTHER;
+		if (gsIsGoldenSun) {
+			gsDialogHideStyle = dialogStyle == 1 ? 0x07F0 : dialogStyle == 2 ? 0xFFFE : 0;
+			gsDialogBlendStyle = dialogStyle == 3 ? 0x07F0 : 0;
+		}
+		_gsXferSetup(info.code, gba->memory.romSize);
+		gsUiGame.on = gsIsGoldenSun;
+		gsUiGame.menu = 0x30172;
+		gsUiGame.phase = 0x30003;
+		gsUiGame.mapId = 0x408;
+		gsUiGame.mapCnt = 0x0682;
+		if (gsRomIsGs2(info.code, gba->memory.romSize)) {
+			gsUiGame.on = true;
+			gsUiGame.menu = 0x30F02;
+			gsUiGame.phase = 0x30003; // the same as Golden Sun's (2 commands, 1 actions)
+			gsUiGame.mapId = 0x420;
+			gsUiGame.mapCnt = 0x8682;
+			gsDialogHideStyle = dialogStyle == 1 ? 0x07F0 : dialogStyle == 2 ? 0xFFFE : 0;
+			gsDialogBlendStyle = dialogStyle == 3 ? 0x07F0 : 0;
+		}
+	} else {
+		_gsXferSetup("\0\0\0", 0);
+	}
+	gsFrameReq.dialogHide = 0;
+	gsFrameReq.dialogBlend = 0;
+	gsUiFieldStyle = 0;
+	mCoreConfigGetIntValue(&runner->config, "gsUiField", &gsUiFieldStyle);
+	gsUiBattleStyle = 0;
+	mCoreConfigGetIntValue(&runner->config, "gsUiBattle", &gsUiBattleStyle);
+	// Battle effects in 3D: 0 off (characters float over every effect), 2 the
+	// effect layers float whole (video-software.c gsFx3dMode). The old 1
+	// ("Effects over characters") was dropped; a saved 1 reads as off.
+	{
+		extern int gsFx3dMode;
+		int fx3d = 0;
+		mCoreConfigGetIntValue(&runner->config, "gsFx3d", &fx3d);
+		gsFx3dMode = fx3d == 2 ? 2 : 0;
+		// Battle letterbox: 0 as the game draws it, 1 the battle background
+		// over the whole screen (video-software.c gsBattleFullBg).
+		extern bool gsBattleFullBg;
+		int fill = 0;
+		mCoreConfigGetIntValue(&runner->config, "gsBattleFill", &fill);
+		gsBattleFullBg = fill == 1;
+		int leader = 0;
+		mCoreConfigGetIntValue(&runner->config, "gsLeaderSprite", &leader);
+		gsLeaderSprite = leader == 1 || leader == 2;
+		gsLeaderIsaacSpecial = leader == 2;
+		_gsLeaderSetup(runner);
+	}
+	{
+		extern bool gsAutoFrameskip;
+		extern bool gsUiRowCacheField;
+		gsUiRowCacheField = gsOld3DS;
+#ifdef GS_PERF_LOG
+		// jit.on: the Thumb recompiler (gs_jit.c), while it is tested.
+		{
+			extern bool gsJitEnabled;
+			FILE* jit = fopen("sdmc:/3ds/mgba/jit.on", "r");
+			gsJitEnabled = jit != NULL;
+			if (jit) {
+				fclose(jit);
+			}
+			extern uint32_t gsJitMask;
+			extern void gsJitReset(void);
+			uint32_t mask = ~0u;
+			FILE* jm = fopen("sdmc:/3ds/mgba/jitmask.on", "r");
+			if (jm) {
+				unsigned v;
+				if (fscanf(jm, "%x", &v) == 1) {
+					mask = v;
+				}
+				fclose(jm);
+			}
+			if (mask != gsJitMask) {
+				gsJitMask = mask;
+				gsJitReset();
+			}
+			// jithot.on: visits before a block is translated (decimal).
+			extern unsigned gsJitHot;
+			unsigned hot = 8;
+			FILE* jh = fopen("sdmc:/3ds/mgba/jithot.on", "r");
+			if (jh) {
+				unsigned v;
+				if (fscanf(jh, "%u", &v) == 1 && v >= 1 && v < 60000) {
+					hot = v;
+				}
+				fclose(jh);
+			}
+			gsJitHot = hot;
+		}
+		// uicache.on: the same on a New (tests in Azahar, with uiverify.on).
+		FILE* uiCache = fopen("sdmc:/3ds/mgba/uicache.on", "r");
+		if (uiCache) {
+			gsUiRowCacheField = true;
+			fclose(uiCache);
+		}
+#endif
+		int autoSkip = 0;
+		mCoreConfigGetIntValue(&runner->config, "gsAutoFrameskip", &autoSkip);
+		gsAutoFrameskip = autoSkip == 1;
+	}
+	{
+		int slowAudio = 0;
+		mCoreConfigGetIntValue(&runner->config, "gsSlowAudio", &slowAudio);
+		gsSlowAudio = slowAudio >= 0 && slowAudio <= 2 ? slowAudio : 0;
+		// (Back from a menu: the speed is measured afresh.)
+		gsAudioLastPost = 0;
+	}
+	gsFrameReq.split = false;
+	gsFrameReq.gameRam = NULL;
+	gsFrameReq.layout = 0;
 	if (mCoreConfigGetUIntValue(&runner->config, "camera", &mode)) {
 		switch (mode) {
 		case 0:
@@ -385,6 +1300,10 @@ static void _gameLoaded(struct mGUIRunner* runner) {
 		if (mode != camera.cam) {
 			camera.cam = mode;
 			if (camera.buffer) {
+				if (!camInitialized) {
+					camInit();
+					camInitialized = true;
+				}
 				_resetCamera(&camera);
 				CAMU_Activate(camera.cam);
 			}
@@ -402,7 +1321,10 @@ static void _gameLoaded(struct mGUIRunner* runner) {
 }
 
 static void _gameUnloaded(struct mGUIRunner* runner) {
-	osSetSpeedupEnable(false);
+	_gsSetSpeedup(false);
+	gsSpeedupRequested = false;
+	gsXferReveal = -1;
+	gsXferButton = false;
 	frameLimiter = true;
 
 	switch (runner->core->platform(runner->core)) {
@@ -429,8 +1351,10 @@ static void _gameUnloaded(struct mGUIRunner* runner) {
 	}
 }
 
-static u32 _setupTex(int out, bool faded) {
-	ctrActivateTexture(&outputTexture[out]);
+// Binds the texture and sets the color / combiner for the frame or, on mGBA's
+// menus (faded), their darkened backdrop.
+static u32 _setupTexFor(C3D_Tex* t, bool faded) {
+	ctrActivateTexture(t);
 	u32 color;
 	if (!faded) {
 		color = 0xFFFFFFFF;
@@ -469,6 +1393,10 @@ static u32 _setupTex(int out, bool faded) {
 	return color;
 }
 
+static u32 _setupTex(int out, bool faded) {
+	return _setupTexFor(&outputTexture[out], faded);
+}
+
 static void _drawTex(struct mCore* core, bool faded, bool both) {
 	unsigned screen_w, screen_h;
 	bool isWide = screenMode >= SM_PA_TOP && gfxIsWide();
@@ -486,7 +1414,7 @@ static void _drawTex(struct mCore* core, bool faded, bool both) {
 		screen_h = 240;
 		break;
 	case SM_PA_TOP:
-		C3D_FrameDrawOn(topScreen);
+		C3D_FrameDrawOn(gsCurrentEyeTarget ? gsCurrentEyeTarget : topScreen);
 		screen_w = isWide ? 800 : 400;
 		screen_h = 240;
 		break;
@@ -508,10 +1436,12 @@ static void _drawTex(struct mCore* core, bool faded, bool both) {
 
 	int w = corew;
 	int h = coreh;
+#ifdef M_CORE_GB
 	if (sgbCrop && w == 256 && h == 224) {
 		w = GB_VIDEO_HORIZONTAL_PIXELS;
 		h = GB_VIDEO_VERTICAL_PIXELS;
 	}
+#endif
 	int aspectw = w;
 	int aspecth = h;
 	int gcd = reduceFraction(&aspecth, &aspectw);
@@ -539,13 +1469,18 @@ static void _drawTex(struct mCore* core, bool faded, bool both) {
 	}
 	}
 
-	uint32_t color = _setupTex(activeOutputTexture, faded);
-	ctrAddRectEx(color, x, y, w, h, 0, 0, corew, coreh, 0);
-	if (both) {
-		color = _setupTex(activeOutputTexture ^ 1, faded);
-		ctrAddRectEx(color & 0x7FFFFFFF, x, y, w, h, 0, 0, corew, coreh, 0);
+	// The second stereo eye reuses the upscale pass the first eye just drew:
+	// upscaleBuffer is only sampled as a texture below, so re-rendering the
+	// identical 768x768 frame into it again is wasted GPU fill.
+	if (!(gsReuseUpscale && screenMode != SM_PA_TOP && screenMode != SM_PA_BOTTOM)) {
+		uint32_t color = _setupTex(activeOutputTexture, faded);
+		ctrAddRectEx(color, x, y, w, h, 0, 0, corew, coreh, 0);
+		if (both) {
+			color = _setupTex(activeOutputTexture ^ 1, faded);
+			ctrAddRectEx(color & 0x7FFFFFFF, x, y, w, h, 0, 0, corew, coreh, 0);
+		}
+		ctrFlushBatch();
 	}
-	ctrFlushBatch();
 
 	int innerw = corew;
 	int innerh = coreh;
@@ -556,7 +1491,7 @@ static void _drawTex(struct mCore* core, bool faded, bool both) {
 		C3D_FrameDrawOn(bottomScreen);
 		screen_w = 320;
 	} else {
-		C3D_FrameDrawOn(topScreen);
+		C3D_FrameDrawOn(gsCurrentEyeTarget ? gsCurrentEyeTarget : topScreen);
 		screen_w = isWide ? 800 : 400;
 	}
 	ctrSetViewportSize(screen_w, screen_h, true);
@@ -592,19 +1527,460 @@ static void _drawTex(struct mCore* core, bool faded, bool both) {
 	ctrFlushBatch();
 }
 
-static void _prepareForFrame(struct mGUIRunner* runner) {
-	UNUSED(runner);
-	activeOutputTexture ^= 1;
+// Visible sprites of the scene (priority 1-3: people, objects), from OAM.
+static int _sceneSprites(struct GBA* gba) {
+	const uint16_t* oam = gba->video.oam.raw;
+	int n = 0;
+	int k;
+	for (k = 0; k < 128; ++k) {
+		uint16_t a0 = oam[k * 4];
+		uint16_t a1 = oam[k * 4 + 1];
+		uint16_t a2 = oam[k * 4 + 2];
+		if ((a0 & 0x300) == 0x200 || (a0 >> 14) == 3 || !((a2 >> 10) & 3)) {
+			continue;
+		}
+		int x = a1 & 0x1FF;
+		int y = a0 & 0xFF;
+		n += (x < 240 || x >= 448) && (y < 160 || y >= 192);
+	}
+	return n;
 }
+
+// How many of the visible 8x8 cells in tile rows [ty0, ty1) BG0 covers
+// (non-zero tile), counting no further than `limit`.
+static int _bg0Covered(struct GBA* gba, int ty0, int ty1, int limit) {
+	const uint16_t* io = gba->memory.io;
+	const uint8_t* vram = (const uint8_t*) gba->video.vram;
+	uint32_t screenBase = ((io[4] >> 8) & 0x1F) * 0x800;
+	int hofs = io[8] & 0x1FF;
+	int vofs = io[9] & 0x1FF;
+	int covered = 0;
+	int tx, ty;
+	for (ty = ty0; ty < ty1 && covered <= limit; ++ty) {
+		for (tx = 0; tx < 30; ++tx) {
+			uint32_t a = screenBase + ((((ty * 8 + vofs) >> 3) & 31) * 32 + (((tx * 8 + hofs) >> 3) & 31)) * 2;
+			covered += ((vram[a] | (vram[a + 1] << 8)) & 0x3FF) != 0;
+		}
+	}
+	return covered;
+}
+
+// The title screen is one picture on BG2 (sky, mountain and logo alike), so
+// its logo stayed flat in 3D. Recognized by its screen entries
+// (gs-title.h), the logo's pixels move from the frame to the sprite layer,
+// which floats, and the frame gets the picture next to each run (the
+// nearer end on the same line) behind them: the eyes see a little of it at
+// the logo's sides.
+// La Edad Perdida's title is built the same way: its own hash and spans.
+static const uint8_t (*gsTitleSpansNow)[3] = gsTitleSpans;
+static int gsTitleSpanCount = GS_TITLE_SPANS;
+
+static bool _gsTitleScreen(struct GBA* gba) {
+	const uint16_t* io = gba->memory.io;
+	if ((io[0] & 0x0407) != 0x0400 || io[6] != 0x0681 || (io[0x18 >> 1] & 0x1FF) || (io[0x1A >> 1] & 0x1FF)) {
+		return false;
+	}
+	const uint16_t* map = (const uint16_t*) ((const uint8_t*) gba->video.vram + 0x3000);
+	uint32_t h = 2166136261u;
+	int i;
+	for (i = 0; i < 32 * 20; ++i) {
+		h = (h ^ map[i]) * 16777619u;
+	}
+	if (h == GS_TITLE_MAP_HASH) {
+		gsTitleSpansNow = gsTitleSpans;
+		gsTitleSpanCount = GS_TITLE_SPANS;
+		return true;
+	}
+	if (h == GS2_TITLE_MAP_HASH) {
+		// Its name entry keeps the title picture on BG2 behind the keyboard's
+		// windows (BG0, empty on the title itself): the logo's area cut the
+		// keyboard up there.
+		const uint16_t* bg0 = (const uint16_t*) ((const uint8_t*) gba->video.vram + ((io[4] >> 8) & 0x1F) * 0x800);
+		for (i = 0; i < 32 * 20; ++i) {
+			if (bg0[i] & 0x3FF) {
+				return false;
+			}
+		}
+		gsTitleSpansNow = gs2TitleSpans;
+		gsTitleSpanCount = GS2_TITLE_SPANS;
+		return true;
+	}
+	return false;
+}
+
+// Works on copies of the frame and the sprite layer (the renderer's slots
+// keep unchanged rows from frame to frame, so edits there would stick: the
+// logo stayed as it was in the title's white flash).
+static mColor* gsTitleFrame = NULL;
+static uint16_t* gsTitleSprites = NULL;
+
+static bool _gsTitleCopy(mColor** frame, uint16_t** spriteRows) {
+	if (!gsTitleFrame) {
+		gsTitleFrame = linearMemAlign(GBA_OUTPUT_STRIDE * GBA_VIDEO_VERTICAL_PIXELS * sizeof(mColor), 0x80);
+		gsTitleSprites = linearMemAlign(256 * GBA_VIDEO_VERTICAL_PIXELS * sizeof(uint16_t), 0x80);
+		if (!gsTitleFrame || !gsTitleSprites) {
+			return false;
+		}
+	}
+	memcpy(gsTitleFrame, *frame, GBA_OUTPUT_STRIDE * GBA_VIDEO_VERTICAL_PIXELS * sizeof(mColor));
+	memcpy(gsTitleSprites, *spriteRows, 256 * GBA_VIDEO_VERTICAL_PIXELS * sizeof(uint16_t));
+	*frame = gsTitleFrame;
+	*spriteRows = gsTitleSprites;
+	return true;
+}
+
+// Our mark on the titles: the "TM" (GS1: under the medallion's right side,
+// x 209-228, y 114-124; La Edad Perdida: right of "SUN", x 214-233, y 41-51,
+// both in the BG2 picture) becomes "3D" in the same style, white
+// letters with a dark outline. Its two colours are the TM's own brightest and
+// darkest pixels, so it follows the title's fades. The TM's box is first
+// filled from the sky at its left and right ends, row by row; with the
+// sprites split the letters go to the sprite layer and float with the logo.
+#define GS_MARK_W 19
+#define GS_MARK_H 11
+static const char* const gsMark3D[GS_MARK_H] = {
+	"                   ",
+	" #######   ######  ",
+	" #######   ####### ",
+	"      ##   ##   ## ",
+	"      ##   ##   ## ",
+	"  ######   ##   ## ",
+	"      ##   ##   ## ",
+	"      ##   ##   ## ",
+	" #######   ####### ",
+	" #######   ######  ",
+	"                   ",
+};
+
+static inline int _gsLuma565(mColor c) {
+	return ((c >> 11) & 0x1F) * 2 + ((c >> 5) & 0x3F) * 2 + (c & 0x1F);
+}
+
+static inline mColor _gsMix565(mColor a, mColor b, int t, int n) {
+	int r = (((a >> 11) & 0x1F) * (n - t) + ((b >> 11) & 0x1F) * t) / n;
+	int g = (((a >> 5) & 0x3F) * (n - t) + ((b >> 5) & 0x3F) * t) / n;
+	int bl = ((a & 0x1F) * (n - t) + (b & 0x1F) * t) / n;
+	return (mColor) ((r << 11) | (g << 5) | bl);
+}
+
+static void _gsTitleMark(mColor* frame, uint16_t* spriteRows, bool split, int mx, int my) {
+	// The box erased, with a pixel of margin all round.
+	const int x0 = mx - 2, x1 = mx + 21, y0 = my - 2, y1 = my + GS_MARK_H + 1;
+	mColor white = 0, dark = 0;
+	int lw = -1, ld = 1 << 20;
+	int x, y;
+	for (y = my; y < my + GS_MARK_H; ++y) {
+		for (x = mx; x < mx + 20; ++x) {
+			mColor c = frame[y * GBA_OUTPUT_STRIDE + x];
+			int l = _gsLuma565(c);
+			if (l > lw) {
+				lw = l;
+				white = c;
+			}
+			if (l < ld) {
+				ld = l;
+				dark = c;
+			}
+		}
+	}
+	for (y = y0; y <= y1; ++y) {
+		mColor* row = &frame[y * GBA_OUTPUT_STRIDE];
+		mColor left = row[x0 - 1], right = row[x1 + 1];
+		for (x = x0; x <= x1; ++x) {
+			row[x] = _gsMix565(left, right, x - x0 + 1, x1 - x0 + 2);
+		}
+	}
+	// Letters, then their outline (the 8 neighbours of a letter pixel).
+	for (y = 0; y < GS_MARK_H; ++y) {
+		for (x = 0; x < GS_MARK_W; ++x) {
+			bool on = gsMark3D[y][x] == '#';
+			bool edge = false;
+			if (!on) {
+				int dy, dx;
+				for (dy = -1; dy <= 1 && !edge; ++dy) {
+					for (dx = -1; dx <= 1; ++dx) {
+						int yy = y + dy, xx = x + dx;
+						if (yy >= 0 && yy < GS_MARK_H && xx >= 0 && xx < GS_MARK_W && gsMark3D[yy][xx] == '#') {
+							edge = true;
+							break;
+						}
+					}
+				}
+			}
+			if (!on && !edge) {
+				continue;
+			}
+			mColor c = on ? white : dark;
+			int fx = mx + x, fy = my + y;
+			if (split) {
+				spriteRows[fy * 256 + fx] = (uint16_t) ((c & 0xF800) | (c & 0x07C0) | ((c & 0x1F) << 1) | 1);
+			} else {
+				frame[fy * GBA_OUTPUT_STRIDE + fx] = c;
+			}
+		}
+	}
+}
+
+static bool _gsTitleLift(mColor* frame, uint16_t* spriteRows) {
+	mColor* gsTitleFrame = frame;
+	uint16_t* gsTitleSprites = spriteRows;
+	int k;
+	for (k = 0; k < gsTitleSpanCount; ++k) {
+		int y = gsTitleSpansNow[k][0];
+		int x0 = gsTitleSpansNow[k][1];
+		int x1 = gsTitleSpansNow[k][2];
+		mColor* row = &gsTitleFrame[y * GBA_OUTPUT_STRIDE];
+		uint16_t* sprites = &gsTitleSprites[y * 256];
+		mColor left = x0 > 0 ? row[x0 - 1] : row[x1 < 240 ? x1 : 0];
+		mColor right = x1 < 240 ? row[x1] : left;
+		int x;
+		for (x = x0; x < x1; ++x) {
+			if (!(sprites[x] & 1)) {
+				uint16_t c = row[x];
+				sprites[x] = (uint16_t) ((c & 0xF800) | (c & 0x07C0) | ((c & 0x1F) << 1) | 1);
+			}
+			row[x] = x - x0 < x1 - x ? left : right;
+		}
+	}
+	return true;
+}
+
+static void _prepareForFrame(struct mGUIRunner* runner) {
+	_gsLeaderUpdate(runner);
+	_gsXferUpdate(runner);
+	gsTopFrozen = false;
+	activeOutputTexture ^= 1;
+	if (gsUiGame.on && (gsUiFieldStyle || gsUiBattleStyle)) {
+		// Windows to the bottom screen. Outside battle: not on the map screen
+		// (R: mode 0, BG0 + BG1 only, BG1CNT 0x0682); menus (0x02030172 set)
+		// with field style 2 or 3, dialogs with 1 or 2. In battle (mode 1)
+		// only some lines:
+		// the HUD (y < 32) and the bottom panel (y >= 119: commands,
+		// portrait, messages), the latter only in the command phase
+		// (0x02030003 == 2; 1 while actions and their messages play) unless
+		// battle style 2; the target cursor and names in between stay up.
+		struct GBA* gba = runner->core->board;
+		const uint8_t* ew = (const uint8_t*) gba->memory.wram;
+		const uint16_t* io = gba->memory.io;
+		int mode = io[0] & 7;
+		bool mapScreen = mode == 0 && (io[0] & 0xF00) == 0x300 && io[5] == gsUiGame.mapCnt;
+		bool menu = ew[gsUiGame.menu];
+		uint8_t layout = 0;
+		if (mode == 1) {
+			bool commands = gsUiGame.phase && ew[gsUiGame.phase] == 2;
+			layout = 1 + (gsUiBattleStyle == 2 || commands);
+			// A command page with windows across the middle too (the
+			// Psynergy / Djinn / item lists and their description) goes
+			// down whole: more than a target's name there (~6 cells of the
+			// 330 between the HUD and the panel).
+			if (commands && _bg0Covered(gba, 4, 15, 60) > 60) {
+				layout = 3;
+			}
+		}
+		gsFrameReq.layout = layout;
+		gsFrameReq.battleAll = gsUiBattleStyle == 2;
+		gsFrameReq.withBg1 = mode == 1;
+		// Outside battle the renderer splits only while one of the game's
+		// windows is up, and moves only the sprites over one: a Psynergy
+		// cast on the map (Move's hand, its effect on BG0) uses the same
+		// priority-0 sprites and BG0 and must stay on top.
+		gsFrameReq.needWindow = mode != 1;
+		gsFrameReq.objsByWindow = mode != 1 && !menu;
+		// The menu flag is read again at the frame's line 0 (gsFrameLatchEncode).
+		gsFrameReq.gameRam = ew;
+		gsFrameReq.menuOff = gsUiGame.menu;
+		gsFrameReq.phaseOff = gsUiGame.phase;
+		gsFrameReq.mapIdOff = gsUiGame.mapId;
+		gsFrameReq.fieldMode = gsUiFieldStyle;
+		gsFrameReq.mapScreen = mapScreen;
+		if (mode == 1) {
+			gsFrameReq.split = gsUiBattleStyle != 0;
+		} else {
+			gsFrameReq.split = gsUiFieldStyle && !mapScreen && (menu ? gsUiFieldStyle >= 2 : gsUiFieldStyle <= 2);
+		}
+		// The first frame out after the menu opened that was rendered with
+		// the UI split (so nothing of the menu on it; the people still
+		// shown: the game hides them only on its full-screen pages): the
+		// latest finished one.
+		if (!menu) {
+			gsMenuSnapTaken = false;
+		}
+		const struct GsDisplaySlot* last = &gsDisplay[gsFramesRendered & 1];
+		if (mode != 1 && gsUiFieldStyle >= 2 && menu && last->frame && last->uiSplitFrame && !gsMenuSnapTaken) {
+			gsMenuSnapTaken = true;
+			if (!gsMenuSnap) {
+				gsMenuSnap = linearMemAlign(GBA_OUTPUT_STRIDE * GBA_VIDEO_VERTICAL_PIXELS * sizeof(mColor), 0x80);
+				gsMenuSpriteSnap = linearMemAlign(256 * 160 * sizeof(uint16_t), 0x80);
+			}
+			if (gsMenuSnap && gsMenuSpriteSnap) {
+				memcpy(gsMenuSnap, last->frame, GBA_OUTPUT_STRIDE * GBA_VIDEO_VERTICAL_PIXELS * sizeof(mColor));
+				memcpy(gsMenuSpriteSnap, last->spriteRows, 256 * 160 * sizeof(uint16_t));
+				int yy;
+				gsMenuSnapSprite = false;
+				for (yy = 0; yy < 160 && !gsMenuSnapSprite; ++yy) {
+					gsMenuSnapSprite = last->spriteRowUsed[yy];
+				}
+				gsMenuSnapScene = _sceneSprites(gba);
+			}
+		}
+		gsMenuSnapLive = gsFrameReq.split && menu && gsMenuSnapTaken && gsMenuSnap && gsMenuSpriteSnap;
+	}
+	if (gsDialogHideStyle | gsDialogBlendStyle) {
+		// Not over menus (0x02030172 is 1 while the field menu or one of its
+		// screens is up) nor in battle (mode 1): those windows stay as is.
+		struct GBA* gba = runner->core->board;
+		const uint8_t* ew = (const uint8_t*) gba->memory.wram;
+		// Nor before the game proper (map ID under 2): La Edad Perdida's name
+		// entry isn't flagged as a menu, and its keyboard is a window.
+		bool inGame = (ew[gsUiGame.mapId] | (ew[gsUiGame.mapId + 1] << 8)) >= 2;
+		bool skip = ew[gsUiGame.menu] || (gba->memory.io[0] & 7) == 1 || !inGame;
+		gsFrameReq.dialogHide = skip ? 0 : gsDialogHideStyle;
+		gsFrameReq.dialogBlend = skip ? 0 : gsDialogBlendStyle;
+	}
+}
+
+static void _drawSpriteLayer(struct mCore* core, int eyeOffset, bool faded) {
+	bool isWide = screenMode >= SM_PA_TOP && gfxIsWide();
+	unsigned screen_w = isWide ? 800 : 400;
+	unsigned screen_h = 240;
+	int wide = isWide ? 2 : 1;
+
+	unsigned corew, coreh;
+	core->currentVideoSize(core, &corew, &coreh);
+
+	// Must match _drawTex's own sizing exactly for whichever top screen mode
+	// is active, since that's where the base (terrain) frame actually lands.
+	int w, h;
+	if (screenMode == SM_PA_TOP) {
+		w = corew * wide;
+		h = coreh;
+	} else {
+		// Mirrors _drawTex's AF/SF path (step 2): the base frame is shown via
+		// an aspect-fit or stretch-fill blit instead of a direct 1:1 draw.
+		int innerw = corew * wide;
+		int innerh = coreh;
+		int aspectw = corew;
+		int aspecth = coreh;
+		int gcd = reduceFraction(&aspecth, &aspectw);
+		if (screenMode == SM_AF_TOP) {
+			float afw = screen_w / (float) aspectw;
+			float afh = screen_h / (float) aspecth;
+			if (afw * aspecth > screen_h) {
+				w = innerw * afh / gcd;
+				h = innerh * afh / gcd;
+			} else {
+				h = innerh * afw / gcd;
+				w = innerw * afw / gcd;
+			}
+		} else { // SM_SF_TOP
+			w = screen_w;
+			h = screen_h;
+		}
+	}
+	int x = (screen_w - w) / 2;
+	int y = (screen_h - h) / 2;
+
+	// w,h,x,y describe where the FULL corew x coreh base frame lands on
+	// screen. Our sprite texture only holds the true 240-wide GBA content (no
+	// wideView margin), so scale its on-screen size down proportionally.
+	int destW = (int) ((int64_t) w * GBA_VIDEO_HORIZONTAL_PIXELS / (int) corew);
+	int destH = h;
+	int destX = x + eyeOffset;
+	int destY = y;
+
+	C3D_FrameDrawOn(gsCurrentEyeTarget ? gsCurrentEyeTarget : topScreen);
+	ctrSetViewportSize(screen_w, screen_h, true);
+	// Darkened like the frame under mGBA's menus (it was drawn at full
+	// brightness there: the title logo showed white).
+	u32 color = _setupTexFor(&spriteTexture, faded);
+	ctrAddRectEx(color, destX, destY, destW, destH, 0, 0, GBA_VIDEO_HORIZONTAL_PIXELS, GBA_VIDEO_VERTICAL_PIXELS, 0);
+	ctrFlushBatch();
+}
+
+// ATTEMPTED (reverted): resolution reduction for stereo-3D rendering via
+// render-to-upscaleBuffer-then-sample-as-texture, in the same frame. First
+// real test (Azahar, 3D on) showed half the screen rendering black --
+// almost certainly a PICA200 texture-cache coherency issue (the GPU's
+// separate render-target and texture caches not synchronizing within one
+// frame without an explicit step this attempt didn't include). This is a
+// FOURTH data point for the same lesson already written above the per-eye
+// draws below: render-to-texture tricks in this exact spot have now failed
+// three different ways on top of the two documented real-hardware crashes
+// (VRAM-copy corruption, VRAM-fit-but-crash-at-boot, and now this same-frame
+// texture-cache bug) -- not worth another attempt without a much deeper
+// citro3d-specific investigation into proper cross-frame-command
+// synchronization, which is out of scope here. Reverted; the direct-draw
+// _drawTex path below is unchanged and known-good.
 
 static void _drawFrame(struct mGUIRunner* runner, bool faded) {
 	UNUSED(runner);
 	C3D_Tex* tex = &outputTexture[activeOutputTexture];
 
-	GSPGPU_FlushDataCache(outputBuffer, 256 * GBA_VIDEO_VERTICAL_PIXELS * 2);
-	C3D_SyncDisplayTransfer(
-			(u32*) outputBuffer, GX_BUFFER_DIM(256, GBA_VIDEO_VERTICAL_PIXELS),
-			tex->data, GX_BUFFER_DIM(256, 256),
+	// SM_PA_TOP, SM_AF_TOP, SM_SF_TOP all share enum values >= SM_PA_TOP.
+	// Also skip all the stereo work when the physical 3D slider is all the
+	// way down: previously we always rendered both eyes regardless of the
+	// slider, paying the full stereo cost even with 3D visually off.
+	// Use a small deadzone instead of a strict >0 check: the slider rarely
+	// reports an exact 0.0f at its physical minimum.
+	bool stereoActive = screenMode >= SM_PA_TOP && gsStereoEnabled && osGet3DSliderState() > 0.01f;
+#if defined(GS_DIAGNOSTICS) || defined(GS_PERF_LOG)
+	gsLastSlider3D = stereoActive ? osGet3DSliderState() : 0.0f;
+#endif
+	// With threaded video the render thread runs a frame behind: the latest
+	// finished frame goes up, and only the one before the frame just run
+	// is waited for (that one is still being drawn).
+	extern volatile uint32_t gsFramesEmitted;
+	extern void gsVideoWaitRendered(uint32_t target);
+	gsVideoWaitRendered(gsFramesEmitted - 1);
+	const struct GsDisplaySlot* shown = &gsDisplay[gsFramesRendered & 1];
+	// The sprite layer belongs on screen exactly when the frame shown had its
+	// sprites split out (the renderer notes it per frame): right after turning
+	// 3D on the base frame still holds them (and the sprite layer is stale
+	// from the last time 3D was on -- drawing it showed old sprites "stuck"
+	// for a moment), and right after turning it off they're missing from the
+	// base and must be drawn once more, flat.
+	bool spritesSplit = shown->frame ? shown->strip : gsStripBaseSprites;
+	gsStripBaseSprites = stereoActive;
+	gsFrameReq.strip = stereoActive;
+
+	// Kick off the main frame transfer asynchronously (no wait yet) so the GSP
+	// can be moving it to VRAM while the CPU does the work below in parallel,
+	// instead of fully stalling on it right away.
+	// While a menu page is up the picture taken when the menu opened goes up
+	// instead, sprite layer included. Decided here, on the frame just run:
+	// its windows cover over half the screen (the main bar ~25%, pages
+	// 100%), or the game already hid scene sprites for a page (a frame or
+	// two before its windows are in). Hiding them for a page takes the
+	// people away, under half of the snapshot's count; animated scene
+	// sprites (Altin mine's water splashes) come and go by one or two, and
+	// counting those alternated the snapshot and the live frame (the top
+	// screen shook when they differed).
+	gsTopFrozen = false;
+	if (gsMenuSnapLive) {
+		struct GBA* gba = runner->core->board;
+		gsTopFrozen = _bg0Covered(gba, 0, 20, 300) > 300 || _sceneSprites(gba) * 2 < gsMenuSnapScene;
+	}
+	bool frozen = gsTopFrozen;
+	mColor* frame = frozen ? gsMenuSnap : shown->frame ? shown->frame : outputBuffer;
+	uint16_t* spriteRows = frozen ? gsMenuSpriteSnap : shown->frame ? shown->spriteRows : spriteTexBuffer;
+	const bool* spriteRowUsed = shown->frame ? shown->spriteRowUsed : gsSpriteRowUsed;
+	bool titleLifted = false;
+	if (gsUiGame.on && !frozen && _gsTitleScreen(runner->core->board) && _gsTitleCopy(&frame, &spriteRows)) {
+		// Both titles: our "3D" over the TM (3D on or off), before the logo
+		// lift so its letters float too.
+		if (gsTitleSpansNow == gsTitleSpans) {
+			_gsTitleMark(frame, spriteRows, spritesSplit, 209, 114);
+		} else {
+			_gsTitleMark(frame, spriteRows, spritesSplit, 214, 41);
+		}
+		if (spritesSplit) {
+			titleLifted = _gsTitleLift(frame, spriteRows);
+		}
+	}
+	_gsFlushForDevice(frame, GBA_OUTPUT_STRIDE * GBA_VIDEO_VERTICAL_PIXELS * 2);
+	GX_DisplayTransfer(
+			(u32*) frame, GX_BUFFER_DIM(GBA_OUTPUT_STRIDE, GBA_VIDEO_VERTICAL_PIXELS),
+			tex->data, GX_BUFFER_DIM(GBA_OUTPUT_STRIDE, 256),
 			GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGB565) |
 				GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB565) |
 				GX_TRANSFER_OUT_TILED(1) | GX_TRANSFER_FLIP_VERT(1));
@@ -613,7 +1989,190 @@ static void _drawFrame(struct mGUIRunner* runner, bool faded) {
 		mAudioBufferClear(runner->core->getAudioBuffer(runner->core));
 	}
 
-	_drawTex(runner->core, faded, interframeBlending);
+	// The renderer already wrote the sprite layer in the texture's upload
+	// format (gsSpriteTexRows = spriteTexBuffer), so all that's left is
+	// whether there's anything to float. (This used to be a 38400-pixel
+	// conversion pass on a low-priority core-2 thread; waiting for it was
+	// ~2.5 ms of the ~3 ms stereo cost on New3DS.)
+	bool anySprite = false;
+#ifdef GS_DIAGNOSTICS
+	gsSpriteConvMs = 0;
+	gsStereoMs = 0;
+	u64 _stT0 = 0;
+#endif
+	if (spritesSplit) {
+#ifdef GS_DIAGNOSTICS
+		_stT0 = svcGetSystemTick();
+#endif
+		int yy;
+		for (yy = 0; yy < 160 && !anySprite; ++yy) {
+			anySprite = spriteRowUsed[yy];
+		}
+		if (frozen) {
+			anySprite = gsMenuSnapSprite;
+		}
+		anySprite |= titleLifted;
+	}
+
+#ifdef GS_PERF_LOG
+	// With sdmc:/3ds/mgba/stereodump.on: every 120th frame, up to 60, the base
+	// frame (RGB565, GBA_OUTPUT_STRIDE wide), the sprite
+	// layer (RGBA5551, 256 wide), OAM, I/O 0x60 and palette to
+	// stereo_<n>.bin, to see what goes where.
+	{
+		// Checked once: looking a missing file up in the big diagnostics
+		// folder took ~38ms on the console, a slow frame every 2s.
+		static int dumpFrames, dumps;
+		static bool dumpOn, dumpChecked;
+		if (!dumpChecked) {
+			dumpChecked = true;
+			FILE* on = fopen("sdmc:/3ds/mgba/stereodump.on", "r");
+			dumpOn = on != NULL;
+			if (on) {
+				fclose(on);
+			}
+		}
+		if (dumpOn && dumps < 60 && ++dumpFrames >= 120) {
+			dumpFrames = 0;
+			char name[64];
+			snprintf(name, sizeof(name), "sdmc:/3ds/mgba/stereo_%02d.bin", dumps++);
+			FILE* f = fopen(name, "wb");
+			if (f) {
+				struct GBA* gba = runner->core->board;
+				uint32_t stride = GBA_OUTPUT_STRIDE;
+				fwrite(&stride, 4, 1, f);
+				fwrite(frame, sizeof(mColor), GBA_OUTPUT_STRIDE * GBA_VIDEO_VERTICAL_PIXELS, f);
+				fwrite(spriteRows, 2, 256 * 160, f);
+				fwrite(gba->video.oam.raw, 1, 0x400, f);
+				fwrite(gba->memory.io, 1, 0x60, f);
+				fwrite(gba->video.palette, 1, 0x400, f);
+				fclose(f);
+			}
+		}
+	}
+#endif
+
+	// Now wait for the main frame transfer kicked off above to finish, since
+	// the draws below need it.
+	gspWaitForPPF();
+
+#if defined(GS_DIAGNOSTICS) || defined(GS_PERF_LOG)
+	gsStereoConvWaitMs = 0;
+	gsStereoUploadMs = 0;
+	gsStereoEyesMs = 0;
+	u64 _gsT = svcGetSystemTick();
+#endif
+	if (spritesSplit) {
+		// Skip the texture upload and the extra per-eye draws entirely when
+		// there's nothing to float (menus, cutscenes with no OBJs, etc).
+		if (anySprite) {
+		_gsFlushForDevice(spriteRows, 256 * 160 * 2);
+		C3D_SyncDisplayTransfer(
+				(u32*) spriteRows, GX_BUFFER_DIM(256, 160),
+				spriteTexture.data, GX_BUFFER_DIM(256, 256),
+				GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGB5A1) |
+					GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB5A1) |
+					GX_TRANSFER_OUT_TILED(1) | GX_TRANSFER_FLIP_VERT(1));
+		}
+#if defined(GS_DIAGNOSTICS) || defined(GS_PERF_LOG)
+		gsStereoUploadMs = (float) ((svcGetSystemTick() - _gsT) / CPU_TICKS_PER_MSEC);
+		_gsT = svcGetSystemTick();
+#endif
+	}
+
+	if (stereoActive) {
+		// Pop-out effect: left eye sees the sprite shifted right, right eye sees
+		// it shifted left (crossed disparity), so the viewer's eyes converge in
+		// front of the screen plane and the sprite appears to float above the terrain.
+		//
+		// NOTE: three attempts at skipping the redundant second background
+		// draw (it's pixel-identical for both eyes) all failed and were
+		// reverted -- a raw GX_TextureCopy VRAM-to-VRAM copy (corrupted the
+		// right eye twice, with no local docs for that API), and a render-
+		// to-texture-then-blit version that measured real free VRAM on
+		// Azahar and fit comfortably, but still crashed outright on real
+		// hardware at boot. Azahar's VRAM accounting evidently doesn't match
+		// the real console closely enough to trust for this. Back to the
+		// simple, known-correct two-draw version; see STATUS.md before
+		// trying this again.
+		// Physical 3D slider scales the pop-out depth: whole pixels only, since a
+		// fractional offset would just blur the sprites through texture filtering.
+		int eyeOffset = (int) (osGet3DSliderState() * GS_STEREO_MAX_OFFSET + 0.5f);
+		if (eyeOffset < 1) {
+			eyeOffset = 1;
+		}
+		gsCurrentEyeTarget = topScreen;
+		_drawTex(runner->core, faded, interframeBlending);
+		if (anySprite) {
+			_drawSpriteLayer(runner->core, eyeOffset, faded);
+		}
+		gsCurrentEyeTarget = topScreenRight;
+#ifndef GS_NO_UPSCALE_REUSE
+		gsReuseUpscale = true;
+#endif
+		_drawTex(runner->core, faded, interframeBlending);
+		gsReuseUpscale = false;
+		if (anySprite) {
+			_drawSpriteLayer(runner->core, -eyeOffset, faded);
+		}
+		gsCurrentEyeTarget = NULL;
+#ifdef GS_DIAGNOSTICS
+		gsStereoMs = (float) ((svcGetSystemTick() - _stT0) / CPU_TICKS_PER_MSEC);
+#endif
+#if defined(GS_DIAGNOSTICS) || defined(GS_PERF_LOG)
+		gsStereoEyesMs = (float) ((svcGetSystemTick() - _gsT) / CPU_TICKS_PER_MSEC);
+#endif
+	} else {
+		_drawTex(runner->core, faded, interframeBlending);
+		// 3D was just turned off: this frame's sprites are still split out of
+		// the base, so put them back flat for this one frame.
+		if (spritesSplit && anySprite) {
+			_drawSpriteLayer(runner->core, 0, faded);
+		}
+		// Keep the right eye showing the same (flat) picture while 3D is off:
+		// otherwise it's left cleared to black, and the frame the slider goes
+		// up the screen flashes black on that side before the first stereo
+		// frame arrives. It's only the final blit (the upscale pass is reused)
+		// and the right buffer is transferred every frame anyway.
+		if (screenMode >= SM_PA_TOP && gsStereoEnabled) {
+			gsCurrentEyeTarget = topScreenRight;
+#ifndef GS_NO_UPSCALE_REUSE
+			gsReuseUpscale = true;
+#endif
+			_drawTex(runner->core, faded, interframeBlending);
+			gsReuseUpscale = false;
+			if (spritesSplit && anySprite) {
+				_drawSpriteLayer(runner->core, 0, faded);
+			}
+			gsCurrentEyeTarget = NULL;
+		}
+#if defined(GS_DIAGNOSTICS) || defined(GS_PERF_LOG)
+		gsStereoEyesMs = (float) ((svcGetSystemTick() - _gsT) / CPU_TICKS_PER_MSEC);
+#endif
+	}
+
+	// The bottom screen is free while the game is on the top one (but not
+	// behind mGBA's own menus: `faded` frames are their backdrop).
+	if (screenMode >= SM_PA_TOP && gsMinimapEnabled && !faded) {
+		gsMinimapDraw(runner->core, bottomScreen);
+	}
+	// Golden Sun's windows moved off the top screen (gsUiSplit), over the map.
+	if (screenMode >= SM_PA_TOP && !faded) {
+		gsUiDraw(bottomScreen);
+	}
+	// GS1's title menu: the button that shows Send (see gsXferButton).
+	if (gsXferButton && gsXferRole == GS_XFER_SEND && !faded) {
+		C3D_FrameDrawOn(bottomScreen);
+		ctrSetViewportSize(320, 240, true);
+		const char* lines[] = { "Toca aqui para transferir", "a Golden Sun 2 (Enviar)" };
+		int i;
+		for (i = 0; i < 2; ++i) {
+			int y = GS_XFER_BUTTON_Y + 22 + i * 24;
+			GUIFontPrint(runner->params.font, 161, y + 1, GUI_ALIGN_HCENTER, 0xFF000000, lines[i]);
+			GUIFontPrint(runner->params.font, 160, y, GUI_ALIGN_HCENTER, 0xFFFFFFFF, lines[i]);
+		}
+		ctrFlushBatch();
+	}
 }
 
 static void _drawScreenshot(struct mGUIRunner* runner, const mColor* pixels, unsigned width, unsigned height, bool faded) {
@@ -712,6 +2271,11 @@ static void _startRequestImage(struct mImageSource* source, unsigned w, unsigned
 	UNUSED(colorFormats);
 	struct m3DSImageSource* imageSource = (struct m3DSImageSource*) source;
 
+	if (!camInitialized) {
+		camInit();
+		camInitialized = true;
+	}
+
 	_resetCamera(imageSource);
 
 	CAMU_SetTrimming(PORT_CAM1, true);
@@ -777,24 +2341,364 @@ static void _requestImage(struct mImageSource* source, const void** buffer, size
 	CAMU_SetReceiving(&imageSource->handles[0], imageSource->buffer, PORT_CAM1, imageSource->bufferSize, imageSource->transferSize);
 }
 
+#if defined(GS_DIAGNOSTICS) || defined(GS_PERF_LOG)
+// Per-frame audio health, read and reset by gsHistoryPush (gui-runner.c).
+// An underrun means the DSP had nothing left to play (audible gap); a drop
+// means every buffer was still busy so this chunk of audio was thrown away.
+int gsAudioUnderrunCount = 0;
+int gsAudioDropCount = 0;
+int gsAudioMinQueued = -1;
+// Last dynamic-rate-control adjustment applied, in basis points (100 = 1%).
+int gsAudioRateAdjustBp = 0;
+
+// Times a fixed busy loop with the New3DS speedup (804MHz + L2) off and
+// then on. osSetSpeedupEnable fails silently if ptm:sysm isn't available,
+// so a ratio near 1 means the core never actually ran at 804MHz.
+static u64 _gsTimeBusyLoop(void) {
+	u32 n = 4000000;
+	u64 t0 = svcGetSystemTick();
+	__asm__ volatile("1: subs %0, %0, #1\n\tbne 1b" : "+r"(n) : : "cc");
+	return svcGetSystemTick() - t0;
+}
+
+void gsMeasureSpeedup(float* msSlow, float* msFast) {
+	bool wasOn = gsSpeedupRequested;
+	_gsSetSpeedup(false);
+	*msSlow = (float) (_gsTimeBusyLoop() / CPU_TICKS_PER_MSEC);
+	_gsSetSpeedup(true);
+	*msFast = (float) (_gsTimeBusyLoop() / CPU_TICKS_PER_MSEC);
+	_gsSetSpeedup(wasOn);
+}
+#endif
+
+static float gsAudioBaseRate = 0;
+
+static void _setAudioBaseRate(unsigned sampleRate) {
+	gsAudioBaseRate = sampleRate * fpsRatio;
+	ndspChnSetRate(0, gsAudioBaseRate);
+}
+
+static bool _isDspBufferBusy(int id) {
+	return dspBuffer[id].status == NDSP_WBUF_QUEUED || dspBuffer[id].status == NDSP_WBUF_PLAYING;
+}
+
+// Picks the next free DSP buffer (advancing bufferId) and resets it, or
+// returns NULL if all of them are still queued/playing.
+static ndspWaveBuf* _claimDspBuffer(void) {
+	int startId = bufferId;
+	while (_isDspBufferBusy(bufferId)) {
+		bufferId = (bufferId + 1) & (DSP_BUFFERS - 1);
+		if (bufferId == startId) {
+			return NULL;
+		}
+	}
+	ndspWaveBuf* wb = &dspBuffer[bufferId];
+	void* tmpBuf = wb->data_pcm16;
+	memset(wb, 0, sizeof(*wb));
+	wb->data_pcm16 = tmpBuf;
+	wb->nsamples = AUDIO_SAMPLES;
+	return wb;
+}
+
+// Slow audio (Configure > Slow audio): what the DSP plays while the emulation
+// runs below full speed and makes less than a second of audio per second
+// (the Old 3DS runs Golden Sun at ~45%).
+//  0 Gaps: the plain rate; when the queue runs dry, a silence cushion.
+//  1 Slowed: the playback rate follows the emulation's speed (lower pitch).
+//  2 Stretched: the plain rate, the audio stretched in time keeping its pitch
+//    (WSOLA: overlapping grains, each spliced where it best continues the
+//    previous one).
+// Modes 1 and 2 only act below ~90% speed; above, they play as mode 0.
+// (gsSlowAudio and gsAudioLastPost are declared at the top.)
+// Emulation speed: audio made per second / the DSP's plain rate, smoothed.
+static float gsAudioSpeed = 1.0f;
+static bool gsSlowActive = false;
+
+static void _gsAudioMeasureSpeed(void) {
+	u64 now = svcGetSystemTick();
+	if (gsAudioLastPost && gsAudioBaseRate > 0) {
+		float dt = (float) (now - gsAudioLastPost) / (CPU_TICKS_PER_MSEC * 1000.0f);
+		// (Longer gaps: a menu or a load, not the emulation's pace.)
+		if (dt > 0 && dt < 0.25f) {
+			float speed = AUDIO_SAMPLES / dt / gsAudioBaseRate;
+			if (speed > 1.5f) {
+				speed = 1.5f;
+			}
+			gsAudioSpeed += 0.05f * (speed - gsAudioSpeed);
+		}
+	}
+	gsAudioLastPost = now;
+	// Hysteresis, so a game near full speed doesn't keep switching.
+	if (gsSlowActive && gsAudioSpeed > 0.97f) {
+		gsSlowActive = false;
+	} else if (!gsSlowActive && gsAudioSpeed < 0.9f) {
+		gsSlowActive = true;
+	}
+}
+
+// Time stretch (mode 2). Positions are absolute frame counts (stereo pairs).
+#define GS_TS_RING 8192
+#define GS_TS_GRAIN 1024
+#define GS_TS_OVERLAP 256
+#define GS_TS_HOP (GS_TS_GRAIN - GS_TS_OVERLAP)
+#define GS_TS_SEEK 128
+#define GS_TS_TARGET 2048
+#define GS_TS_OUT 4096
+static int16_t gsTsIn[GS_TS_RING * 2];
+static uint32_t gsTsWrite;
+static double gsTsPos;
+static int16_t gsTsTail[GS_TS_OVERLAP * 2];
+static int16_t gsTsOut[GS_TS_OUT * 2];
+static uint32_t gsTsOutRead, gsTsOutWrite;
+static bool gsTsPrimed = false;
+
+static inline int16_t _gsTsIn(uint32_t frame, int ch) {
+	return gsTsIn[((frame & (GS_TS_RING - 1)) << 1) | ch];
+}
+
+static void _gsTsReset(void) {
+	gsTsPrimed = false;
+	gsTsOutRead = gsTsOutWrite = 0;
+	// (Counting from 0 again: the ring holds no audio from before.)
+	gsTsWrite = 0;
+}
+
+// One grain: GS_TS_HOP frames of output, the first GS_TS_OVERLAP crossfaded
+// from the last grain's continuation. False if the input isn't there yet.
+static bool _gsTsGrain(void) {
+	uint32_t fill = gsTsWrite - (uint32_t) gsTsPos;
+	if (!gsTsPrimed || fill > GS_TS_RING - GS_TS_GRAIN - 2 * GS_TS_SEEK) {
+		// Start (or far behind): from GS_TS_TARGET frames back, fading in.
+		if (gsTsWrite < GS_TS_TARGET + GS_TS_GRAIN + 2 * GS_TS_SEEK) {
+			return false;
+		}
+		gsTsPos = gsTsWrite - GS_TS_TARGET;
+		memset(gsTsTail, 0, sizeof(gsTsTail));
+		gsTsPrimed = true;
+		fill = GS_TS_TARGET;
+	}
+	uint32_t want = (uint32_t) gsTsPos;
+	if (want + GS_TS_SEEK + GS_TS_GRAIN > gsTsWrite) {
+		return false;
+	}
+	// The splice that best continues the tail (mono, every 4th frame).
+	int best = 0;
+	float bestScore = -1e30f;
+	int d;
+	for (d = -GS_TS_SEEK; d <= GS_TS_SEEK; d += 4) {
+		float corr = 0, energy = 1;
+		int k;
+		for (k = 0; k < GS_TS_OVERLAP; k += 4) {
+			uint32_t f = want + d + k;
+			float x = (float) (_gsTsIn(f, 0) + _gsTsIn(f, 1));
+			float t = (float) (gsTsTail[k * 2] + gsTsTail[k * 2 + 1]);
+			corr += x * t;
+			energy += x * x;
+		}
+		float score = corr * (corr < 0 ? -corr : corr) / energy;
+		if (score > bestScore) {
+			bestScore = score;
+			best = d;
+		}
+	}
+	uint32_t start = want + best;
+	int i;
+	for (i = 0; i < GS_TS_HOP; ++i) {
+		uint32_t o = (gsTsOutWrite + i) & (GS_TS_OUT - 1);
+		int ch;
+		for (ch = 0; ch < 2; ++ch) {
+			int s = _gsTsIn(start + i, ch);
+			if (i < GS_TS_OVERLAP) {
+				int w = (i << 8) / GS_TS_OVERLAP;
+				s = (gsTsTail[i * 2 + ch] * (256 - w) + s * w) >> 8;
+			}
+			gsTsOut[o * 2 + ch] = s;
+		}
+	}
+	gsTsOutWrite += GS_TS_HOP;
+	for (i = 0; i < GS_TS_OVERLAP; ++i) {
+		gsTsTail[i * 2] = _gsTsIn(start + GS_TS_HOP + i, 0);
+		gsTsTail[i * 2 + 1] = _gsTsIn(start + GS_TS_HOP + i, 1);
+	}
+	// Input taken at the emulation's speed, nudged to keep GS_TS_TARGET
+	// frames of input in hand.
+	float speed = gsAudioSpeed < 0.15f ? 0.15f : gsAudioSpeed;
+	float hop = GS_TS_HOP * speed * (1.0f + 0.5f * ((float) fill - GS_TS_TARGET) / GS_TS_TARGET);
+	if (hop < GS_TS_HOP * 0.1f) {
+		hop = GS_TS_HOP * 0.1f;
+	} else if (hop > GS_TS_HOP * 1.25f) {
+		hop = GS_TS_HOP * 1.25f;
+	}
+	gsTsPos += hop;
+	return true;
+}
+
+// Gaps (mode 0, and 1): when the emulation is slow the DSP queue runs dry
+// between buffers, and the hard stop and restart of the waveform clicked.
+// A buffer that will run out before the next one arrives (the queue's time
+// left against the time the next buffer takes to be made) ends in a short
+// fade-out, and the buffer after a gap, or after a faded end, starts with a
+// fade-in. The gaps stay; only their edges are softened. (Erring toward
+// fading -- twice the expected wait plus 30ms, 8ms fades -- was tried on the
+// Old on 2026-11-22: it sounded worse, the dips felt like slowdown.)
+#define GS_AUDIO_FADE 128
+static bool gsAudioFadedOut = false;
+
+static void _gsFadeGaps(int16_t* pcm, int queuedBefore) {
+	int i;
+	if (queuedBefore == 0 || gsAudioFadedOut) {
+		for (i = 0; i < GS_AUDIO_FADE; ++i) {
+			pcm[i * 2] = pcm[i * 2] * i / GS_AUDIO_FADE;
+			pcm[i * 2 + 1] = pcm[i * 2 + 1] * i / GS_AUDIO_FADE;
+		}
+	}
+	gsAudioFadedOut = false;
+	// (Predicted only for Gaps: Slowed down plays at another rate and keeps
+	// its queue from running dry.)
+	if (!gsSlowActive || gsAudioBaseRate <= 0 || gsSlowAudio != 0) {
+		return;
+	}
+	// Seconds the queue plays after this buffer is added (queuedBefore
+	// counts silence just added for an underrun only through the DSP's own
+	// state, so count the busy buffers again).
+	int busy = 0;
+	int q;
+	for (q = 0; q < DSP_BUFFERS; ++q) {
+		if (_isDspBufferBusy(q)) {
+			++busy;
+		}
+	}
+	float bufferTime = AUDIO_SAMPLES / gsAudioBaseRate;
+	float played = busy ? ndspChnGetSamplePos(0) / gsAudioBaseRate : 0;
+	float left = (busy + 1) * bufferTime - played;
+	float nextIn = AUDIO_SAMPLES / (gsAudioSpeed * gsAudioBaseRate);
+	if (left < nextIn) {
+		for (i = 0; i < GS_AUDIO_FADE; ++i) {
+			int s = AUDIO_SAMPLES - GS_AUDIO_FADE + i;
+			pcm[s * 2] = pcm[s * 2] * (GS_AUDIO_FADE - 1 - i) / GS_AUDIO_FADE;
+			pcm[s * 2 + 1] = pcm[s * 2 + 1] * (GS_AUDIO_FADE - 1 - i) / GS_AUDIO_FADE;
+		}
+		gsAudioFadedOut = true;
+	}
+}
+
 static void _postAudioBuffer(struct mAVStream* stream, struct mAudioBuffer* buffer) {
 	UNUSED(stream);
 	if (hasSound == DSP_SUPPORTED) {
-		int startId = bufferId;
-		while (dspBuffer[bufferId].status == NDSP_WBUF_QUEUED || dspBuffer[bufferId].status == NDSP_WBUF_PLAYING) {
-			bufferId = (bufferId + 1) & (DSP_BUFFERS - 1);
-			if (bufferId == startId) {
-				mAudioBufferClear(buffer);
-				return;
+		int queued = 0;
+		int q;
+		for (q = 0; q < DSP_BUFFERS; ++q) {
+			if (_isDspBufferBusy(q)) {
+				++queued;
 			}
 		}
-		void* tmpBuf = dspBuffer[bufferId].data_pcm16;
-		memset(&dspBuffer[bufferId], 0, sizeof(dspBuffer[bufferId]));
-		dspBuffer[bufferId].data_pcm16 = tmpBuf;
-		dspBuffer[bufferId].nsamples = AUDIO_SAMPLES;
-		mAudioBufferRead(buffer, dspBuffer[bufferId].data_pcm16, AUDIO_SAMPLES);
-		DSP_FlushDataCache(dspBuffer[bufferId].data_pcm16, AUDIO_SAMPLES * 2 * sizeof(int16_t));
-		ndspChnWaveBufAdd(0, &dspBuffer[bufferId]);
+		_gsAudioMeasureSpeed();
+		if (gsSlowAudio == 2 && gsSlowActive && gsAudioBaseRate > 0) {
+			// Stretched: everything that comes in goes to the stretcher, and
+			// grains go out while the DSP queue is below its cushion.
+			static int16_t in[AUDIO_SAMPLES * 2];
+			mAudioBufferRead(buffer, in, AUDIO_SAMPLES);
+			int i;
+			for (i = 0; i < AUDIO_SAMPLES; ++i) {
+				uint32_t f = (gsTsWrite + i) & (GS_TS_RING - 1);
+				gsTsIn[f * 2] = in[i * 2];
+				gsTsIn[f * 2 + 1] = in[i * 2 + 1];
+			}
+			gsTsWrite += AUDIO_SAMPLES;
+			ndspChnSetRate(0, gsAudioBaseRate);
+#if defined(GS_DIAGNOSTICS) || defined(GS_PERF_LOG)
+			if (gsAudioMinQueued < 0 || queued < gsAudioMinQueued) {
+				gsAudioMinQueued = queued;
+			}
+			if (queued == 0) {
+				++gsAudioUnderrunCount;
+			}
+			gsAudioRateAdjustBp = (int) ((gsAudioSpeed - 1.0f) * 10000.0f);
+#endif
+			while (queued < GS_AUDIO_CUSHION_BUFFERS) {
+				while (gsTsOutWrite - gsTsOutRead < AUDIO_SAMPLES && _gsTsGrain()) {
+				}
+				if (gsTsOutWrite - gsTsOutRead < AUDIO_SAMPLES) {
+					break;
+				}
+				ndspWaveBuf* wb = _claimDspBuffer();
+				if (!wb) {
+					break;
+				}
+				for (i = 0; i < AUDIO_SAMPLES; ++i) {
+					uint32_t o = (gsTsOutRead + i) & (GS_TS_OUT - 1);
+					wb->data_pcm16[i * 2] = gsTsOut[o * 2];
+					wb->data_pcm16[i * 2 + 1] = gsTsOut[o * 2 + 1];
+				}
+				gsTsOutRead += AUDIO_SAMPLES;
+				_gsFlushForDevice(wb->data_pcm16, AUDIO_SAMPLES * 2 * sizeof(int16_t));
+				ndspChnWaveBufAdd(0, wb);
+				++queued;
+			}
+			return;
+		}
+		_gsTsReset();
+#if defined(GS_DIAGNOSTICS) || defined(GS_PERF_LOG)
+		if (gsAudioMinQueued < 0 || queued < gsAudioMinQueued) {
+			gsAudioMinQueued = queued;
+		}
+		if (queued == 0) {
+			++gsAudioUnderrunCount;
+		}
+#endif
+		// Emulation and DSP consumption run at the same rate, so whatever lead
+		// the queue has persists -- left alone it settles at ~1 buffer (~39ms),
+		// and any 2-3 slow frames then starve the DSP. When it has already run
+		// dry (startup, or right after a stall -- the gap is already audible),
+		// queue silence ahead of the new audio to rebuild a cushion that can
+		// absorb the next short spike.
+		if (gsAudioBaseRate > 0) {
+			float gain = GS_AUDIO_DRC_GAIN;
+			float max = GS_AUDIO_DRC_MAX;
+			float base = gsAudioBaseRate;
+			if (gsSlowAudio == 1 && gsSlowActive) {
+				// Slowed: play at the emulation's speed, with a firmer pull
+				// toward the cushion (the speed estimate lags).
+				float speed = gsAudioSpeed < 0.25f ? 0.25f : gsAudioSpeed;
+				base *= speed;
+				gain *= 4;
+				max *= 5;
+			}
+			float adjust = gain * (queued - GS_AUDIO_CUSHION_BUFFERS);
+			if (adjust > max) {
+				adjust = max;
+			} else if (adjust < -max) {
+				adjust = -max;
+			}
+			ndspChnSetRate(0, base * (1.0f + adjust));
+#if defined(GS_DIAGNOSTICS) || defined(GS_PERF_LOG)
+			gsAudioRateAdjustBp = (int) (adjust * 10000.0f);
+#endif
+		}
+		if (queued == 0) {
+			int k;
+			for (k = 0; k < GS_AUDIO_CUSHION_BUFFERS - 1; ++k) {
+				ndspWaveBuf* silence = _claimDspBuffer();
+				if (!silence) {
+					break;
+				}
+				memset(silence->data_pcm16, 0, AUDIO_SAMPLES * 2 * sizeof(int16_t));
+				_gsFlushForDevice(silence->data_pcm16, AUDIO_SAMPLES * 2 * sizeof(int16_t));
+				ndspChnWaveBufAdd(0, silence);
+			}
+		}
+		ndspWaveBuf* wb = _claimDspBuffer();
+		if (!wb) {
+#if defined(GS_DIAGNOSTICS) || defined(GS_PERF_LOG)
+			++gsAudioDropCount;
+#endif
+			mAudioBufferClear(buffer);
+			return;
+		}
+		mAudioBufferRead(buffer, wb->data_pcm16, AUDIO_SAMPLES);
+		_gsFadeGaps(wb->data_pcm16, queued);
+		_gsFlushForDevice(wb->data_pcm16, AUDIO_SAMPLES * 2 * sizeof(int16_t));
+		ndspChnWaveBufAdd(0, wb);
 	}
 }
 
@@ -803,7 +2707,7 @@ static void _audioRateChanged(struct mAVStream* stream, unsigned sampleRate) {
 	if (!sampleRate) {
 		sampleRate = 32768;
 	}
-	ndspChnSetRate(0, sampleRate * fpsRatio);
+	_setAudioBaseRate(sampleRate);
 }
 
 static enum GUIKeyboardStatus _keyboardRun(struct GUIKeyboardParams* keyboard) {
@@ -826,6 +2730,129 @@ THREAD_ENTRY _core2Test(void* context) {
 	UNUSED(context);
 }
 
+// The Golden Sun series as one entry of the game list: Normal is the
+// originals (Golden Sun AGSS, La Edad Perdida AGFS), Hard the Reloaded hacks
+// (AGSI over 8MB, AGFI over 16MB: the Italian originals are those sizes).
+// Picking it asks the difficulty, then the game.
+enum { GS_SERIES_N1, GS_SERIES_N2, GS_SERIES_H1, GS_SERIES_H2, GS_SERIES_MAX };
+
+static int _gsSeriesKind(const char* dirPath, const char* name) {
+	size_t len = strlen(name);
+	if (len < 4 || strcasecmp(name + len - 4, ".gba")) {
+		return -1;
+	}
+	char path[PATH_MAX];
+	snprintf(path, sizeof(path), "%s%s%s", dirPath, (dirPath[0] && dirPath[strlen(dirPath) - 1] == '/') ? "" : "/", name);
+	struct VFile* vf = VFileOpen(path, O_RDONLY);
+	if (!vf) {
+		return -1;
+	}
+	char code[4] = { 0 };
+	ssize_t size = vf->size(vf);
+	if (vf->seek(vf, 0xAC, SEEK_SET) != 0xAC || vf->read(vf, code, 4) != 4) {
+		code[0] = 0;
+	}
+	vf->close(vf);
+	if (!memcmp(code, "AGSS", 4)) {
+		return GS_SERIES_N1;
+	}
+	if (!memcmp(code, "AGFS", 4)) {
+		return GS_SERIES_N2;
+	}
+	if (!memcmp(code, "AGSI", 4) && size > 0x800000) {
+		return GS_SERIES_H1;
+	}
+	if (!memcmp(code, "AGFI", 4) && size > 0x1000000) {
+		return GS_SERIES_H2;
+	}
+	return -1;
+}
+
+static bool _gsSeriesMember(const char* dirPath, const char* name) {
+	return _gsSeriesKind(dirPath, name) >= 0;
+}
+
+// A menu of `n` titles; the index picked, or -1 on back/cancel.
+static int _gsSeriesAsk(struct GUIParams* params, const char* title, const char** titles, int n) {
+	struct GUIMenu menu = {
+		.title = title,
+		.index = 0,
+	};
+	GUIMenuItemListInit(&menu.items, 0);
+	int i;
+	for (i = 0; i < n; ++i) {
+		*GUIMenuItemListAppend(&menu.items) = (struct GUIMenuItem) { .title = titles[i], .data = GUI_V_U(i) };
+	}
+	struct GUIMenuItem* item;
+	int picked = -1;
+	if (GUIShowMenu(params, &menu, &item) == GUI_MENU_EXIT_ACCEPT) {
+		picked = item->data.v.u;
+	}
+	GUIMenuItemListDeinit(&menu.items);
+	return picked;
+}
+
+static bool _gsSeriesChoose(struct GUIParams* params, const char* dirPath, char* outPath, size_t outLen) {
+	char names[GS_SERIES_MAX][PATH_MAX] = { { 0 } };
+	struct VDir* dir = VDirOpen(dirPath);
+	if (!dir) {
+		return false;
+	}
+	struct VDirEntry* de;
+	while ((de = dir->listNext(dir))) {
+		const char* name = de->name(de);
+		if (de->type(de) == VFS_DIRECTORY || name[0] == '.') {
+			continue;
+		}
+		int kind = _gsSeriesKind(dirPath, name);
+		if (kind >= 0 && !names[kind][0]) {
+			strlcpy(names[kind], name, PATH_MAX);
+		}
+	}
+	dir->close(dir);
+	while (true) {
+		// Difficulty, when both pairs have a game.
+		bool normal = names[GS_SERIES_N1][0] || names[GS_SERIES_N2][0];
+		bool hard = names[GS_SERIES_H1][0] || names[GS_SERIES_H2][0];
+		int first;
+		if (normal && hard) {
+			const char* levels[] = { "Normal (originales)", "Dificil (Reloaded)" };
+			int level = _gsSeriesAsk(params, "Dificultad", levels, 2);
+			if (level < 0) {
+				return false;
+			}
+			first = level ? GS_SERIES_H1 : GS_SERIES_N1;
+		} else {
+			first = normal ? GS_SERIES_N1 : GS_SERIES_H1;
+		}
+		const char* games[2];
+		int kinds[2];
+		int n = 0;
+		if (names[first][0]) {
+			games[n] = "Golden Sun 1";
+			kinds[n++] = first;
+		}
+		if (names[first + 1][0]) {
+			games[n] = "Golden Sun 2: La Edad Perdida";
+			kinds[n++] = first + 1;
+		}
+		int game = _gsSeriesAsk(params, first == GS_SERIES_N1 ? "Normal" : "Dificil", games, n);
+		if (game >= 0) {
+			snprintf(outPath, outLen, "%s%s%s", dirPath, (dirPath[0] && dirPath[strlen(dirPath) - 1] == '/') ? "" : "/", names[kinds[game]]);
+			return true;
+		}
+		if (!(normal && hard)) {
+			return false;
+		}
+	}
+}
+
+static const struct GUIFileGroup _gsSeries = {
+	.title = "Golden Sun",
+	.member = _gsSeriesMember,
+	.choose = _gsSeriesChoose,
+};
+
 int main(int argc, char* argv[]) {
 	char initialPath[PATH_MAX] = { 0 };
 	if (argc > 1) {
@@ -835,6 +2862,37 @@ int main(int argc, char* argv[]) {
 		memset(hmac, 0, sizeof(hmac));
 		APT_ReceiveDeliverArg(initialPath, sizeof(initialPath), hmac, NULL, NULL);
 	}
+#ifdef __3DS__
+	if (!initialPath[0]) {
+		// Neither the frontend's launch argument nor APT_ReceiveDeliverArg
+		// gave us a ROM (the common case: launched from a file browser that
+		// doesn't pass one, real homebrew launcher included) -- read which
+		// game to boot from a plain text file on the SD card instead of a
+		// hardcoded path, so switching games (2026-10-17: added to compare
+		// Golden Sun against Dragon Ball Z/Mario & Luigi for stereoscopic 3D)
+		// is a one-line edit on the SD card, not a rebuild. First line of
+		// the file, trailing newline/whitespace trimmed. Missing or empty:
+		// the game list (2026-11-11; it used to boot Golden Sun).
+		FILE* defaultRomFile = fopen("sdmc:/3ds/mgba/default_rom.txt", "r");
+		if (defaultRomFile) {
+			if (fgets(initialPath, sizeof(initialPath), defaultRomFile)) {
+				// Windows Notepad may prepend a UTF-8 BOM, which would make the
+				// path silently not match.
+				if ((unsigned char) initialPath[0] == 0xEF && (unsigned char) initialPath[1] == 0xBB &&
+					(unsigned char) initialPath[2] == 0xBF) {
+					memmove(initialPath, initialPath + 3, strlen(initialPath + 3) + 1);
+				}
+				size_t len = strlen(initialPath);
+				while (len > 0 && (initialPath[len - 1] == '\n' || initialPath[len - 1] == '\r' ||
+					initialPath[len - 1] == ' ')) {
+					initialPath[--len] = '\0';
+				}
+			}
+			fclose(defaultRomFile);
+		}
+		// Without the file: the game list (Golden Sun is an entry there).
+	}
+#endif
 
 	rotation.d.sample = _sampleRotation;
 	rotation.d.readTiltX = _readTiltX;
@@ -856,7 +2914,6 @@ int main(int argc, char* argv[]) {
 
 	ptmuInit();
 	mcuHwcInit();
-	camInit();
 
 	hasSound = NO_SOUND;
 	if (!ndspInit()) {
@@ -897,13 +2954,13 @@ int main(int argc, char* argv[]) {
 
 	int i;
 	for (i = 0; i < 2; ++i) {
-		if (!C3D_TexInitVRAM(&outputTexture[i], 256, 256, GPU_RGB565)) {
+		if (!C3D_TexInitVRAM(&outputTexture[i], GBA_OUTPUT_STRIDE, 256, GPU_RGB565)) {
 			_cleanup();
 			return 1;
 		}
 		C3D_TexSetWrap(&outputTexture[i], GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
 		C3D_TexSetFilter(&outputTexture[i], GPU_NEAREST, GPU_NEAREST);
-		void* outputTextureEnd = (u8*)outputTexture[i].data + 256 * 256 * 2;
+		void* outputTextureEnd = (u8*)outputTexture[i].data + GBA_OUTPUT_STRIDE * 256 * 2;
 
 		// Zero texture data to make sure no garbage around the border interferes with filtering
 		GX_MemoryFill(
@@ -912,13 +2969,63 @@ int main(int argc, char* argv[]) {
 		gspWaitForPSC0();
 	}
 
+	if (!C3D_TexInitVRAM(&spriteTexture, 256, 256, GPU_RGBA5551)) {
+		_cleanup();
+		return 1;
+	}
+	C3D_TexSetWrap(&spriteTexture, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
+	C3D_TexSetFilter(&spriteTexture, GPU_NEAREST, GPU_NEAREST);
+	{
+		void* spriteTexEnd = (u8*)spriteTexture.data + 256 * 256 * 2;
+		GX_MemoryFill(spriteTexture.data, 0x0000, spriteTexEnd, GX_FILL_16BIT_DEPTH | GX_FILL_TRIGGER, NULL, 0, NULL, 0);
+		gspWaitForPSC0();
+	}
+	spriteTexBuffer = linearMemAlign(256 * 256 * sizeof(uint16_t), 0x80);
+	memset(spriteTexBuffer, 0, 256 * 256 * sizeof(uint16_t));
+	// The renderer writes the sprite layer straight into it.
+	gsSpriteTexRows = spriteTexBuffer;
+	// Failing only leaves the minimap off.
+	gsMinimapInit();
+
 	struct GUIFont* font = GUIFontCreate();
 
 	if (!font) {
 		_cleanup();
 		return 1;
 	}
-	outputBuffer = linearMemAlign(256 * 224 * sizeof(mColor), 0x80);
+	outputBuffer = linearMemAlign(GBA_OUTPUT_STRIDE * 224 * sizeof(mColor), 0x80);
+	// The two finished frames the renderer hands over (gsDisplay): it draws
+	// the next one into outputBuffer / spriteTexBuffer meanwhile. Without
+	// them (out of memory) the frontend shows those working buffers as before.
+	{
+		bool ok = true;
+		int s;
+		for (s = 0; s < 2; ++s) {
+			mColor* frame = linearMemAlign(GBA_OUTPUT_STRIDE * GBA_VIDEO_VERTICAL_PIXELS * sizeof(mColor), 0x80);
+			uint16_t* sprites = linearMemAlign(256 * 256 * sizeof(uint16_t), 0x80);
+			if (frame) {
+				memset(frame, 0, GBA_OUTPUT_STRIDE * GBA_VIDEO_VERTICAL_PIXELS * sizeof(mColor));
+			}
+			if (sprites) {
+				memset(sprites, 0, 256 * 256 * sizeof(uint16_t));
+			}
+			ok = ok && frame && sprites;
+			gsDisplay[s].spriteRows = sprites;
+			gsDisplay[s].frame = frame;
+		}
+		if (!ok) {
+			for (s = 0; s < 2; ++s) {
+				if (gsDisplay[s].frame) {
+					linearFree(gsDisplay[s].frame);
+				}
+				if (gsDisplay[s].spriteRows) {
+					linearFree(gsDisplay[s].spriteRows);
+				}
+				gsDisplay[s].frame = NULL;
+				gsDisplay[s].spriteRows = NULL;
+			}
+		}
+	}
 
 	struct mGUIRunner runner = {
 		.params = {
@@ -1027,6 +3134,143 @@ int main(int argc, char* argv[]) {
 				.nStates = 4
 			},
 			{
+				.title = "Color correction",
+				.data = GUI_V_S("gsColorCorrection"),
+				.submenu = 0,
+				.state = 0,
+				.validStates = (const char*[]) {
+					"Off",
+					"Soft",
+					"Medium",
+					"GBA LCD",
+				},
+				.nStates = 4
+			},
+			{
+				.title = "Map on bottom screen",
+				.data = GUI_V_S("gsMinimap"),
+				.submenu = 0,
+				.state = 1,
+				.validStates = (const char*[]) {
+					"Off",
+					"On (Golden Sun)",
+				},
+				.nStates = 2
+			},
+			{
+				.title = "Map sprites",
+				.data = GUI_V_S("gsMinimapSprites"),
+				.submenu = 0,
+				.state = 1,
+				.validStates = (const char*[]) {
+					"None",
+					"Objects",
+					"Objects and people",
+				},
+				.nStates = 3
+			},
+			{
+				.title = "Dialog boxes",
+				.data = GUI_V_S("gsDialogStyle"),
+				.submenu = 0,
+				.state = 0,
+				.validStates = (const char*[]) {
+					"Normal",
+					"No background",
+					"Text only",
+					"Semi-transparent",
+				},
+				.nStates = 4
+			},
+			{
+				.title = "Windows on bottom screen",
+				.data = GUI_V_S("gsUiField"),
+				.submenu = 0,
+				.state = 0,
+				.validStates = (const char*[]) {
+					"Off",
+					"Dialogs",
+					"Dialogs and menus",
+					"Menus only",
+				},
+				.nStates = 4
+			},
+			{
+				.title = "Battle windows on bottom",
+				.data = GUI_V_S("gsUiBattle"),
+				.submenu = 0,
+				.state = 0,
+				.validStates = (const char*[]) {
+					"Off",
+					"Menus (messages on top)",
+					"Menus and messages",
+				},
+				.nStates = 3
+			},
+			{
+				.title = "Battle effects in 3D",
+				.data = GUI_V_S("gsFx3d"),
+				.submenu = 0,
+				.state = 0,
+				.validStates = (const char*[]) {
+					"Off",
+					"Floating effects",
+				},
+				// Stored as before (2 = floating) so saved settings keep their meaning.
+				.stateMappings = (const struct GUIVariant[]) {
+					GUI_V_I(0),
+					GUI_V_I(2),
+				},
+				.nStates = 2
+			},
+			{
+				.title = "Battle letterbox",
+				.data = GUI_V_S("gsBattleFill"),
+				.submenu = 0,
+				.state = 0,
+				.validStates = (const char*[]) {
+					"Original",
+					"Full background",
+				},
+				.nStates = 2
+			},
+			{
+				.title = "Field leader",
+				.data = GUI_V_S("gsLeaderSprite"),
+				.submenu = 0,
+				.state = 0,
+				.validStates = (const char*[]) {
+					"Isaac",
+					"First in party",
+					"First, Isaac on stairs",
+				},
+				.nStates = 3
+			},
+			{
+				.title = "Auto frameskip",
+				.data = GUI_V_S("gsAutoFrameskip"),
+				.submenu = 0,
+				.state = 0,
+				.validStates = (const char*[]) {
+					"Off",
+					"When slow",
+				},
+				.nStates = 2
+			},
+			{
+				// What the sound does while the game runs below full speed.
+				.title = "Slow audio",
+				.data = GUI_V_S("gsSlowAudio"),
+				.submenu = 0,
+				.state = 0,
+				.validStates = (const char*[]) {
+					"Gaps",
+					"Slowed down",
+					"Stretched",
+				},
+				.nStates = 3
+			},
+			{
 				.title = "Camera",
 				.data = GUI_V_S("camera"),
 				.submenu = 0,
@@ -1040,9 +3284,9 @@ int main(int argc, char* argv[]) {
 			}
 		},
 #ifdef M_CORE_GBA
-		.nConfigExtra = 4,
+		.nConfigExtra = 15,
 #else
-		.nConfigExtra = 5,
+		.nConfigExtra = 14,
 #endif
 		.setup = _setup,
 		.teardown = NULL,
@@ -1065,7 +3309,37 @@ int main(int argc, char* argv[]) {
 	MutexInit(&runner.autosave.mutex);
 	ConditionInit(&runner.autosave.cond);
 
-	APT_SetAppCpuTimeLimit(20);
+	// Old 3DS: no core 2 for the threaded renderer, which then ran on the
+	// emulation's core (about half of each frame's time in Golden Sun,
+	// 2026-11-13). It goes on core 1 instead, with the app's share of that
+	// core raised from 45% to 80%. sdmc:/3ds/mgba/old_single.on keeps the
+	// old single-core setup, to compare.
+	bool isNew3DS = false;
+	APT_CheckNew3DS(&isNew3DS);
+#ifdef GS_PERF_LOG
+	// jittest.on: try the recompiler's executable memory once (gs_jit.c, jittest.log).
+	{
+		FILE* jt = fopen("sdmc:/3ds/mgba/jittest.on", "r");
+		if (jt) {
+			fclose(jt);
+			extern void gsJitSelfTest(void);
+			gsJitSelfTest();
+		}
+	}
+#endif
+	gsOld3DS = !isNew3DS;
+	bool oldThreaded = false;
+	if (!isNew3DS) {
+		FILE* single = fopen("sdmc:/3ds/mgba/old_single.on", "r");
+		oldThreaded = !single;
+		if (single) {
+			fclose(single);
+		}
+	}
+	APT_SetAppCpuTimeLimit(oldThreaded ? 80 : 45);
+	if (oldThreaded) {
+		ctrThreadFallbackCore = 1;
+	}
 	runner.autosave.thread = threadCreate(mGUIAutosaveThread, &runner.autosave, 0x2000, 0x1F, 1, false);
 
 	Thread thread2;
@@ -1099,9 +3373,37 @@ int main(int argc, char* argv[]) {
 		}
 	}
 
-	if (initialPath[0] == '/' || useRomfs) {
-		mGUILoadInputMaps(&runner);
+	GUIFileGroupActive = &_gsSeries;
+	// Booting a Golden Sun game: the series' menus pick which (backing out of
+	// them leads to the game list).
+	bool series = false;
+	if (initialPath[0] == '/' && !useRomfs) {
+		const char* name = strrchr(initialPath, '/') + 1;
+		char dirPath[PATH_MAX];
+		size_t dirLen = name - initialPath - 1;
+		if (!dirLen) {
+			dirLen = 1; // the root, "/"
+		}
+		memcpy(dirPath, initialPath, dirLen);
+		dirPath[dirLen] = '\0';
+		if (_gsSeriesKind(dirPath, name) >= 0) {
+			series = true;
+			mGUILoadInputMaps(&runner);
+			strlcpy(runner.params.currentPath, dirPath, PATH_MAX);
+			if (!_gsSeriesChoose(&runner.params, dirPath, initialPath, sizeof(initialPath))) {
+				initialPath[0] = '\0';
+			}
+		}
+	}
+	if (series && !initialPath[0]) {
+		mGUIRunloop(&runner);
+	} else if (initialPath[0] == '/' || useRomfs) {
+		if (!series) {
+			mGUILoadInputMaps(&runner);
+		}
 		mGUIRun(&runner, initialPath);
+		// Leaving the game goes to the game list, not out of the app.
+		mGUIRunloop(&runner);
 	} else {
 		mGUIRunloop(&runner);
 	}
@@ -1113,5 +3415,23 @@ int main(int argc, char* argv[]) {
 	}
 	GUIFontDestroy(font);
 	_cleanup();
+#ifdef MGBA_PGO_GENERATE
+	__gcov_dump();
+#endif
+	gsDumpHistory();
+	gsDumpPcHistogram();
+	gsShadowDump();
 	return 0;
+}
+
+// libctru's APT code calls this at start-up and after sleep to re-apply the
+// New3DS speedup (CMakeLists.txt wraps it). Only once it was asked for: with
+// it off, the call would just set the default, and Azahar in Old 3DS mode
+// closes on that ptm:sysm command.
+extern bool __ctru_speedup;
+void __real___ctru_speedup_config(void);
+void __wrap___ctru_speedup_config(void) {
+	if (__ctru_speedup) {
+		__real___ctru_speedup_config();
+	}
 }

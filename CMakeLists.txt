@@ -186,11 +186,153 @@ if(NOT LIBMGBA_ONLY)
 	set(BUILD_LTO ${DEFAULT_LTO} CACHE BOOL "Build with link-time optimization")
 	set(BUILD_PGO OFF CACHE BOOL "Build with profiling-guided optimization")
 	set(PGO_STAGE_2 CACHE BOOL "Rebuild for profiling-guided optimization after profiles have been generated")
-	set(PGO_DIR "/tmp/gba-pgo/" CACHE PATH "Profiling-guided optimization profiles path")
+	# STRING, not PATH: PGO_DIR is a path on the TARGET's runtime filesystem
+	# (e.g. "sdmc:/3ds/mgba/pgo" on 3DS/Azahar), not the host build machine.
+	# CACHE PATH would make CMake "normalize" a value that doesn't look like
+	# an absolute host path by prefixing it with CMAKE_BINARY_DIR, silently
+	# producing a bogus host-side path baked into -fprofile-generate= that
+	# the target's gcov runtime can never write to.
+	set(PGO_DIR "/tmp/gba-pgo/" CACHE STRING "Profiling-guided optimization profiles path (target filesystem path)")
 	mark_as_advanced(BUILD_LTO BUILD_PGO PGO_STAGE_2 PGO_DIR)
 endif()
-set(PGO_PRE_FLAGS "-fprofile-generate=${PGO_DIR} -fprofile-arcs")
-set(PGO_POST_FLAGS "-fprofile-use=${PGO_DIR} -fbranch-probabilities")
+
+# Golden Sun 3DS fork: perf-timing/history/shadow-validation instrumentation
+# accumulated across many debugging sessions (audio HLE jump validation,
+# frame-time breakdown, PC/register snapshotting). All of it is diagnostic
+# only -- none of it is read by the real audio HLE jump path -- but several
+# pieces run on very hot paths (per-ARM-instruction hooks, per-audio-sample
+# timers, per-DMA-transfer timers) and cost real, measurable time even when
+# "disabled" at runtime via gsShadowDiagnosticsEnabled, since the guard
+# check itself and the surrounding dead code still execute. OFF by default
+# so a normal build has zero diagnostic overhead; turn ON to debug/validate.
+set(GS_DIAGNOSTICS OFF CACHE BOOL "Enable Golden Sun 3DS fork perf/shadow-validation diagnostics (adds overhead)")
+mark_as_advanced(GS_DIAGNOSTICS)
+if(GS_DIAGNOSTICS)
+	add_definitions(-DGS_DIAGNOSTICS=1)
+endif()
+# Separate, much lighter flag (2026-10-17): just the per-frame fps/timing
+# history (gsHistoryPush/gsDumpHistory -> perf_history.log), independent of
+# GS_DIAGNOSTICS -- needed to A/B test a real-jump flag's actual fps impact
+# on real hardware WITHOUT also re-enabling all the heavy per-call audio
+# mixer logging GS_DIAGNOSTICS brings in (which itself measurably affects
+# fps via real SD I/O, confounding exactly this kind of comparison).
+set(GS_PERF_LOG OFF CACHE BOOL "Enable only the lightweight per-frame perf_history.log (no audio mixer diagnostics)")
+mark_as_advanced(GS_PERF_LOG)
+if(GS_PERF_LOG)
+	add_definitions(-DGS_PERF_LOG=1)
+endif()
+# Host-time split of the core (interpreter, events, each native family) in
+# battle_perf.log. Needs GS_PERF_LOG; costs a few svcGetSystemTick per event
+# batch and native call (measured at startup and subtracted).
+set(GS_HOST_TIME OFF CACHE BOOL "Time the core's parts on the host (perf builds only)")
+mark_as_advanced(GS_HOST_TIME)
+if(GS_HOST_TIME AND GS_PERF_LOG)
+	add_definitions(-DGS_HOST_TIME=1)
+endif()
+# The interpreted-instruction profiler's per-step hook (gs_codeprof.c, with
+# sdmc:/3ds/mgba/codeprof.on). Kept out of plain perf builds so their run
+# loop is the clean build's and the PGO profile applies to it.
+set(GS_CODEPROF OFF CACHE BOOL "Hook the code profiler into the run loop (perf builds only)")
+mark_as_advanced(GS_CODEPROF)
+if(GS_CODEPROF AND GS_PERF_LOG)
+	add_definitions(-DGS_CODEPROF=1)
+endif()
+set(GS_NO_AUDIO_HLE OFF CACHE BOOL "Disable every Golden Sun audio-mixer HLE jump (plain interpreted mGBA audio, for A/B listening tests)")
+mark_as_advanced(GS_NO_AUDIO_HLE)
+if(GS_NO_AUDIO_HLE)
+	add_definitions(-DGS_NO_AUDIO_HLE=1)
+endif()
+set(GS_AUDIO_32K ON CACHE BOOL "Clamp SOUNDBIAS resolution to 0 (32768Hz mixing instead of the 65536Hz Golden Sun asks for)")
+mark_as_advanced(GS_AUDIO_32K)
+if(GS_AUDIO_32K)
+	add_definitions(-DGS_AUDIO_32K=1)
+endif()
+set(GS_DECOMP_SHADOW OFF CACHE BOOL "Validate the native format-2 decompressor against the interpreter instead of using it")
+mark_as_advanced(GS_DECOMP_SHADOW)
+if(GS_DECOMP_SHADOW)
+	add_definitions(-DGS_DECOMP_SHADOW=1)
+endif()
+set(GS_NO_BLEND_HLE OFF CACHE BOOL "Interpret Golden Sun's battle effect compositing loops (gs_blend.c) instead of running them natively, for determinism A/B checks")
+mark_as_advanced(GS_NO_BLEND_HLE)
+if(GS_NO_BLEND_HLE)
+	add_definitions(-DGS_NO_BLEND_HLE=1)
+endif()
+set(GS_NO_DMA_BATCH OFF CACHE BOOL "Service every DMA unit through the timing queue (stock mGBA), for determinism A/B checks")
+mark_as_advanced(GS_NO_DMA_BATCH)
+if(GS_NO_DMA_BATCH)
+	add_definitions(-DGS_NO_DMA_BATCH=1)
+endif()
+set(GS_HLE_SHADOW_ONLY OFF CACHE BOOL "Start with every audio HLE jump disabled so GS_DIAGNOSTICS validations compare each mixer call")
+mark_as_advanced(GS_HLE_SHADOW_ONLY)
+if(GS_HLE_SHADOW_ONLY)
+	add_definitions(-DGS_HLE_SHADOW_ONLY=1)
+endif()
+set(GS_NO_UPSCALE_REUSE OFF CACHE BOOL "Redraw the upscale pass for the second stereo eye (old behaviour), for A/B")
+mark_as_advanced(GS_NO_UPSCALE_REUSE)
+if(GS_NO_UPSCALE_REUSE)
+	add_definitions(-DGS_NO_UPSCALE_REUSE=1)
+endif()
+set(GS_HLE_PATH_MASK "" CACHE STRING "Bitmask of audio HLE real-jump paths to enable (empty = all), for bisecting")
+mark_as_advanced(GS_HLE_PATH_MASK)
+if(NOT GS_HLE_PATH_MASK STREQUAL "")
+	add_definitions(-DGS_HLE_PATH_MASK=${GS_HLE_PATH_MASK})
+endif()
+set(GS_AUDIO_HLE_GATED OFF CACHE BOOL "Run the Golden Sun audio-mixer HLE only after an over-18ms frame (old behaviour) instead of always")
+mark_as_advanced(GS_AUDIO_HLE_GATED)
+if(GS_AUDIO_HLE_GATED)
+	add_definitions(-DGS_AUDIO_HLE_GATED=1)
+endif()
+set(GS_NO_FASTMEM OFF CACHE BOOL "Route every interpreter load/store through the cpu->memory callbacks (stock mGBA), for determinism A/B checks")
+mark_as_advanced(GS_NO_FASTMEM)
+if(GS_NO_FASTMEM)
+	add_definitions(-DGS_NO_FASTMEM=1)
+endif()
+# -ftest-coverage is required alongside -fprofile-arcs: without it, this
+# devkitARM GCC (16.1.0) never writes the .gcno notes file, and the runtime
+# -fprofile-generate dump has no structural info to pair with, so
+# __gcov_dump() silently produces nothing. Confirmed via an isolated
+# single-file compile test outside this project.
+# -Wl,--no-gc-sections overrides the 3DS toolchain's default --gc-sections
+# (src/platform/3ds/CMakeToolchain.txt): each translation unit's gcov_info
+# registration lives in a .init_array entry with no other inbound reference,
+# so the linker's section garbage collection was silently stripping every
+# one -- __gcov_dump() ran but had an empty module list to dump, writing
+# nothing, with no error. Only needed for stage 1 (instrumented); stage 2
+# (profile-use) doesn't carry this flag and gets normal size optimization.
+# -fprofile-prefix-path strips the host build directory's absolute path
+# (recorded by the compiler with Windows backslashes, e.g.
+# "C:\Users\...\build-3ds") from the embedded gcda filename. Without this,
+# the recorded filename contains literal backslashes, which the 3DS/Azahar
+# virtual filesystem does not accept as path separators -- confirmed by a
+# direct fopen() test of that exact literal string failing at runtime, while
+# __gcov_dump() itself took 3.4 SECONDS (proving it WAS iterating ~128
+# instrumented modules and attempting -- and failing -- every single write).
+# The match is a literal string prefix, so it must be given in the same
+# native-Windows-backslash form the compiler itself recorded as cwd. This
+# MSYS2 cmake's file(TO_NATIVE_PATH) still returns forward-slash "native to
+# MSYS2" form, not Win32 form, so it doesn't match -- build the Win32 form
+# manually instead (MSYS2 maps /home/<user> to the real Windows profile dir;
+# using $ENV{USERPROFILE} as a regex replacement hit a CMake string() error
+# in this environment, so this is simplified to a direct string swap).
+string(REPLACE "/home/Ale" "C:/Users/Ale" PGO_NATIVE_BINARY_DIR "${CMAKE_BINARY_DIR}")
+string(REPLACE "/" "\\" PGO_NATIVE_BINARY_DIR "${PGO_NATIVE_BINARY_DIR}")
+set(PGO_PRE_FLAGS "-fprofile-generate=${PGO_DIR} -fprofile-arcs -ftest-coverage -fno-profile-values -DMGBA_PGO_GENERATE=1 -Wl,--no-gc-sections -fprofile-prefix-path=${PGO_NATIVE_BINARY_DIR}")
+# Stage 2 needs the same -fprofile-prefix-path as stage 1, so the filename
+# it looks up for each recompiled TU matches what stage 1 actually wrote
+# (PGO_DIR here is repointed to a host-side directory holding the collected
+# .gcda files for stage 2, where real backslashes work fine -- no patching
+# needed at this stage, that was only ever a 3DS-runtime-filesystem problem).
+# -Wno-error=coverage-mismatch: main()'s #ifdef MGBA_PGO_GENERATE block
+# (the __gcov_dump() call, only compiled in stage 1) makes its arc count
+# differ by exactly one between stage 1 (recorded) and stage 2 (recompiled,
+# since stage 2 doesn't define MGBA_PGO_GENERATE), which -Werror would
+# otherwise treat as fatal. main() runs once per process and is never hot,
+# so losing profile-guided optimization for just that one function (GCC's
+# fallback when a function's recorded/actual arc counts don't match) costs
+# nothing. Any other individual mismatched function would be just as
+# harmless to fall back on -- this is strictly safer than forcing source
+# identity between the two passes.
+set(PGO_POST_FLAGS "-fprofile-use=${PGO_DIR} -fbranch-probabilities -fno-profile-values -fprofile-prefix-path=${PGO_NATIVE_BINARY_DIR} -Wno-error=coverage-mismatch -Wno-error=missing-profile")
 
 if(BUILD_PGO AND CMAKE_SYSTEM_NAME STREQUAL "Generic")
 	add_definitions(-DTARGET_POSIX_IO)
