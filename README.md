@@ -173,7 +173,7 @@ El generador de natives (`tools/gs3d/gen_native.py`) traduce funciones Thumb del
 
 - **mGBA:** creado por **Vicki Pfau (endrift)** y sus colaboradores. Este proyecto es un fork de mGBA y mantiene su licencia, la **Mozilla Public License 2.0** (ver [LICENSE](LICENSE)). El README original de mGBA está en [README.mgba.md](README.mgba.md).
 - **Golden Sun** y **Golden Sun: La Edad Perdida:** © 2001–2002 **Nintendo / Camelot Software Planning**. Gracias por estos juegos.
-- **GSRecomp:** sus notas sobre el contador de batallas aleatorias de Golden Sun y La Edad Perdida sirvieron para el interruptor de batallas.
+- **Golden Sun Recompiled (GSRecomp):** de **Shmargus** ([github.com/Shmargus/GSRecomp](https://github.com/Shmargus/GSRecomp)). Sus notas y tablas de direcciones sobre el contador de batallas aleatorias y el cálculo de experiencia y monedas de Golden Sun y La Edad Perdida hicieron posibles los letreros "Batallas" y "Recompensas". ¡Muchas gracias!
 - **Golden Sun Reloaded y Reloaded 2:** hacks de **Caledor**, versiones más difíciles de Golden Sun y La Edad Perdida, junto a la comunidad [Golden Sun Hacking](http://forum.goldensunhacking.net/). Gracias por mantener vivo Golden Sun.
 - **devkitPro, libctru y citro3d:** las herramientas con las que se compila para 3DS.
 - **mGBA 3D / Golden Sun 3D:** [persluffy-cl](https://github.com/persluffy-cl).
@@ -237,6 +237,7 @@ See [docs/3d/CONTRIBUTING.md](docs/3d/CONTRIBUTING.md).
 - **mGBA** by **Vicki Pfau (endrift)** and contributors (MPL-2.0, kept by this fork);
 - **Golden Sun** © **Nintendo / Camelot Software Planning**;
 - **Golden Sun Reloaded / Reloaded 2** (harder versions of GS1 and The Lost Age) by **Caledor**, with the Golden Sun Hacking community;
+- **Golden Sun Recompiled (GSRecomp)** by **Shmargus**: its notes and address tables on the random encounter counter and the battle reward tally made the "Batallas" and "Recompensas" switches possible, thank you;
 - **devkitPro / libctru / citro3d**;
 - **mGBA 3D / Golden Sun 3D** by [persluffy-cl](https://github.com/persluffy-cl).
 
