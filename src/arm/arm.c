@@ -388,6 +388,32 @@ static uint32_t gsArmHookOp[(GS_ARM_HOOK_OP_MASK + 1) / 32];
 #define GS_ARM_OP_MARK(OP) (gsArmHookOp[GS_ARM_OP_HASH(OP) >> 5] |= 1u << (GS_ARM_OP_HASH(OP) & 31))
 static bool gsThumbHookReady;
 
+// Battle rewards (frontend config gsRewards): the battle reward tally adds
+// each defeated enemy's coins and experience to running totals with
+// `adds r3, r3, r2` then `str r3, [r7, #0 / #4]` (two coin stores, bonus and
+// plain path, and one experience store; GSRecomp's notes, the same in Golden
+// Sun, Reloaded, La Edad Perdida and Reloaded 2 at these addresses). At each
+// str, r3 gets r2 more times the multiplier's extra, so the game's own totals
+// and its "you got ..." messages show the multiplied amounts. ARM_PC of each
+// str (instruction + 2); 0 when the game has none.
+static uint32_t gsRewardPc[3];
+static int gsRewardHalves = 2; // the multiplier in halves: 2 = x1
+
+void gsRewardSetHalves(int halves) {
+	gsRewardHalves = halves >= 2 && halves <= 8 ? halves : 2;
+}
+
+static void _gsRewardScale(struct ARMCore* cpu) {
+	uint16_t op = cpu->prefetch[0];
+	if (op != 0x603B && op != 0x607B) {
+		return; // not the tally's str r3, [r7, #0 / #4]
+	}
+	uint32_t added = (uint32_t) cpu->gprs[2];
+	uint64_t extra = (uint64_t) added * (uint32_t) (gsRewardHalves - 2) / 2u;
+	uint64_t total = (uint64_t) (uint32_t) cpu->gprs[3] + extra;
+	cpu->gprs[3] = (int32_t) (uint32_t) (total > 0xFFFFFFFFull ? 0xFFFFFFFFull : total);
+}
+
 static void _gsArmHookMark(uint32_t first, uint32_t last) {
 	uint32_t pc;
 	for (pc = first; pc <= last; pc += WORD_SIZE_ARM) {
@@ -457,6 +483,13 @@ static void _gsThumbHookSetup(void) {
 	_gsThumbHookMark(GS_ROM(0x0801CFDCu), GS_ROM(0x0801CFDCu) + 0x32u); // glyph loop
 	_gsThumbHookMark(GS_ROM(0x0801D084u), GS_ROM(0x0801D084u)); // text packer
 	_gsThumbHookMark(GS_ROM(0x0801E170u), GS_ROM(0x0801E170u)); // window recolouring
+	// The battle reward tally's stores (gsRewardPc), in Spain's addresses.
+	gsRewardPc[0] = GS_ROM(0x080C6610u);
+	gsRewardPc[1] = GS_ROM(0x080C666Au);
+	gsRewardPc[2] = GS_ROM(0x080C6676u);
+	_gsThumbHookMark(gsRewardPc[0], gsRewardPc[0]);
+	_gsThumbHookMark(gsRewardPc[1], gsRewardPc[1]);
+	_gsThumbHookMark(gsRewardPc[2], gsRewardPc[2]);
 	gsThumbHookOp[0x7820 >> 6] = 1;
 	gsThumbHookOp[0x6980 >> 6] = 1;
 	// The ARM loop's PC-keyed hooks (ARM_PC, one word ahead) ...
@@ -554,6 +587,13 @@ void ARMRunLoop(struct ARMCore* cpu) {
 				continue;
 			}
 			if (UNLIKELY(gsPcHook)) {
+				// Battle rewards (gsRewardPc): scaled at the tally's stores, then
+				// the str runs as usual.
+				if (UNLIKELY(gsRewardHalves != 2) &&
+				    ((uint32_t) cpu->gprs[ARM_PC] == gsRewardPc[0] || (uint32_t) cpu->gprs[ARM_PC] == gsRewardPc[1] ||
+				     (uint32_t) cpu->gprs[ARM_PC] == gsRewardPc[2])) {
+					_gsRewardScale(cpu);
+				}
 				// The battle slot scan at 0x0800C130 (gs_particles.c): empty slots.
 				if ((uint32_t) cpu->gprs[ARM_PC] == GS_ROM(0x0800C132u) && GS_HT_CALL(GS_HT_PART, gsTrySlotScanJump)) {
 					continue;
@@ -871,6 +911,7 @@ void gsHooksSetGame(bool goldenSun, bool gs2) {
 	memset(gsThumbHookOp, 0, sizeof(gsThumbHookOp));
 	memset(gsArmHookPc, 0, sizeof(gsArmHookPc));
 	memset(gsArmHookOp, 0, sizeof(gsArmHookOp));
+	memset(gsRewardPc, 0, sizeof(gsRewardPc));
 	if (goldenSun) {
 		_gsThumbHookSetup();
 	} else if (gs2) {
@@ -884,6 +925,13 @@ void gsHooksSetGame(bool goldenSun, bool gs2) {
 		_gsArmHookMark(0x03000F24u, 0x03000F24u + 35 * 4u);
 		_gsArmHookMark(0x03000FD4u, 0x03000FD4u + 27 * 4u);
 		_gsArmHookMark(0x03001050u, 0x03001050u + 19 * 4u);
+		// The battle reward tally's stores (gsRewardPc), Spain and Reloaded 2.
+		gsRewardPc[0] = 0x081283B8u;
+		gsRewardPc[1] = 0x08128412u;
+		gsRewardPc[2] = 0x0812841Eu;
+		_gsThumbHookMark(gsRewardPc[0], gsRewardPc[0]);
+		_gsThumbHookMark(gsRewardPc[1], gsRewardPc[1]);
+		_gsThumbHookMark(gsRewardPc[2], gsRewardPc[2]);
 	}
 	gsThumbHookReady = true;
 }

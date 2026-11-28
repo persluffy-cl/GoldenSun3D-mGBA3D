@@ -622,12 +622,14 @@ static bool gsXferButton = false;
 #define GS_XFER_REVEAL_FRAMES 60
 #define GS_XFER_BUTTON_Y 168
 
-// Random battles (config gsEncounters: 0 on, 1 off), switched from the menu
-// or by touching the label at the bottom right of the bottom screen in the
-// field. The field's encounter step adds each step's amount to a counter and
+// Random battles (config gsEncounters: 0 on, 1 off, 2 at 50%, 3 at 25%),
+// switched from the menu or by touching the label at the bottom right of the
+// bottom screen in the field (on, 50%, 25%, off, on...). The field's encounter step adds each step's amount to a counter and
 // starts a battle once it reaches a threshold; the battle start clears it
 // (GSRecomp's notes). Off keeps that counter at 0 every frame, so random
-// battles never come; story battles don't use it. The counter is at EWRAM
+// battles never come; story battles don't use it. 50% and 25% let only that
+// share of each frame's rise stay, so a battle takes two or four times the
+// steps. The counter is at EWRAM
 // 0x02000478 in Golden Sun and Reloaded, 0x02000498 in La Edad Perdida and
 // Reloaded 2 (the same in every region).
 #define GS_ENC_BTN_X 200
@@ -635,7 +637,9 @@ static bool gsXferButton = false;
 #define GS_ENC_BTN_W 120
 #define GS_ENC_BTN_H 30
 static uint32_t gsEncCounter = 0; // EWRAM offset; 0 when not a Golden Sun game
-static bool gsEncOff = false;
+static int gsEncMode = 0; // gsEncounters
+static uint32_t gsEncLast = 0; // the counter as left last frame
+static bool gsEncTracking = false; // gsEncLast is from the field's last frame
 static bool gsEncButton = false; // shown this frame (field or world map)
 
 // For gs-minimap.c: a touch on the label isn't a minimap zoom.
@@ -1204,9 +1208,18 @@ static void _gameLoaded(struct mGUIRunner* runner) {
 	int minimap = 1;
 	mCoreConfigGetIntValue(&runner->config, "gsMinimap", &minimap);
 	gsMinimapEnabled = minimap;
-	int encOff = 0;
-	mCoreConfigGetIntValue(&runner->config, "gsEncounters", &encOff);
-	gsEncOff = encOff == 1;
+	gsEncMode = 0;
+	mCoreConfigGetIntValue(&runner->config, "gsEncounters", &gsEncMode);
+	gsEncMode &= 3;
+	gsEncTracking = false;
+	// Battle rewards (arm.c gsRewardSetHalves): x1, x1.5, x2, x3, x4.
+	{
+		extern void gsRewardSetHalves(int halves);
+		static const int halves[5] = { 2, 3, 4, 6, 8 };
+		int rewards = 0;
+		mCoreConfigGetIntValue(&runner->config, "gsRewards", &rewards);
+		gsRewardSetHalves(halves[rewards >= 0 && rewards < 5 ? rewards : 0]);
+	}
 	int minimapSprites = 1;
 	mCoreConfigGetIntValue(&runner->config, "gsMinimapSprites", &minimapSprites);
 	gsMinimapGameLoaded(runner->core, minimapSprites);
@@ -1820,6 +1833,7 @@ static void _gsEncUpdate(struct mGUIRunner* runner) {
 	uint8_t* ew = (uint8_t*) gba->memory.wram;
 	uint16_t mapId = ew[gsUiGame.mapId] | (ew[gsUiGame.mapId + 1] << 8);
 	if ((gba->memory.io[0] & 7) == 1 || mapId < 2) {
+		gsEncTracking = false;
 		return;
 	}
 	gsEncButton = screenMode >= SM_PA_TOP;
@@ -1831,14 +1845,23 @@ static void _gsEncUpdate(struct mGUIRunner* runner) {
 		touchPosition touch;
 		hidTouchRead(&touch);
 		if (gsEncButtonContains(touch.px, touch.py)) {
-			gsEncOff = !gsEncOff;
-			mCoreConfigSetIntValue(&runner->config, "gsEncounters", gsEncOff ? 1 : 0);
+			static const int next[4] = { 2, 0, 3, 1 }; // on > 50% > 25% > off > on
+			gsEncMode = next[gsEncMode & 3];
+			mCoreConfigSetIntValue(&runner->config, "gsEncounters", gsEncMode);
 			mCoreConfigSave(&runner->config);
 		}
 	}
-	if (gsEncOff) {
-		memset(ew + gsEncCounter, 0, 4);
+	uint32_t counter;
+	memcpy(&counter, ew + gsEncCounter, 4);
+	if (gsEncMode == 1) {
+		counter = 0;
+	} else if (gsEncMode >= 2 && gsEncTracking && counter > gsEncLast) {
+		// Only half / a quarter of this frame's rise stays.
+		counter = gsEncLast + (counter - gsEncLast) / (gsEncMode == 2 ? 2 : 4);
 	}
+	memcpy(ew + gsEncCounter, &counter, 4);
+	gsEncLast = counter;
+	gsEncTracking = true;
 }
 
 static void _prepareForFrame(struct mGUIRunner* runner) {
@@ -2313,12 +2336,14 @@ static void _drawFrame(struct mGUIRunner* runner, bool faded) {
 		}
 		ctrFlushBatch();
 	}
-	// The random battles switch (gsEncButton): green ON, red OFF, outlined
-	// so it reads over the minimap.
+	// The random battles switch (gsEncButton): green ON, yellow 50%, orange
+	// 25%, red OFF, outlined so it reads over the minimap.
 	if (gsEncButton && !faded) {
 		C3D_FrameDrawOn(bottomScreen);
 		ctrSetViewportSize(320, 240, true);
-		const char* label = gsEncOff ? "Batallas: OFF" : "Batallas: ON";
+		static const char* const labels[4] = { "Batallas: ON", "Batallas: OFF", "Batallas: 50%", "Batallas: 25%" };
+		static const u32 colors[4] = { 0xFF50FF50, 0xFF5050FF, 0xFF40E0FF, 0xFF40A0FF };
+		const char* label = labels[gsEncMode & 3];
 		int x = GS_ENC_BTN_X + GS_ENC_BTN_W - 6, y = GS_ENC_BTN_Y + 22;
 		int dx, dy;
 		for (dy = -1; dy <= 1; ++dy) {
@@ -2328,7 +2353,7 @@ static void _drawFrame(struct mGUIRunner* runner, bool faded) {
 				}
 			}
 		}
-		GUIFontPrint(runner->params.font, x, y, GUI_ALIGN_RIGHT, gsEncOff ? 0xFF5050FF : 0xFF50FF50, label);
+		GUIFontPrint(runner->params.font, x, y, GUI_ALIGN_RIGHT, colors[gsEncMode & 3], label);
 		ctrFlushBatch();
 	}
 }
@@ -3407,9 +3432,32 @@ int main(int argc, char* argv[]) {
 				.state = 0,
 				.validStates = (const char*[]) {
 					"On",
+					"50%",
+					"25%",
 					"Off",
 				},
-				.nStates = 2
+				// Stored as before (0 on, 1 off) so saved settings keep their meaning.
+				.stateMappings = (const struct GUIVariant[]) {
+					GUI_V_I(0),
+					GUI_V_I(2),
+					GUI_V_I(3),
+					GUI_V_I(1),
+				},
+				.nStates = 4
+			},
+			{
+				.title = "Battle rewards",
+				.data = GUI_V_S("gsRewards"),
+				.submenu = 0,
+				.state = 0,
+				.validStates = (const char*[]) {
+					"x1 (normal)",
+					"x1.5",
+					"x2",
+					"x3",
+					"x4",
+				},
+				.nStates = 5
 			},
 			{
 				.title = "Field leader",
@@ -3461,9 +3509,9 @@ int main(int argc, char* argv[]) {
 			}
 		},
 #ifdef M_CORE_GBA
-		.nConfigExtra = 16,
+		.nConfigExtra = 17,
 #else
-		.nConfigExtra = 15,
+		.nConfigExtra = 16,
 #endif
 		.setup = _setup,
 		.teardown = NULL,
