@@ -18,6 +18,7 @@
 
 #if defined(__3DS__) && defined(GS_PERF_LOG)
 #include <3ds.h>
+#include <mgba/internal/gba/gba.h>
 
 volatile const char* gsHostEvent = NULL;
 volatile int gsHostFront = 1;
@@ -50,7 +51,14 @@ static uint32_t gsHpKey[GS_HP_SLOTS];
 static uint32_t gsHpCount[GS_HP_SLOTS];
 static uint32_t gsHpDropped;
 
+static bool gsTrOn;
+static void _gsTrSample(void);
+
 static void _gsHpSample(void) {
+	if (gsTrOn) {
+		_gsTrSample();
+		return;
+	}
 	if (gsHpWant != -2 && gsHostPhase != gsHpWant) {
 		return;
 	}
@@ -221,5 +229,268 @@ void gsHostProfStop(void) {
 		        100.0 * pairs[i][1] / total);
 	}
 	fclose(f);
+}
+
+/* Training mode (perf builds, sdmc:/3ds/mgba/train.on, optionally holding a
+ * threshold in ms, default 16): the same sampler all through normal play,
+ * each sample kept in the current frame's buffer; at the frame's end
+ * (gsTrainFrame, gui-runner) the buffer goes into the profile only if the
+ * frame's emulation took longer than the threshold. Every ~30 s train.log is
+ * rewritten: where the slow frames' time went (events, 64-byte blocks, PCs),
+ * a histogram of all frames' times and the last slow frames with their
+ * dominant block. The first slow frame dominated by an IWRAM block not seen
+ * before also saves IWRAM (train_iw_<block>.bin), to read the overlay code
+ * there. Determinism checks are off (state loads keep the player's input).
+ */
+#define GS_TR_RING 192
+static uint32_t gsTrRing[2][GS_TR_RING];
+static volatile int gsTrLen[2];
+static volatile int gsTrCur;
+static float gsTrThreshold = 16.0f;
+static int gsTrChecked;
+static uint32_t gsTrFrames, gsTrSlow, gsTrRingFull;
+static double gsTrSlowMs;
+static uint32_t gsTrHist[12]; // < 8, 8-10, ..., >= 28 ms
+#define GS_TR_LIST 400
+struct GsTrSlow {
+	uint32_t frame;
+	float ms;
+	uint32_t block;
+	uint32_t share; // % of the frame's samples in that block
+};
+static struct GsTrSlow gsTrList[GS_TR_LIST];
+static uint32_t gsTrListN;
+#define GS_TR_DUMPS 32
+static uint32_t gsTrDumped[GS_TR_DUMPS];
+static int gsTrDumpedN;
+
+// Sample codes: PC key (bit 0 Thumb), 0xF0000000 frontend, 0xE00000xx event.
+static void _gsTrSample(void) {
+	uint32_t code;
+	if (gsHostFront) {
+		code = 0xF0000000u;
+	} else {
+		const char* ev = (const char*) gsHostEvent;
+		if (ev) {
+			int i;
+			for (i = 0; i < GS_HP_EVENTS && gsHpEvName[i] && gsHpEvName[i] != ev; ++i) {
+			}
+			if (i == GS_HP_EVENTS) {
+				i = GS_HP_EVENTS - 1;
+			} else if (!gsHpEvName[i]) {
+				gsHpEvName[i] = ev;
+			}
+			code = 0xE0000000u | i;
+		} else {
+			struct ARMCore* cpu = gsHpCpu;
+			if (!cpu) {
+				return;
+			}
+			bool thumb = cpu->executionMode == MODE_THUMB;
+			code = ((uint32_t) (cpu->gprs[ARM_PC] - (thumb ? WORD_SIZE_THUMB : WORD_SIZE_ARM)) & ~1u) | (thumb ? 1u : 0u);
+		}
+	}
+	int b = gsTrCur;
+	int n = gsTrLen[b];
+	if (n < GS_TR_RING) {
+		gsTrRing[b][n] = code;
+		gsTrLen[b] = n + 1;
+	} else {
+		++gsTrRingFull;
+	}
+}
+
+static void _gsTrAdd(uint32_t code) {
+	++gsHpTotal;
+	if (code == 0xF0000000u) {
+		++gsHpFrontCount;
+		return;
+	}
+	if ((code & 0xFFFFFF00u) == 0xE0000000u) {
+		++gsHpEvCount[code & 0xFF];
+		return;
+	}
+	++gsHpCpuCount;
+	uint32_t slot = (code * 2654435761u) >> GS_HP_SLOT_SHIFT;
+	int p;
+	for (p = 0; p < GS_HP_PROBE; ++p) {
+		uint32_t s = (slot + p) & (GS_HP_SLOTS - 1);
+		if (!gsHpCount[s]) {
+			gsHpKey[s] = code;
+			gsHpCount[s] = 1;
+			return;
+		}
+		if (gsHpKey[s] == code) {
+			++gsHpCount[s];
+			return;
+		}
+	}
+	++gsHpDropped;
+}
+
+static void _gsTrWrite(void) {
+	FILE* f = fopen("sdmc:/3ds/mgba/train.log", "w");
+	if (!f) {
+		return;
+	}
+	fprintf(f, "# training: frames=%lu slow(>%.1f ms)=%lu avg slow %.2f ms, samples=%lu dropped=%lu ringFull=%lu\n",
+	        (unsigned long) gsTrFrames, gsTrThreshold, (unsigned long) gsTrSlow, gsTrSlow ? gsTrSlowMs / gsTrSlow : 0.0,
+	        (unsigned long) gsHpTotal, (unsigned long) gsHpDropped, (unsigned long) gsTrRingFull);
+	fprintf(f, "# all frames by emulation ms: <8");
+	int i;
+	for (i = 1; i < 11; ++i) {
+		fprintf(f, " %d-%d", 6 + 2 * i, 8 + 2 * i);
+	}
+	fprintf(f, " >=28\nH");
+	for (i = 0; i < 12; ++i) {
+		fprintf(f, " %lu", (unsigned long) gsTrHist[i]);
+	}
+	fprintf(f, "\n# slow frames' samples:\n");
+	double total = gsHpTotal ? gsHpTotal : 1;
+	fprintf(f, "frontend %.2f%%\ncpu      %.2f%%\n", 100.0 * gsHpFrontCount / total, 100.0 * gsHpCpuCount / total);
+	for (i = 0; i < GS_HP_EVENTS && gsHpEvName[i]; ++i) {
+		fprintf(f, "event    %.2f%% %s\n", 100.0 * gsHpEvCount[i] / total, gsHpEvName[i]);
+	}
+	static uint32_t pairs[GS_HP_SLOTS][2];
+	int n = 0;
+	int s;
+	for (s = 0; s < GS_HP_SLOTS; ++s) {
+		if (!gsHpCount[s]) {
+			continue;
+		}
+		uint32_t block = (gsHpKey[s] & ~63u) | (gsHpKey[s] & 1u);
+		int j;
+		for (j = 0; j < n && pairs[j][0] != block; ++j) {
+		}
+		if (j == n) {
+			pairs[n][0] = block;
+			pairs[n][1] = 0;
+			++n;
+		}
+		pairs[j][1] += gsHpCount[s];
+	}
+	qsort(pairs, n, sizeof(pairs[0]), _gsHpCmp);
+	fprintf(f, "# top 64-byte blocks (%% of slow frames' samples)\n");
+	for (i = 0; i < n && i < 80; ++i) {
+		fprintf(f, "B %08lX %s %.2f%%\n", (unsigned long) (pairs[i][0] & ~1u), (pairs[i][0] & 1) ? "thumb" : "arm",
+		        100.0 * pairs[i][1] / total);
+	}
+	n = 0;
+	for (s = 0; s < GS_HP_SLOTS; ++s) {
+		if (gsHpCount[s]) {
+			pairs[n][0] = gsHpKey[s];
+			pairs[n][1] = gsHpCount[s];
+			++n;
+		}
+	}
+	qsort(pairs, n, sizeof(pairs[0]), _gsHpCmp);
+	fprintf(f, "# top PCs (%% of slow frames' samples)\n");
+	for (i = 0; i < n && i < 120; ++i) {
+		fprintf(f, "P %08lX %s %.2f%%\n", (unsigned long) (pairs[i][0] & ~1u), (pairs[i][0] & 1) ? "thumb" : "arm",
+		        100.0 * pairs[i][1] / total);
+	}
+	fprintf(f, "# last slow frames: frame ms block share%% (dump = IWRAM saved)\n");
+	uint32_t first = gsTrListN > GS_TR_LIST ? gsTrListN - GS_TR_LIST : 0;
+	uint32_t k;
+	for (k = first; k < gsTrListN; ++k) {
+		const struct GsTrSlow* e = &gsTrList[k % GS_TR_LIST];
+		fprintf(f, "S %lu %.1f %08lX %s %lu%%\n", (unsigned long) e->frame, e->ms, (unsigned long) (e->block & ~1u),
+		        (e->block & 1) ? "thumb" : "arm", (unsigned long) e->share);
+	}
+	fclose(f);
+}
+
+// Whether training is on (train.on, read once): video.c skips determinism checks.
+bool gsTrainActive(void) {
+	if (!gsTrChecked) {
+		gsTrChecked = 1;
+		FILE* on = fopen("sdmc:/3ds/mgba/train.on", "r");
+		if (on) {
+			float t;
+			if (fscanf(on, "%f", &t) == 1 && t > 1.0f) {
+				gsTrThreshold = t;
+			}
+			fclose(on);
+			gsTrOn = true;
+		}
+	}
+	return gsTrOn;
+}
+
+// Each frame's end (gui-runner): `ms` is the frame's emulation time.
+void gsTrainFrame(struct ARMCore* cpu, float ms) {
+	if (!gsTrainActive() || !cpu) {
+		return;
+	}
+	if (!gsHpThread) {
+		gsHpCpu = cpu;
+		memset(gsHpEvName, 0, sizeof(gsHpEvName));
+		gsHpRun = true;
+		gsHpThread = threadCreate(_gsHpThread, NULL, 0x1000, 0x18, 0, false);
+		if (!gsHpThread) {
+			gsHpThread = threadCreate(_gsHpThread, NULL, 0x1000, 0x18, -2, false);
+		}
+		gsHpActive = gsHpThread != NULL;
+		return;
+	}
+	gsHpCpu = cpu;
+	int b = gsTrCur;
+	gsTrCur = b ^ 1;
+	gsTrLen[b ^ 1] = 0;
+	int n = gsTrLen[b];
+	++gsTrFrames;
+	int h = ms < 8.0f ? 0 : ms >= 28.0f ? 11 : 1 + (int) ((ms - 8.0f) / 2.0f);
+	++gsTrHist[h];
+	if (ms > gsTrThreshold && n) {
+		++gsTrSlow;
+		gsTrSlowMs += ms;
+		// The frame's dominant 64-byte block.
+		uint32_t best = 0, bestN = 0;
+		int i, j;
+		for (i = 0; i < n; ++i) {
+			uint32_t c = gsTrRing[b][i];
+			_gsTrAdd(c);
+			if ((c & 0xF0000000u) >= 0xE0000000u) {
+				continue;
+			}
+			uint32_t blk = (c & ~63u) | (c & 1u);
+			uint32_t cnt = 0;
+			for (j = 0; j < n; ++j) {
+				uint32_t d = gsTrRing[b][j];
+				if ((d & 0xF0000000u) < 0xE0000000u && ((d & ~63u) | (d & 1u)) == blk) {
+					++cnt;
+				}
+			}
+			if (cnt > bestN) {
+				bestN = cnt;
+				best = blk;
+			}
+		}
+		struct GsTrSlow* e = &gsTrList[gsTrListN % GS_TR_LIST];
+		e->frame = gsTrFrames;
+		e->ms = ms;
+		e->block = best;
+		e->share = bestN * 100 / n;
+		++gsTrListN;
+		// A new IWRAM block: save IWRAM once for it.
+		if ((best >> 24) == 3 && bestN * 4 >= (uint32_t) n && gsTrDumpedN < GS_TR_DUMPS) {
+			for (i = 0; i < gsTrDumpedN && gsTrDumped[i] != (best & ~1u); ++i) {
+			}
+			if (i == gsTrDumpedN) {
+				gsTrDumped[gsTrDumpedN++] = best & ~1u;
+				char path[64];
+				snprintf(path, sizeof(path), "sdmc:/3ds/mgba/train_iw_%08lX.bin", (unsigned long) (best & ~1u));
+				FILE* f = fopen(path, "wb");
+				if (f) {
+					struct GBA* gba = (struct GBA*) cpu->master;
+					fwrite(gba->memory.iwram, 1, GBA_SIZE_IWRAM, f);
+					fclose(f);
+				}
+			}
+		}
+	}
+	if (gsTrFrames % 1800 == 0) {
+		_gsTrWrite();
+	}
 }
 #endif

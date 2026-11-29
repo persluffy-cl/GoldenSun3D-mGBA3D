@@ -294,6 +294,7 @@ static int gsDetKeyLogEnd = 0;
 static bool gsDetRecording = false;
 static int gsDetDumpAt[8];
 static int gsDetDumpN = 0;
+static int gsDetSaveAt = -1, gsDetSaveSlot = 0;
 
 static void _gsDetKeyLogFlush(void) {
 	char path[64];
@@ -441,6 +442,11 @@ uint16_t gsDeterminismKeys(uint16_t keys) {
 }
 
 void gsDeterminismStart(int slot) {
+	// Training mode (gs_hostprof.c, train.on): normal play, no checks.
+	extern bool gsTrainActive(void);
+	if (gsTrainActive()) {
+		return;
+	}
 	extern bool gsLastFrameWasSlow;
 	// The audio HLE only runs after host-slow frames; keep it off for the
 	// whole check so the result can't depend on host timing.
@@ -451,6 +457,16 @@ void gsDeterminismStart(int slot) {
 	gsDetFrame = 0;
 	gsDetSlot = slot;
 	gsDetKeyLogLen = gsDetKeyLogPos = gsDetKeyLogEnd = 0;
+	// detsave.on "FRAME SLOT": a save state into SLOT at that frame of the
+	// check (gui-runner), to cut a recording's dead time.
+	gsDetSaveAt = -1;
+	FILE* ds = fopen("sdmc:/3ds/mgba/detsave.on", "r");
+	if (ds) {
+		if (fscanf(ds, "%d %d", &gsDetSaveAt, &gsDetSaveSlot) != 2) {
+			gsDetSaveAt = -1;
+		}
+		fclose(ds);
+	}
 	// iwdump.on "F1 F2 ...": IWRAM and EWRAM saved at those frames of the check
 	// (iwram_F.bin / ewram_F.bin), to read code an overlay loads mid-run.
 	gsDetDumpN = 0;
@@ -574,6 +590,15 @@ void gsDeterminismStart(int slot) {
 
 bool gsDeterminismActive(void) {
 	return gsDetFrame >= 0;
+}
+
+// The slot to save a state into after this frame (detsave.on), 0 for none.
+int gsDeterminismSaveSlot(void) {
+	if (gsDetFrame >= 0 && gsDetFrame == gsDetSaveAt) {
+		gsDetSaveAt = -1;
+		return gsDetSaveSlot;
+	}
+	return 0;
 }
 
 // Frame number inside the running check (-1 when none), for perf_history.

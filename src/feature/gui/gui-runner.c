@@ -1749,6 +1749,15 @@ void mGUIRun(struct mGUIRunner* runner, const char* path) {
 #if defined(__3DS__) && (defined(GS_DIAGNOSTICS) || defined(GS_PERF_LOG))
 			extern void gsDeterminismFrame(void);
 			gsDeterminismFrame();
+#ifdef GS_PERF_LOG
+			{
+				extern int gsDeterminismSaveSlot(void);
+				int saveSlot = gsDeterminismSaveSlot();
+				if (saveSlot > 0) {
+					mCoreSaveState(runner->core, saveSlot, SAVESTATE_SCREENSHOT | SAVESTATE_SAVEDATA | SAVESTATE_RTC | SAVESTATE_METADATA);
+				}
+			}
+#endif
 #endif
 #if defined(__3DS__) && defined(GS_PERF_LOG)
 			gsFtLap(GS_FT_DET);
@@ -1781,6 +1790,11 @@ void mGUIRun(struct mGUIRunner* runner, const char* path) {
 					u64 _t3 = svcGetSystemTick();
 					gsDrawMs = (float) ((_t3 - _t2) / CPU_TICKS_PER_MSEC);
 					gsHistoryPush(runner->fps, gsCoreMs - gsRenderMs, gsRenderMs, gsDrawMs, gsDecompMs, gsFrameLimiterMs, gsPostDrawMs, gsTopOfLoopMs, gsAudioMs, gsDmaMs);
+#ifdef GS_PERF_LOG
+					// train.on: the slow frames' profile during normal play (gs_hostprof.c).
+					extern void gsTrainFrame(struct ARMCore* cpu, float ms);
+					gsTrainFrame((struct ARMCore*) runner->core->cpu, gsCoreMs - gsRenderMs);
+#endif
 					gsBattleReport(runner->core, gsCoreMs - gsRenderMs, gsDrawMs, gsAudioMs, gsDmaMs, gsDecompMs);
 					if (gsDetJustEnded) {
 						gsDetJustEnded = false;
