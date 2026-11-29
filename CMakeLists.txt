@@ -315,7 +315,9 @@ endif()
 # using $ENV{USERPROFILE} as a regex replacement hit a CMake string() error
 # in this environment, so this is simplified to a direct string swap).
 string(REPLACE "/home/Ale" "C:/Users/Ale" PGO_NATIVE_BINARY_DIR "${CMAKE_BINARY_DIR}")
-string(REPLACE "/" "\\" PGO_NATIVE_BINARY_DIR "${PGO_NATIVE_BINARY_DIR}")
+# Doubled: make's /bin/sh eats single backslashes ("C:UsersAle..."), which a
+# fresh cache (2026-11-28) showed as every .gcda "not found", i.e. no PGO.
+string(REPLACE "/" "\\\\" PGO_NATIVE_BINARY_DIR "${PGO_NATIVE_BINARY_DIR}")
 set(PGO_PRE_FLAGS "-fprofile-generate=${PGO_DIR} -fprofile-arcs -ftest-coverage -fno-profile-values -DMGBA_PGO_GENERATE=1 -Wl,--no-gc-sections -fprofile-prefix-path=${PGO_NATIVE_BINARY_DIR}")
 # Stage 2 needs the same -fprofile-prefix-path as stage 1, so the filename
 # it looks up for each recompiled TU matches what stage 1 actually wrote
