@@ -260,6 +260,9 @@ struct GsTrSlow {
 	uint32_t share; // % of the frame's samples in that block
 };
 static struct GsTrSlow gsTrList[GS_TR_LIST];
+// The session's 200 slowest frames (unordered: the fastest of them is replaced).
+#define GS_TR_WORST 200
+static struct GsTrSlow gsTrWorst[GS_TR_WORST];
 static uint32_t gsTrListN;
 #define GS_TR_DUMPS 32
 static uint32_t gsTrDumped[GS_TR_DUMPS];
@@ -390,6 +393,15 @@ static void _gsTrWrite(void) {
 		fprintf(f, "P %08lX %s %.2f%%\n", (unsigned long) (pairs[i][0] & ~1u), (pairs[i][0] & 1) ? "thumb" : "arm",
 		        100.0 * pairs[i][1] / total);
 	}
+	int k0;
+	fprintf(f, "# worst frames: frame ms block share%%\n");
+	for (k0 = 0; k0 < GS_TR_WORST; ++k0) {
+		const struct GsTrSlow* e = &gsTrWorst[k0];
+		if (e->frame) {
+			fprintf(f, "W %lu %.1f %08lX %s %lu%%\n", (unsigned long) e->frame, e->ms, (unsigned long) (e->block & ~1u),
+			        (e->block & 1) ? "thumb" : "arm", (unsigned long) e->share);
+		}
+	}
 	fprintf(f, "# last slow frames: frame ms block share%% (dump = IWRAM saved)\n");
 	uint32_t first = gsTrListN > GS_TR_LIST ? gsTrListN - GS_TR_LIST : 0;
 	uint32_t k;
@@ -487,8 +499,20 @@ void gsTrainFrame(struct ARMCore* cpu, float ms) {
 		e->block = best;
 		e->share = bestN * 100 / n;
 		++gsTrListN;
+		// Into the worst list in place of its fastest entry, if slower.
+		{
+			int w, slot = 0;
+			for (w = 1; w < GS_TR_WORST; ++w) {
+				if (gsTrWorst[w].ms < gsTrWorst[slot].ms) {
+					slot = w;
+				}
+			}
+			if (ms > gsTrWorst[slot].ms) {
+				gsTrWorst[slot] = *e;
+			}
+		}
 		// A new IWRAM block: save IWRAM once for it.
-		if ((best >> 24) == 3 && bestN * 4 >= (uint32_t) n && gsTrDumpedN < GS_TR_DUMPS) {
+		if ((best >> 24) == 3 && (best & ~1u) >= 0x03001300u && bestN * 10 >= (uint32_t) n && gsTrDumpedN < GS_TR_DUMPS) {
 			for (i = 0; i < gsTrDumpedN && gsTrDumped[i] != (best & ~1u); ++i) {
 			}
 			if (i == gsTrDumpedN) {
