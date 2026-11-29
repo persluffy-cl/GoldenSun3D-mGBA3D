@@ -933,6 +933,8 @@ void gsHooksSetGame(bool goldenSun, bool gs2) {
 		_gsArmHookMark(0x03001050u, 0x03001050u + 19 * 4u);
 		// ... and its output pass, anywhere in it.
 		_gsArmHookMark(0x03000DB4u, 0x03000DB4u + 45 * 4u);
+		// Its integer square root's loop head (gsTryMixOutJump, as GS1's).
+		_gsArmHookMark(0x030002ECu, 0x030002ECu);
 		// The generated native's block starts (gs_gen/gs2_hooks.inc).
 		GS_GEN_GS2_MARKS();
 		// The battle reward tally's stores (gsRewardPc), Spain and Reloaded 2.

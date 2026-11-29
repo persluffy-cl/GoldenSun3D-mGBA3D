@@ -35,6 +35,9 @@
 #define GS2_MIXLOOP_PC 0x03000B48u
 #define GS_ISQRT_PC 0x030001E8u
 #define GS_ISQRT_EXIT 0x03000210u
+// The Lost Age's copy of the same loop (its ARM_PC range is the generated
+// native's chunk 0x030002D4, the bx pc veneer in front of it).
+#define GS2_ISQRT_PC 0x030002E8u
 
 
 // 0x03000AEC-0x03000B58: the clipping subroutine and the per-word calls.
@@ -1254,7 +1257,7 @@ __attribute__((noinline)) bool gsTryMixOutJump(struct ARMCore* cpu) {
 		gsMixOutStepRuns += steps;
 		return true;
 	}
-	if (pc != GS_ISQRT_PC || !_sigAt(gba, pc, GS_SIG(11, 0x3422C8B9u))) {
+	if ((pc != GS_ISQRT_PC && pc != GS2_ISQRT_PC) || !_sigAt(gba, pc, GS_SIG(11, 0x3422C8B9u))) {
 		return false;
 	}
 	gsnBegin(&b, cpu, gba);
@@ -1269,7 +1272,7 @@ __attribute__((noinline)) bool gsTryMixOutJump(struct ARMCore* cpu) {
 	if (!rounds) {
 		return false;
 	}
-	gsnEnd(&b, cpu, more ? GS_ISQRT_PC : GS_ISQRT_EXIT);
+	gsnEnd(&b, cpu, more ? pc : pc + (GS_ISQRT_EXIT - GS_ISQRT_PC));
 	gsIsqrtRounds += rounds;
 	return true;
 }
