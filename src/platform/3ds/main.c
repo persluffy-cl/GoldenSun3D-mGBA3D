@@ -793,6 +793,10 @@ static void _gsXferUpdate(struct mGUIRunner* runner) {
 static bool gsTopFrozen = false;
 // The snapshot has been taken for the menu that's up.
 static bool gsMenuSnapTaken = false;
+// For perf_history / frames.log (gui-runner): the menu flag read this frame and
+// whether the top screen showed the snapshot.
+uint8_t gsUiMenuFlagNow;
+bool gsTopFrozenNow;
 static mColor* gsMenuSnap = NULL;
 static uint16_t* gsMenuSpriteSnap = NULL;
 static bool gsMenuSnapSprite = false;
@@ -1916,6 +1920,7 @@ static void _prepareForFrame(struct mGUIRunner* runner) {
 		int mode = io[0] & 7;
 		bool mapScreen = mode == 0 && (io[0] & 0xF00) == 0x300 && io[5] == gsUiGame.mapCnt;
 		bool menu = ew[gsUiGame.menu];
+		gsUiMenuFlagNow = ew[gsUiGame.menu];
 		uint8_t layout = 0;
 		if (mode == 1) {
 			bool commands = gsUiGame.phase && ew[gsUiGame.phase] == 2;
@@ -1952,8 +1957,15 @@ static void _prepareForFrame(struct mGUIRunner* runner) {
 		// The first frame out after the menu opened that was rendered with
 		// the UI split (so nothing of the menu on it; the people still
 		// shown: the game hides them only on its full-screen pages): the
-		// latest finished one.
-		if (!menu) {
+		// latest finished one. Kept while the flag drops for a few frames:
+		// La Edad Perdida clears it for one frame between pages (0x02030F02
+		// 25 -> 0 -> 20 entering the Djinn page), and the snapshot taken
+		// again then was of the page, whose graphics overwrite the map's
+		// (the top screen frozen on garbage).
+		static int menuOffFrames;
+		if (menu) {
+			menuOffFrames = 0;
+		} else if (++menuOffFrames > 10) {
 			gsMenuSnapTaken = false;
 		}
 		const struct GsDisplaySlot* last = &gsDisplay[gsFramesRendered & 1];
@@ -2112,6 +2124,7 @@ static void _drawFrame(struct mGUIRunner* runner, bool faded) {
 		gsTopFrozen = _bg0Covered(gba, 0, 20, 300) > 300 || _sceneSprites(gba) * 2 < gsMenuSnapScene;
 	}
 	bool frozen = gsTopFrozen;
+	gsTopFrozenNow = frozen;
 	mColor* frame = frozen ? gsMenuSnap : shown->frame ? shown->frame : outputBuffer;
 	uint16_t* spriteRows = frozen ? gsMenuSpriteSnap : shown->frame ? shown->spriteRows : spriteTexBuffer;
 	const bool* spriteRowUsed = shown->frame ? shown->spriteRowUsed : gsSpriteRowUsed;

@@ -637,6 +637,15 @@ void gsDeterminismFrame(void) {
 				fwrite(gsGbaForDump->memory.wram, 1, GBA_SIZE_EWRAM, f);
 				fclose(f);
 			}
+			// ... and the I/O registers, VRAM and OAM (vid_F.bin: 1 KB + 96 KB + 1 KB).
+			snprintf(path, sizeof(path), "sdmc:/3ds/mgba/vid_%d.bin", gsDetFrame);
+			f = fopen(path, "wb");
+			if (f) {
+				fwrite(gsGbaForDump->memory.io, 1, GBA_SIZE_IO, f);
+				fwrite(gsGbaForDump->video.vram, 1, GBA_SIZE_VRAM, f);
+				fwrite(gsGbaForDump->video.oam.raw, 1, GBA_SIZE_OAM, f);
+				fclose(f);
+			}
 		}
 	}
 	extern bool gsCodeProfOn;

@@ -91,6 +91,9 @@ struct GSHistoryEntry {
 	float topMs;
 	float audioMs;
 	float dmaMs;
+	// The game's menu flag and whether the top screen showed the menu snapshot (main.c).
+	uint8_t menuFlag;
+	bool topFrozen;
 	int16_t underruns;
 	int16_t drops;
 	int16_t minQueued;
@@ -129,6 +132,10 @@ static void gsHistoryPush(float fps, float cpuMs, float renderMs, float drawMs, 
 	gsHistory[gsHistoryIndex].audioMs = audioMs;
 	gsHistory[gsHistoryIndex].dmaMs = dmaMs;
 #ifdef __3DS__
+	extern uint8_t gsUiMenuFlagNow;
+	extern bool gsTopFrozenNow;
+	gsHistory[gsHistoryIndex].menuFlag = gsUiMenuFlagNow;
+	gsHistory[gsHistoryIndex].topFrozen = gsTopFrozenNow;
 	extern int gsAudioUnderrunCount;
 	extern int gsAudioDropCount;
 	extern int gsAudioMinQueued;
@@ -891,13 +898,13 @@ static void gsDumpDetRun(void) {
 		fclose(on);
 		FILE* fl = fopen("sdmc:/3ds/mgba/frames.log", "a");
 		if (fl) {
-			fprintf(fl, "# run of %d frames: detFrame cpuMs drawMs audioMs dmaMs fps\n", n);
+			fprintf(fl, "# run of %d frames: detFrame cpuMs drawMs audioMs dmaMs fps menu frozen\n", n);
 			for (i = gsHistoryCount - 1; i >= 0; --i) {
 				struct GSHistoryEntry* e = &gsHistory[(gsHistoryIndex - 1 - i + GS_HISTORY_SIZE) % GS_HISTORY_SIZE];
 				if (e->detFrame < 0) {
 					continue;
 				}
-				fprintf(fl, "%d %.2f %.2f %.2f %.2f %.1f\n", e->detFrame, e->cpuMs, e->drawMs, e->audioMs, e->dmaMs, e->fps);
+				fprintf(fl, "%d %.2f %.2f %.2f %.2f %.1f %u %d\n", e->detFrame, e->cpuMs, e->drawMs, e->audioMs, e->dmaMs, e->fps, (unsigned) e->menuFlag, (int) e->topFrozen);
 			}
 			fclose(fl);
 		}

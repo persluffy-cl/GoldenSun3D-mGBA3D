@@ -248,6 +248,7 @@ static volatile int gsTrLen[2];
 static volatile int gsTrCur;
 static float gsTrThreshold = 16.0f;
 static int gsTrChecked;
+static bool gsTrStarted;
 static uint32_t gsTrFrames, gsTrSlow, gsTrRingFull;
 static double gsTrSlowMs;
 static uint32_t gsTrHist[12]; // < 8, 8-10, ..., >= 28 ms
@@ -333,8 +334,8 @@ static void _gsTrWrite(void) {
 	if (!f) {
 		return;
 	}
-	fprintf(f, "# training: frames=%lu slow(>%.1f ms)=%lu avg slow %.2f ms, samples=%lu dropped=%lu ringFull=%lu\n",
-	        (unsigned long) gsTrFrames, gsTrThreshold, (unsigned long) gsTrSlow, gsTrSlow ? gsTrSlowMs / gsTrSlow : 0.0,
+	fprintf(f, "# training: sampler %s, frames=%lu slow(>%.1f ms)=%lu avg slow %.2f ms, samples=%lu dropped=%lu ringFull=%lu\n",
+	        gsHpThread ? "on" : "NOT STARTED", (unsigned long) gsTrFrames, gsTrThreshold, (unsigned long) gsTrSlow, gsTrSlow ? gsTrSlowMs / gsTrSlow : 0.0,
 	        (unsigned long) gsHpTotal, (unsigned long) gsHpDropped, (unsigned long) gsTrRingFull);
 	fprintf(f, "# all frames by emulation ms: <8");
 	int i;
@@ -412,6 +413,13 @@ bool gsTrainActive(void) {
 			}
 			fclose(on);
 			gsTrOn = true;
+			// A first line at once: if nothing more ever comes, the per-frame
+			// call (gsTrainFrame) never ran.
+			FILE* f = fopen("sdmc:/3ds/mgba/train.log", "w");
+			if (f) {
+				fprintf(f, "# train.on read (threshold %.1f ms), waiting for frames\n", gsTrThreshold);
+				fclose(f);
+			}
 		}
 	}
 	return gsTrOn;
@@ -422,15 +430,22 @@ void gsTrainFrame(struct ARMCore* cpu, float ms) {
 	if (!gsTrainActive() || !cpu) {
 		return;
 	}
-	if (!gsHpThread) {
+	if (!gsTrStarted) {
+		// Once: the sampler (core 0, as for hostprof.on, else any core), and
+		// a first train.log right away saying how it went. Frames are counted
+		// (histogram, slow list) even without it.
+		gsTrStarted = true;
 		gsHpCpu = cpu;
 		memset(gsHpEvName, 0, sizeof(gsHpEvName));
 		gsHpRun = true;
-		gsHpThread = threadCreate(_gsHpThread, NULL, 0x1000, 0x18, 0, false);
 		if (!gsHpThread) {
-			gsHpThread = threadCreate(_gsHpThread, NULL, 0x1000, 0x18, -2, false);
+			gsHpThread = threadCreate(_gsHpThread, NULL, 0x1000, 0x18, 0, false);
+			if (!gsHpThread) {
+				gsHpThread = threadCreate(_gsHpThread, NULL, 0x1000, 0x18, -2, false);
+			}
 		}
 		gsHpActive = gsHpThread != NULL;
+		_gsTrWrite();
 		return;
 	}
 	gsHpCpu = cpu;

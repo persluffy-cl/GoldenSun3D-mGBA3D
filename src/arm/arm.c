@@ -926,6 +926,11 @@ void ARMRunFake(struct ARMCore* cpu, uint32_t opcode) {
 void gsHooksSetGame(bool goldenSun, bool gs2) {
 	extern void gsJitReset(void);
 	gsJitReset();
+#ifdef GS_PERF_LOG
+	// Training mode (gs_hostprof.c): train.on read at each game load.
+	extern bool gsTrainActive(void);
+	gsTrainActive();
+#endif
 	memset(gsThumbHookPc, 0, sizeof(gsThumbHookPc));
 	memset(gsThumbHookOp, 0, sizeof(gsThumbHookOp));
 	memset(gsArmHookPc, 0, sizeof(gsArmHookPc));
