@@ -917,8 +917,8 @@ static void gsDumpDetRun(void) {
 			fprintf(f, "  mixloop (session): entries=%u unusable=%u stops: ram=%u end=%u unreadable=%u event=%u; resumed=%u gs2mix8=%u (calls=%u pc=%u code=%u seen9A8=%u op=%08X)\n",
 				gsMixLoopFail[5], gsMixLoopFail[0], gsMixLoopFail[1], gsMixLoopFail[2], gsMixLoopFail[3],
 				gsMixLoopFail[4], gsMixLoopFail[6], gs2Mix8Passes, gs2Mix8Dbg[0], gs2Mix8Dbg[1], gs2Mix8Dbg[2], gs2Mix8Dbg[3], (unsigned) gs2Mix8SeenOp);
-			extern unsigned gs2OutPasses, gs2SynthSteps, gsPsgHoldBatches, gsPsgHoldMiss;
-			fprintf(f, "  gs2 (session): out=%u synth=%u | psg held batches=%u not=%u\n", gs2OutPasses, gs2SynthSteps,
+			extern unsigned gs2OutPasses, gs2OutSteps, gs2SynthSteps, gsPsgHoldBatches, gsPsgHoldMiss;
+			fprintf(f, "  gs2 (session): out=%u outSteps=%u synth=%u | psg held batches=%u not=%u\n", gs2OutPasses, gs2OutSteps, gs2SynthSteps,
 				gsPsgHoldBatches, gsPsgHoldMiss);
 			extern unsigned gsJitStats[8];
 			extern uint64_t gsJitTranslateTicks;
@@ -1741,6 +1741,9 @@ void mGUIRun(struct mGUIRunner* runner, const char* path) {
 				if (gsDeterminismActive()) {
 					gsFtPhase = gsDeterminismInBattle() ? 1 : 0;
 				}
+				// hostprof.on "m" / "b" samples only map / battle frames.
+				extern volatile int gsHostPhase;
+				gsHostPhase = gsFtPhase;
 			}
 #endif
 			if (runner->drawFrame) {

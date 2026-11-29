@@ -21,6 +21,10 @@
 
 volatile const char* gsHostEvent = NULL;
 volatile int gsHostFront = 1;
+// The determinism check's phase of this frame (0 map, 1 battle, -1 none) and
+// the one hostprof.on asks for ("m" / "b"; -2 all).
+volatile int gsHostPhase = -1;
+static int gsHpWant = -2;
 
 static struct ARMCore* volatile gsHpCpu;
 static volatile bool gsHpActive;
@@ -44,6 +48,9 @@ static uint32_t gsHpCount[GS_HP_SLOTS];
 static uint32_t gsHpDropped;
 
 static void _gsHpSample(void) {
+	if (gsHpWant != -2 && gsHostPhase != gsHpWant) {
+		return;
+	}
 	++gsHpTotal;
 	if (gsHostFront) {
 		++gsHpFrontCount;
@@ -107,6 +114,8 @@ void gsHostProfStart(struct ARMCore* cpu) {
 	if (!on) {
 		return;
 	}
+	int c = fgetc(on);
+	gsHpWant = c == 'm' ? 0 : c == 'b' ? 1 : -2;
 	fclose(on);
 	gsHpActive = false;
 	gsHpCpu = cpu;

@@ -729,8 +729,9 @@ __attribute__((noinline)) bool gsTryGs2Mix8Jump(struct ARMCore* cpu) {
  * mix words start from the echo (ldrsb r5 * r1 + r5 + r3 * r6, the packed
  * output >> 19) plus the bytes at sl. The game patches the closing bgt to go
  * back to 0x03000DB0 (rounding adds first) or 0x03000DB8. Runs whole passes
- * from those or 0x03000DCC; stops at a pass's head when it would clip (the
- * interpreter clips and comes back at 0x03000DCC) or for the next event.
+ * from those or 0x03000DCC while one fits before the next event, the rest
+ * one instruction at a time; the clipping (0x03000EC0, back at 0x03000DCC)
+ * is the interpreter's.
  */
 #define GS2_OUT_ADDS 0x03000DB0u
 #define GS2_OUT_CHECK 0x03000DB8u
@@ -771,10 +772,341 @@ static bool _gs2OutMemOk(struct GsNative* b) {
 	return !(m & 3) && gsnRam(m) && (m >> BASE_OFFSET) == ((m + 15) >> BASE_OFFSET);
 }
 
+// One whole pass from `*pc` (ADDS, CHECK or BODY) back to `head` or out of
+// the loop (GS2_OUT_EXIT). False when it would clip (left at CHECK: the
+// interpreter's) or its memory isn't plain (left at BODY: the stepper's).
+static bool _gs2OutPass(struct GsNative* b, uint32_t* pc, uint32_t head) {
+	uint32_t* r = b->r;
+	if (*pc == GS2_OUT_ADDS) {
+		// add r2, r2, lr, lsr #9; add r4, r4, lr, lsr #9
+		r[2] += r[14] >> 9;
+		r[4] += r[14] >> 9;
+		b->cycles += 2 * b->p;
+		*pc = GS2_OUT_CHECK;
+	}
+	if (*pc == GS2_OUT_CHECK) {
+		// eor ip, r2, r2, lsl #1; ands ip, ip, lr; eoreq ip, r4, r4, lsl #1;
+		// andseq ip, ip, lr; bne (clip): left to the interpreter.
+		uint32_t t2 = (r[2] ^ (r[2] << 1)) & r[14];
+		uint32_t t4 = (r[4] ^ (r[4] << 1)) & r[14];
+		if (t2 || t4) {
+			return false;
+		}
+		r[12] = 0;
+		b->n = false;
+		b->z = true;
+		b->cycles += 5 * b->p;
+		*pc = GS2_OUT_BODY;
+	}
+	if (!_gs2OutMemOk(b)) {
+		return false;
+	}
+	uint32_t lr = r[14], m8 = r[8];
+	// Round and pack the left (r2) and right (r4) pairs.
+	uint32_t ip = r[2] & lr;
+	ip = r[2] + (ip >> 9);
+	r[2] = ip - (lr >> 9);
+	ip = m8 & _gs2Ror(ip, 15);
+	r[7] = m8 & _gs2Ror(r[2], 15);
+	ip = r[7] | (ip >> 8);
+	uint32_t fp = r[4] & lr;
+	fp = r[4] + (fp >> 9);
+	r[4] = fp - (lr >> 9);
+	fp = m8 & _gs2Ror(fp, 15);
+	r[7] = m8 & _gs2Ror(r[4], 15);
+	r[7] = r[7] | (fp >> 8);
+	b->cycles += 12 * b->p;
+	// The echo: ldrsb r2, [r5]; mul; ldrsb r4, [r5, #2]; mul;
+	// ldrsb fp, [r5, r3]!; mla; ldrsb fp, [r5, #2]!; mla
+	r[2] = (uint32_t) (int8_t) gsnLoad8(b, r[5]);
+	r[2] = gsnMul(b, r[1], r[2]);
+	r[4] = (uint32_t) (int8_t) gsnLoad8(b, r[5] + 2);
+	r[4] = gsnMul(b, r[1], r[4]);
+	r[5] += r[3];
+	fp = (uint32_t) (int8_t) gsnLoad8(b, r[5]);
+	r[2] = gsnMla(b, r[6], fp, r[2]);
+	r[5] += 2;
+	fp = (uint32_t) (int8_t) gsnLoad8(b, r[5]);
+	r[4] = gsnMla(b, r[6], fp, r[4]);
+	// strh r7, [r5], #-2; strh ip, [r5], -r3; then the packed word at r5
+	_gs2Store16(b, r[5], r[7]);
+	r[5] -= 2;
+	_gs2Store16(b, r[5], ip);
+	r[5] -= r[3];
+	r[7] &= ~0xFFFFu;
+	r[7] |= ip >> 16;
+	b->cycles += 3 * b->p;
+	gsnStore32(b, r[5], r[7]);
+	r[5] += 4;
+	// and r7, r7, r8; add r7, r7, r7, lsr #7; add r4, r4, r7, asr #19;
+	// rors r7, r7, #16; add r2, r2, r7, asr #19
+	r[7] &= m8;
+	r[7] += r[7] >> 7;
+	r[4] += (uint32_t) ((int32_t) r[7] >> 19);
+	r[7] = _gs2Ror(r[7], 16);
+	b->n = r[7] >> 31;
+	b->z = !r[7];
+	b->c = r[7] >> 31;
+	r[2] += (uint32_t) ((int32_t) r[7] >> 19);
+	b->cycles += 5 * b->p;
+	// ldrsb fp, [sl], #2; add r2, r2, fp, lsl #21 (twice, into r4)
+	fp = (uint32_t) (int8_t) gsnLoad8Any(b, r[10]);
+	r[10] += 2;
+	r[2] += fp << 21;
+	fp = (uint32_t) (int8_t) gsnLoad8Any(b, r[10]);
+	r[10] += 2;
+	r[4] += fp << 21;
+	b->cycles += 2 * b->p;
+	r[11] = fp;
+	r[12] = ip;
+	// stmia r0!, {r2, r4}; subs r9, r9, #2; ldmgt r0, {r2, r4}; bgt
+	gsnStoreMask(b, r[0], 0x14);
+	r[0] += 8;
+	r[9] = gsnSubs(b, r[9], 2);
+	b->cycles += b->p;
+	bool more = gsnGt(b);
+	if (more) {
+		gsnLoadMask(b, r[0], 0x14);
+	} else {
+		b->cycles += b->p;
+	}
+	gsnBranch(b, more);
+	*pc = more ? head : GS2_OUT_EXIT;
+	return true;
+}
+
+unsigned gs2OutSteps = 0;
+
+// The pass one instruction at a time (the one an event falls in, and the
+// rest of it after the event): the instruction at `*pc`, exactly as the
+// interpreter runs it. False (nothing done) where the interpreter has to:
+// the clipping branch taken, or an access that isn't plain RAM.
+static bool _gs2OutStep(struct GsNative* b, uint32_t* pc, uint32_t head) {
+	uint32_t* r = b->r;
+	uint32_t a;
+	switch (*pc) {
+	case 0x03000DB0u: // add r2, r2, lr, lsr #9
+		r[2] += r[14] >> 9;
+		break;
+	case 0x03000DB4u: // add r4, r4, lr, lsr #9
+		r[4] += r[14] >> 9;
+		break;
+	case 0x03000DB8u: // eor ip, r2, r2, lsl #1
+		r[12] = r[2] ^ (r[2] << 1);
+		break;
+	case 0x03000DBCu: // ands ip, ip, lr (shifter carry: C as it was)
+		r[12] &= r[14];
+		b->n = r[12] >> 31;
+		b->z = !r[12];
+		break;
+	case 0x03000DC0u: // eoreq ip, r4, r4, lsl #1
+		if (b->z) {
+			r[12] = r[4] ^ (r[4] << 1);
+		}
+		break;
+	case 0x03000DC4u: // andseq ip, ip, lr
+		if (b->z) {
+			r[12] &= r[14];
+			b->n = r[12] >> 31;
+			b->z = !r[12];
+		}
+		break;
+	case 0x03000DC8u: // bne 0x03000EC0 (clipping): the interpreter's
+		if (!b->z) {
+			return false;
+		}
+		break;
+	case 0x03000DCCu: // and ip, r2, lr
+		r[12] = r[2] & r[14];
+		break;
+	case 0x03000DD0u: // add ip, r2, ip, lsr #9
+		r[12] = r[2] + (r[12] >> 9);
+		break;
+	case 0x03000DD4u: // sub r2, ip, lr, lsr #9
+		r[2] = r[12] - (r[14] >> 9);
+		break;
+	case 0x03000DD8u: // and ip, r8, ip, ror #15
+		r[12] = r[8] & _gs2Ror(r[12], 15);
+		break;
+	case 0x03000DDCu: // and r7, r8, r2, ror #15
+		r[7] = r[8] & _gs2Ror(r[2], 15);
+		break;
+	case 0x03000DE0u: // orr ip, r7, ip, lsr #8
+		r[12] = r[7] | (r[12] >> 8);
+		break;
+	case 0x03000DE4u: // and fp, r4, lr
+		r[11] = r[4] & r[14];
+		break;
+	case 0x03000DE8u: // add fp, r4, fp, lsr #9
+		r[11] = r[4] + (r[11] >> 9);
+		break;
+	case 0x03000DECu: // sub r4, fp, lr, lsr #9
+		r[4] = r[11] - (r[14] >> 9);
+		break;
+	case 0x03000DF0u: // and fp, r8, fp, ror #15
+		r[11] = r[8] & _gs2Ror(r[11], 15);
+		break;
+	case 0x03000DF4u: // and r7, r8, r4, ror #15
+		r[7] = r[8] & _gs2Ror(r[4], 15);
+		break;
+	case 0x03000DF8u: // orr r7, r7, fp, lsr #8
+		r[7] = r[7] | (r[11] >> 8);
+		break;
+	case 0x03000DFCu: // ldrsb r2, [r5]
+		if (!gsnRam(r[5])) {
+			return false;
+		}
+		r[2] = (uint32_t) (int8_t) gsnLoad8(b, r[5]);
+		goto counted;
+	case 0x03000E00u: // mul r2, r1, r2
+		r[2] = gsnMul(b, r[1], r[2]);
+		goto counted;
+	case 0x03000E04u: // ldrsb r4, [r5, #2]
+		if (!gsnRam(r[5] + 2)) {
+			return false;
+		}
+		r[4] = (uint32_t) (int8_t) gsnLoad8(b, r[5] + 2);
+		goto counted;
+	case 0x03000E08u: // mul r4, r1, r4
+		r[4] = gsnMul(b, r[1], r[4]);
+		goto counted;
+	case 0x03000E0Cu: // ldrsb fp, [r5, r3]!
+		a = r[5] + r[3];
+		if (!gsnRam(a)) {
+			return false;
+		}
+		r[5] = a;
+		r[11] = (uint32_t) (int8_t) gsnLoad8(b, a);
+		goto counted;
+	case 0x03000E10u: // mla r2, r6, fp, r2
+		r[2] = gsnMla(b, r[6], r[11], r[2]);
+		goto counted;
+	case 0x03000E14u: // ldrsb fp, [r5, #2]!
+		a = r[5] + 2;
+		if (!gsnRam(a)) {
+			return false;
+		}
+		r[5] = a;
+		r[11] = (uint32_t) (int8_t) gsnLoad8(b, a);
+		goto counted;
+	case 0x03000E18u: // mla r4, r6, fp, r4
+		r[4] = gsnMla(b, r[6], r[11], r[4]);
+		goto counted;
+	case 0x03000E1Cu: // strh r7, [r5], #-2
+		if (!gsnRam(r[5])) {
+			return false;
+		}
+		_gs2Store16(b, r[5], r[7]);
+		r[5] -= 2;
+		goto counted;
+	case 0x03000E20u: // strh ip, [r5], -r3
+		if (!gsnRam(r[5])) {
+			return false;
+		}
+		_gs2Store16(b, r[5], r[12]);
+		r[5] -= r[3];
+		goto counted;
+	case 0x03000E24u: // bic r7, r7, #255
+		r[7] &= ~0xFFu;
+		break;
+	case 0x03000E28u: // bic r7, r7, #65280
+		r[7] &= ~0xFF00u;
+		break;
+	case 0x03000E2Cu: // orr r7, r7, ip, lsr #16
+		r[7] |= r[12] >> 16;
+		break;
+	case 0x03000E30u: // str r7, [r5], #4
+		if (!gsnRam(r[5])) {
+			return false;
+		}
+		gsnStore32(b, r[5], r[7]);
+		r[5] += 4;
+		goto counted;
+	case 0x03000E34u: // and r7, r7, r8
+		r[7] &= r[8];
+		break;
+	case 0x03000E38u: // add r7, r7, r7, lsr #7
+		r[7] += r[7] >> 7;
+		break;
+	case 0x03000E3Cu: // add r4, r4, r7, asr #19
+		r[4] += (uint32_t) ((int32_t) r[7] >> 19);
+		break;
+	case 0x03000E40u: // rors r7, r7, #16
+		r[7] = _gs2Ror(r[7], 16);
+		b->n = r[7] >> 31;
+		b->z = !r[7];
+		b->c = r[7] >> 31;
+		break;
+	case 0x03000E44u: // add r2, r2, r7, asr #19
+		r[2] += (uint32_t) ((int32_t) r[7] >> 19);
+		break;
+	case 0x03000E48u: // ldrsb fp, [sl], #2 (both)
+	case 0x03000E50u:
+		if (!gsnReadable8(b, r[10])) {
+			return false;
+		}
+		r[11] = (uint32_t) (int8_t) gsnLoad8Any(b, r[10]);
+		r[10] += 2;
+		goto counted;
+	case 0x03000E4Cu: // add r2, r2, fp, lsl #21
+		r[2] += r[11] << 21;
+		break;
+	case 0x03000E54u: // add r4, r4, fp, lsl #21
+		r[4] += r[11] << 21;
+		break;
+	case 0x03000E58u: // stmia r0!, {r2, r4}
+		if (!gsnRam(r[0]) || (r[0] >> BASE_OFFSET) != ((r[0] + 7) >> BASE_OFFSET)) {
+			return false;
+		}
+		gsnStoreMask(b, r[0], 0x14);
+		r[0] += 8;
+		goto counted;
+	case 0x03000E5Cu: // subs r9, r9, #2
+		r[9] = gsnSubs(b, r[9], 2);
+		break;
+	case 0x03000E60u: // ldmgt r0, {r2, r4}
+		if (!gsnGt(b)) {
+			break;
+		}
+		if (!gsnRam(r[0]) || (r[0] >> BASE_OFFSET) != ((r[0] + 7) >> BASE_OFFSET)) {
+			return false;
+		}
+		gsnLoadMask(b, r[0], 0x14);
+		goto counted;
+	case 0x03000E64u: { // bgt head
+		bool more = gsnGt(b);
+		gsnBranch(b, more);
+		*pc = more ? head : GS2_OUT_EXIT;
+		++gs2OutSteps;
+		return true;
+	}
+	default:
+		return false;
+	}
+	b->cycles += b->p;
+counted:
+	*pc += WORD_SIZE_ARM;
+	++gs2OutSteps;
+	return true;
+}
+
+// Entered at any instruction of the pass (arm.c marks 0x03000DB0-0x03000E64):
+// whole passes while one fits before the next event, and the pass an event
+// falls in one instruction at a time up to it, so the interpreter runs none
+// of it (before, it ran the pass an event fell in and the next one in full).
 __attribute__((noinline)) bool gsTryGs2OutJump(struct ARMCore* cpu) {
 	struct GBA* gba = (struct GBA*) cpu->master;
 	uint32_t pc = cpu->gprs[ARM_PC] - WORD_SIZE_ARM;
-	if ((pc != GS2_OUT_ADDS && pc != GS2_OUT_CHECK && pc != GS2_OUT_BODY) || !gsHleMixOutEnabled || !gsnUsable(cpu, gba) ||
+	bool stepping = true;
+#ifdef GS_PERF_LOG
+	// natmask / actab gate 26 off: whole passes only, from a pass's head (the A/B).
+	extern uint32_t gsNatMask;
+	stepping = (gsNatMask >> 26) & 1;
+	if (!stepping && pc != GS2_OUT_ADDS && pc != GS2_OUT_CHECK && pc != GS2_OUT_BODY) {
+		return false;
+	}
+#endif
+	if (pc - GS2_OUT_ADDS > GS2_OUT_EXIT - WORD_SIZE_ARM - GS2_OUT_ADDS || !gsHleMixOutEnabled || !gsnUsable(cpu, gba) ||
 	    !_sigAt(gba, GS2_OUT_ADDS, GS_SIG(45, 0x72FE77CEu))) {
 		return false;
 	}
@@ -790,119 +1122,30 @@ __attribute__((noinline)) bool gsTryGs2OutJump(struct ARMCore* cpu) {
 	}
 	struct GsNative b;
 	gsnBegin(&b, cpu, gba);
-	uint32_t* r = b.r;
+	const int32_t start = b.cycles;
+	const int32_t ne = cpu->nextEvent;
 	int32_t w = b.ew32 > b.ew16 ? b.ew32 : b.ew16;
-	int32_t sw = gsnLoad8Wait(&b, r[10]);
+	int32_t sw = gsnLoad8Wait(&b, b.r[10]);
 	int32_t passMax = 48 * b.p + 16 * b.ns + 4 * (2 + w) + 2 * (sw + 2) + 18 + 3 * (1 + w) + 2 * (2 + 2 * (2 + w)) + b.branch;
-	uint32_t entry = pc;
 	unsigned passes = 0;
-	bool done = false;
-	while (!done && b.cycles + passMax <= cpu->nextEvent) {
-		if (pc == GS2_OUT_ADDS) {
-			// add r2, r2, lr, lsr #9; add r4, r4, lr, lsr #9
-			r[2] += r[14] >> 9;
-			r[4] += r[14] >> 9;
-			b.cycles += 2 * b.p;
-			pc = GS2_OUT_CHECK;
-		}
-		if (pc == GS2_OUT_CHECK) {
-			// eor ip, r2, r2, lsl #1; ands ip, ip, lr; eoreq ip, r4, r4, lsl #1;
-			// andseq ip, ip, lr; bne (clip): left to the interpreter.
-			uint32_t t2 = (r[2] ^ (r[2] << 1)) & r[14];
-			uint32_t t4 = (r[4] ^ (r[4] << 1)) & r[14];
-			if (t2 || t4) {
-				break;
+	while (pc != GS2_OUT_EXIT) {
+		if ((pc == GS2_OUT_ADDS || pc == GS2_OUT_CHECK || pc == GS2_OUT_BODY) && b.cycles + passMax <= ne) {
+			if (_gs2OutPass(&b, &pc, head)) {
+				++passes;
+				continue;
 			}
-			r[12] = 0;
-			b.n = false;
-			b.z = true;
-			b.cycles += 5 * b.p;
-			pc = GS2_OUT_BODY;
+			if (pc != GS2_OUT_BODY) {
+				break; // it clips: the interpreter's
+			}
 		}
-		if (!_gs2OutMemOk(&b)) {
+		if (!stepping || b.cycles >= ne || !_gs2OutStep(&b, &pc, head)) {
 			break;
 		}
-		uint32_t lr = r[14], m8 = r[8];
-		// Round and pack the left (r2) and right (r4) pairs.
-		uint32_t ip = r[2] & lr;
-		ip = r[2] + (ip >> 9);
-		r[2] = ip - (lr >> 9);
-		ip = m8 & _gs2Ror(ip, 15);
-		r[7] = m8 & _gs2Ror(r[2], 15);
-		ip = r[7] | (ip >> 8);
-		uint32_t fp = r[4] & lr;
-		fp = r[4] + (fp >> 9);
-		r[4] = fp - (lr >> 9);
-		fp = m8 & _gs2Ror(fp, 15);
-		r[7] = m8 & _gs2Ror(r[4], 15);
-		r[7] = r[7] | (fp >> 8);
-		b.cycles += 12 * b.p;
-		// The echo: ldrsb r2, [r5]; mul; ldrsb r4, [r5, #2]; mul;
-		// ldrsb fp, [r5, r3]!; mla; ldrsb fp, [r5, #2]!; mla
-		r[2] = (uint32_t) (int8_t) gsnLoad8(&b, r[5]);
-		r[2] = gsnMul(&b, r[1], r[2]);
-		r[4] = (uint32_t) (int8_t) gsnLoad8(&b, r[5] + 2);
-		r[4] = gsnMul(&b, r[1], r[4]);
-		r[5] += r[3];
-		fp = (uint32_t) (int8_t) gsnLoad8(&b, r[5]);
-		r[2] = gsnMla(&b, r[6], fp, r[2]);
-		r[5] += 2;
-		fp = (uint32_t) (int8_t) gsnLoad8(&b, r[5]);
-		r[4] = gsnMla(&b, r[6], fp, r[4]);
-		// strh r7, [r5], #-2; strh ip, [r5], -r3; then the packed word at r5
-		_gs2Store16(&b, r[5], r[7]);
-		r[5] -= 2;
-		_gs2Store16(&b, r[5], ip);
-		r[5] -= r[3];
-		r[7] &= ~0xFFFFu;
-		r[7] |= ip >> 16;
-		b.cycles += 3 * b.p;
-		gsnStore32(&b, r[5], r[7]);
-		r[5] += 4;
-		// and r7, r7, r8; add r7, r7, r7, lsr #7; add r4, r4, r7, asr #19;
-		// rors r7, r7, #16; add r2, r2, r7, asr #19
-		r[7] &= m8;
-		r[7] += r[7] >> 7;
-		r[4] += (uint32_t) ((int32_t) r[7] >> 19);
-		r[7] = _gs2Ror(r[7], 16);
-		b.n = r[7] >> 31;
-		b.z = !r[7];
-		b.c = r[7] >> 31;
-		r[2] += (uint32_t) ((int32_t) r[7] >> 19);
-		b.cycles += 5 * b.p;
-		// ldrsb fp, [sl], #2; add r2, r2, fp, lsl #21 (twice, into r4)
-		fp = (uint32_t) (int8_t) gsnLoad8Any(&b, r[10]);
-		r[10] += 2;
-		r[2] += fp << 21;
-		fp = (uint32_t) (int8_t) gsnLoad8Any(&b, r[10]);
-		r[10] += 2;
-		r[4] += fp << 21;
-		b.cycles += 2 * b.p;
-		r[11] = fp;
-		r[12] = ip;
-		// stmia r0!, {r2, r4}; subs r9, r9, #2; ldmgt r0, {r2, r4}; bgt
-		gsnStoreMask(&b, r[0], 0x14);
-		r[0] += 8;
-		r[9] = gsnSubs(&b, r[9], 2);
-		b.cycles += b.p;
-		bool more = gsnGt(&b);
-		if (more) {
-			gsnLoadMask(&b, r[0], 0x14);
-		} else {
-			b.cycles += b.p;
-		}
-		gsnBranch(&b, more);
-		++passes;
-		if (more) {
-			pc = head;
-		} else {
-			done = true;
-		}
 	}
-	if (!passes && pc == entry) {
+	if (b.cycles == start) {
 		return false;
 	}
-	gsnEnd(&b, cpu, done ? GS2_OUT_EXIT : pc);
+	gsnEnd(&b, cpu, pc);
 	gs2OutPasses += passes;
 	return true;
 }
