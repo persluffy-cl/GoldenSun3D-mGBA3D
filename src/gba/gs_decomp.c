@@ -564,6 +564,7 @@ static inline uint32_t _aRorR(uint32_t v, uint32_t s, bool c, uint32_t* co) {
 
 #include "gs_gen/gs2_fmt2.inc"
 #include "gs_gen/gs2_lz01.inc"
+#include "gs_gen/gs2_menurot.inc"
 
 // The generated natives (tools/gen_arm_native.py, position independent:
 // the game's overlays load these routines at different addresses by area),
@@ -585,6 +586,10 @@ static const struct GsArmGen gsArmGens[] = {
 	{ _armGenGs2Lz01, GS_ARMGEN_GS2LZ01_WORDS, GS_ARMGEN_GS2LZ01_SIG, GS_ARMGEN_GS2LZ01_HINT_0,
 	  { GS_ARMGEN_GS2LZ01_AT_48, GS_ARMGEN_GS2LZ01_AT_258, GS_ARMGEN_GS2LZ01_AT_270 },
 	  { GS_ARMGEN_GS2LZ01_HINT_48, GS_ARMGEN_GS2LZ01_HINT_258, GS_ARMGEN_GS2LZ01_HINT_270 } },
+	// Not a decompressor: the rotate / scale tile drawer the menu opens with.
+	{ _armGenGs2MenuRot, GS_ARMGEN_GS2MENUROT_WORDS, GS_ARMGEN_GS2MENUROT_SIG, GS_ARMGEN_GS2MENUROT_HINT_0,
+	  { GS_ARMGEN_GS2MENUROT_AT_10, GS_ARMGEN_GS2MENUROT_AT_34 },
+	  { GS_ARMGEN_GS2MENUROT_HINT_10, GS_ARMGEN_GS2MENUROT_HINT_34 } },
 };
 #define GS_ARMGENS (sizeof(gsArmGens) / sizeof(*gsArmGens))
 static uint32_t gsArmGenOkBase[GS_ARMGENS], gsArmGenOkGen[GS_ARMGENS];
@@ -609,7 +614,60 @@ unsigned gsArmChecks, gsArmCheckBad;
 static struct ARMCore gsArmCheckIn, gsArmCheckNat;
 static uint8_t gsArmCheckBytes[0x10000];
 
+// armcheck.on "2": one instruction at a time (the native with nextEvent one
+// cycle ahead runs exactly one), each against one interpreter step; the first
+// instruction that differs is logged with its opcode, then checks stop.
+static bool _armSteppedCheck(struct ARMCore* cpu, const struct GsArmGen* g, uint32_t pc, uint32_t base) {
+	const int32_t ne = cpu->nextEvent;
+	unsigned steps = 0;
+	while (cpu->cycles < ne && cpu->gprs[ARM_PC] - WORD_SIZE_ARM - base < g->words * 4u && steps < 100000) {
+		uint32_t at = cpu->gprs[ARM_PC] - WORD_SIZE_ARM;
+		uint32_t op = cpu->prefetch[0];
+		gsArmCheckIn = *cpu;
+		cpu->nextEvent = cpu->cycles + 1;
+		bool ran = g->run(cpu, at, base);
+		cpu->nextEvent = ne;
+		gsArmCheckNat = *cpu;
+		*cpu = gsArmCheckIn;
+		gsArmStep1(cpu);
+		++steps;
+		if (!ran) {
+			continue; // the interpreter's own instruction (stop_before)
+		}
+		char d[400];
+		int n = 0;
+		int i;
+		for (i = 0; i < 16; ++i) {
+			if (cpu->gprs[i] != gsArmCheckNat.gprs[i] && n < (int) sizeof(d) - 40) {
+				n += snprintf(d + n, sizeof(d) - n, " r%d %08X/%08X", i, (unsigned) gsArmCheckNat.gprs[i], (unsigned) cpu->gprs[i]);
+			}
+		}
+		if (cpu->cpsr.packed != gsArmCheckNat.cpsr.packed) {
+			n += snprintf(d + n, sizeof(d) - n, " cpsr %08X/%08X", (unsigned) gsArmCheckNat.cpsr.packed, (unsigned) cpu->cpsr.packed);
+		}
+		if (cpu->cycles != gsArmCheckNat.cycles) {
+			n += snprintf(d + n, sizeof(d) - n, " cyc %d/%d", (int) (gsArmCheckNat.cycles - gsArmCheckIn.cycles), (int) (cpu->cycles - gsArmCheckIn.cycles));
+		}
+		if (n) {
+			++gsArmCheckBad;
+			FILE* f = fopen("sdmc:/3ds/mgba/armcheck.log", "a");
+			if (f) {
+				fprintf(f, "STEP %08X (+%X) op %08X; native/interp:%s\n", (unsigned) at, (unsigned) (at - base), (unsigned) op, d);
+				fclose(f);
+			}
+			gsArmCheckOn = 0;
+			break;
+		}
+	}
+	++gsArmChecks;
+	(void) pc;
+	return steps > 0;
+}
+
 static bool _armChecked(struct ARMCore* cpu, const struct GsArmGen* g, uint32_t pc, uint32_t base) {
+	if (gsArmCheckOn == 2) {
+		return _armSteppedCheck(cpu, g, pc, base);
+	}
 	gsArmCheckIn = *cpu;
 	uint32_t dst0 = cpu->gprs[1];
 	if (!g->run(cpu, pc, base)) {
@@ -727,6 +785,7 @@ bool gsTryGs2DecompJump(struct ARMCore* cpu) {
 		FILE* on = fopen("sdmc:/3ds/mgba/armcheck.on", "r");
 		gsArmCheckOn = on != NULL;
 		if (on) {
+			gsArmCheckOn = fgetc(on) == '2' ? 2 : 1;
 			fclose(on);
 		}
 	}

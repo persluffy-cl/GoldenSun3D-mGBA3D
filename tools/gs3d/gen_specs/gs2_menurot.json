@@ -1,0 +1,9 @@
+{
+ "name": "Gs2MenuRot",
+ "comment": "La Edad Perdida's rotate/scale tile drawer (opening the menu), loaded into the IWRAM overlay at 0x03005418. Return bx left to the interpreter.",
+ "base": "0x03005418",
+ "end": "0x0300567C",
+ "stop_before": ["0x03005678"],
+ "hints": ["0x03005428", "0x0300544C"],
+ "out": "../../../src/gba/gs_gen/gs2_menurot.inc"
+}
