@@ -1146,9 +1146,17 @@ static void _worldInit(void) {
 // The game's picture, on each game load: from the SD card, where it is saved
 // the first time the game's map screen is opened (no picture from the game
 // ships with the emulator).
+static void _worldSave(void);
 static void _worldReset(bool gs2) {
 	if (!mmWorldOk) {
 		return;
+	}
+	// Also run when the game resumes (closing the settings menu): what La
+	// Edad Perdida's map screen showed since the last save is written first,
+	// or reloading the file would lose it.
+	if (mmWorldDirty) {
+		mmWorldDirty = false;
+		_worldSave();
 	}
 	mmWPW = gs2 ? MM_WORLD_W * 2 : MM_WORLD_W;
 	mmWPH = gs2 ? MM_WORLD_H * 2 : MM_WORLD_H;
