@@ -351,7 +351,7 @@ void gsMinimapGameLoaded(struct mCore* core, int sprites) {
 		mmAActorStep = 0x80;
 		mmABgPal = 0x342EC;
 		mmAObjPal = 0x344AC;
-		mmAMenu = 0x30F02;
+		mmAMenu = 0x3015A; // the menu flag (main.c gsUiGame.menu)
 		mmAObjs = 0x03001300;
 	} else {
 		mmAMap = 0x408;

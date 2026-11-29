@@ -285,7 +285,7 @@ static void _gsLeaderSetup(struct mGUIRunner* runner) {
 	bool gs2 = gsRomIsGs2((const char*) &cart->id, romSize);
 	if (gs2) {
 		gsL = (struct GSLeaderGame) {
-			.table = 0x300000, .chars = 8, .base = 4, .party = 0x458, .states = 0x000C, .menu = 0x30F02, .menu2 = 0x30F02,
+			.table = 0x300000, .chars = 8, .base = 4, .party = 0x458, .states = 0x000C, .menu = 0x3015A, .menu2 = 0x3015A,
 			.frames = 204, .anims = 31, .gs2 = true
 		};
 	} else if (gsIsGoldenSun) {
@@ -1283,7 +1283,13 @@ static void _gameLoaded(struct mGUIRunner* runner) {
 		if (gsRomIsGs2(info.code, gba->memory.romSize)) {
 			gsEncCounter = 0x498;
 			gsUiGame.on = true;
-			gsUiGame.menu = 0x30F02;
+			// La Edad Perdida's menu flag: 1 while the field menu bar or one
+			// of its pages is up, in towns and on the world map alike (found
+			// from dumps of a recorded route, 2026-11-29). 0x02030F02, used
+			// before, is in the camera / layer data: right on the world map
+			// by chance, 0 under the bar in towns (its HP box then passed for
+			// a dialog and lost its frame with dialog boxes hidden).
+			gsUiGame.menu = 0x3015A;
 			gsUiGame.phase = 0x30003; // the same as Golden Sun's (2 commands, 1 actions)
 			gsUiGame.mapId = 0x420;
 			gsUiGame.mapCnt = 0x8682;

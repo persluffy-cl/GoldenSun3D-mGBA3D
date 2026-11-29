@@ -292,7 +292,7 @@ static int gsDetKeyLogLen = 0;
 static int gsDetKeyLogPos = 0;
 static int gsDetKeyLogEnd = 0;
 static bool gsDetRecording = false;
-static int gsDetDumpAt[8];
+static int gsDetDumpAt[48];
 static int gsDetDumpN = 0;
 static int gsDetSaveAt = -1, gsDetSaveSlot = 0;
 
@@ -472,7 +472,7 @@ void gsDeterminismStart(int slot) {
 	gsDetDumpN = 0;
 	FILE* dump = fopen("sdmc:/3ds/mgba/iwdump.on", "r");
 	if (dump) {
-		while (gsDetDumpN < 8 && fscanf(dump, "%d", &gsDetDumpAt[gsDetDumpN]) == 1) {
+		while (gsDetDumpN < 48 && fscanf(dump, "%d", &gsDetDumpAt[gsDetDumpN]) == 1) {
 			++gsDetDumpN;
 		}
 		fclose(dump);
