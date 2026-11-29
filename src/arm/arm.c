@@ -252,6 +252,8 @@ void ARMRun(struct ARMCore* cpu) {
 extern void gsEntryWatch(struct ARMCore* cpu);
 extern bool gsTryMemcpyLoopJump(struct ARMCore* cpu);
 extern bool gsTryDecompJump(struct ARMCore* cpu);
+extern bool gsTryGs2DecompJump(struct ARMCore* cpu);
+extern uint32_t gsGs2Fmt2ResumePc;
 extern bool gsTryBlendJump(struct ARMCore* cpu);
 extern uint32_t gsBlendResumePc;
 extern bool gsTryMixOutJump(struct ARMCore* cpu);
@@ -718,7 +720,7 @@ void ARMRunLoop(struct ARMCore* cpu) {
 				uint32_t gsOp0 = cpu->prefetch[0];
 				if (LIKELY(!(GS_ARM_HOOK_AT((gsPc >> 2) & GS_ARM_HOOK_PC_MASK) |
 				             GS_ARM_OP_AT(GS_ARM_OP_HASH(gsOp0)) | (gsPc == gsBlendResumePc) |
-				             (gsPc == gsRunResumePc + WORD_SIZE_ARM)))) {
+				             (gsPc == gsRunResumePc + WORD_SIZE_ARM) | (gsPc == gsGs2Fmt2ResumePc)))) {
 					GS_HT_STEP();
 					ARMStep(cpu);
 					continue;
@@ -734,6 +736,16 @@ void ARMRunLoop(struct ARMCore* cpu) {
 #else
 			if (UNLIKELY(cpu->gprs[ARM_PC] == 0x03006108 + WORD_SIZE_ARM) && gsTryDecompJump(cpu)) {
 #endif
+				continue;
+			}
+			// The Lost Age's decompressors for area changes, exact generated
+			// natives (gs_decomp.c): its copy of this one and its format 0 / 1
+			// one, which its overlays load at different addresses, at their loop
+			// heads (by opcode: lsrs r2, r2, #1 / ldrb lr, [r0], #1 / lsls lr, lr,
+			// #1) or where they stopped.
+			if (UNLIKELY(cpu->gprs[ARM_PC] == gsGs2Fmt2ResumePc || cpu->prefetch[0] == 0xE1B020A2u ||
+			             cpu->prefetch[0] == 0xE4D0E001u || cpu->prefetch[0] == 0xE1B0E08Eu) &&
+			    gsTryGs2DecompJump(cpu)) {
 				continue;
 			}
 			// Native loops, entered only on their first opcode so the other
@@ -935,6 +947,10 @@ void gsHooksSetGame(bool goldenSun, bool gs2) {
 		_gsArmHookMark(0x03000DB4u, 0x03000DB4u + 45 * 4u);
 		// Its integer square root's loop head (gsTryMixOutJump, as GS1's).
 		_gsArmHookMark(0x030002ECu, 0x030002ECu);
+		// Its decompressors' loop heads, by opcode (gsTryGs2DecompJump).
+		GS_ARM_OP_MARK(0xE1B020A2u);
+		GS_ARM_OP_MARK(0xE4D0E001u);
+		GS_ARM_OP_MARK(0xE1B0E08Eu);
 		// The generated native's block starts (gs_gen/gs2_hooks.inc).
 		GS_GEN_GS2_MARKS();
 		// The battle reward tally's stores (gsRewardPc), Spain and Reloaded 2.
@@ -962,5 +978,12 @@ bool gsThumbHooked(uint32_t armPc, uint16_t opcode) {
 // generated native, gencheck.on).
 void gsThumbStep1(struct ARMCore* cpu) {
 	ThumbStep(cpu);
+}
+#endif
+
+#ifdef GS_PERF_LOG
+// One ARM interpreter step (gs_decomp.c's lockstep check, armcheck.on).
+void gsArmStep1(struct ARMCore* cpu) {
+	ARMStep(cpu);
 }
 #endif

@@ -1,0 +1,10 @@
+{
+ "name": "Gs2Fmt2",
+ "comment": "La Edad Perdida's copy of the format 2 graphics decompressor (GS1's at 0x03006000), loaded at 0x03005304 for area changes. Return bx left to the interpreter.",
+ "base": "0x03005304",
+ "end": "0x030057F0",
+ "data": [["0x03005344", "0x0300534C"]],
+ "stop_before": ["0x03005310", "0x03005600"],
+ "hints": ["0x0300540C"],
+ "out": "../../../src/gba/gs_gen/gs2_fmt2.inc"
+}

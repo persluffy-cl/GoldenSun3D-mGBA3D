@@ -1,0 +1,9 @@
+{
+ "name": "Gs2Lz01",
+ "comment": "La Edad Perdida's format 0 / 1 decompressor (bit-stream LZ and flag-byte LZ, by the first byte), loaded into the IWRAM overlay at 0x03001304 for area changes. Return bx left to the interpreter.",
+ "base": "0x03001304",
+ "end": "0x030015C8",
+ "stop_before": ["0x03001544"],
+ "hints": ["0x0300134C", "0x0300155C", "0x03001574"],
+ "out": "../../../src/gba/gs_gen/gs2_lz01.inc"
+}

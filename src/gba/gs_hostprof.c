@@ -25,6 +25,9 @@ volatile int gsHostFront = 1;
 // the one hostprof.on asks for ("m" / "b"; -2 all).
 volatile int gsHostPhase = -1;
 static int gsHpWant = -2;
+// hostprof.on "r FIRST END": only the check's frames FIRST <= frame < END.
+static int gsHpLo = -1, gsHpHi = -1;
+extern int gsDeterminismFrameIndex(void);
 
 static struct ARMCore* volatile gsHpCpu;
 static volatile bool gsHpActive;
@@ -50,6 +53,12 @@ static uint32_t gsHpDropped;
 static void _gsHpSample(void) {
 	if (gsHpWant != -2 && gsHostPhase != gsHpWant) {
 		return;
+	}
+	if (gsHpLo >= 0) {
+		int frame = gsDeterminismFrameIndex();
+		if (frame < gsHpLo || frame >= gsHpHi) {
+			return;
+		}
 	}
 	++gsHpTotal;
 	if (gsHostFront) {
@@ -116,6 +125,10 @@ void gsHostProfStart(struct ARMCore* cpu) {
 	}
 	int c = fgetc(on);
 	gsHpWant = c == 'm' ? 0 : c == 'b' ? 1 : -2;
+	gsHpLo = gsHpHi = -1;
+	if (c == 'r' && fscanf(on, "%d %d", &gsHpLo, &gsHpHi) != 2) {
+		gsHpLo = gsHpHi = -1;
+	}
 	fclose(on);
 	gsHpActive = false;
 	gsHpCpu = cpu;

@@ -493,3 +493,256 @@ void gsDumpDecompInfo(FILE* f) {
 	fprintf(f, "# decomp fmt2: enabled=%d calls=%u jumps=%u\n", gsHleDecompEnabled, gsDecompCalls, gsDecompJumps);
 #endif
 }
+
+/* La Edad Perdida loads the same routine (byte for byte, same signature) at
+ * 0x03005304 when it changes areas (entering or leaving a town). There it
+ * runs through gs_gen/gs2_fmt2.inc (tools/gen_arm_native.py): every
+ * instruction exactly as the interpreter, stopping at the next event on any
+ * of them, so registers, flags, the stack, memory and cycle counts all stay
+ * the interpreter's (unlike GS1's token fast path above, kept as it was).
+ * Entered at the routine's start, at its token loop head, or where it last
+ * stopped for an event (gsGs2Fmt2ResumePc, compared by arm.c) while IWRAM
+ * can't have changed (gsIwramWriteGen, gba/memory.c).
+ */
+#include "../arm/gs-fastmem.h"
+
+extern uint32_t gsIwramWriteGen;
+
+// Shifts by register (isa-arm.c's _shiftLSL & co.): value, then shifter carry.
+static inline uint32_t _aLslR(uint32_t v, uint32_t s, bool c, uint32_t* co) {
+	if (!s) {
+		*co = c;
+		return v;
+	}
+	if (s < 32) {
+		*co = (v >> (32 - s)) & 1;
+		return v << s;
+	}
+	*co = s == 32 ? v & 1 : 0;
+	return 0;
+}
+
+static inline uint32_t _aLsrR(uint32_t v, uint32_t s, bool c, uint32_t* co) {
+	if (!s) {
+		*co = c;
+		return v;
+	}
+	if (s < 32) {
+		*co = (v >> (s - 1)) & 1;
+		return v >> s;
+	}
+	*co = s == 32 ? v >> 31 : 0;
+	return 0;
+}
+
+static inline uint32_t _aAsrR(uint32_t v, uint32_t s, bool c, uint32_t* co) {
+	if (!s) {
+		*co = c;
+		return v;
+	}
+	if (s < 32) {
+		*co = (v >> (s - 1)) & 1;
+		return (uint32_t) ((int32_t) v >> s);
+	}
+	*co = v >> 31;
+	return v >> 31 ? 0xFFFFFFFFu : 0;
+}
+
+static inline uint32_t _aRorR(uint32_t v, uint32_t s, bool c, uint32_t* co) {
+	if (!s) {
+		*co = c;
+		return v;
+	}
+	s &= 31;
+	if (!s) {
+		*co = v >> 31;
+		return v;
+	}
+	*co = (v >> (s - 1)) & 1;
+	return (v >> s) | (v << (32 - s));
+}
+
+#include "gs_gen/gs2_fmt2.inc"
+#include "gs_gen/gs2_lz01.inc"
+
+// The generated natives (tools/gen_arm_native.py, position independent:
+// the game's overlays load these routines at different addresses by area),
+// entered cold only at loop heads, found by their opcode (arm.c marks those
+// opcodes): the routine's base is then the PC minus the entry's offset,
+// checked by its first word's hint and then its whole signature (that once
+// per base while IWRAM can't have changed, gsIwramWriteGen).
+struct GsArmGen {
+	bool (*run)(struct ARMCore* cpu, uint32_t pc, uint32_t base);
+	uint32_t words;
+	uint32_t sig;
+	uint16_t hint0;
+	uint32_t entry[3]; // offsets from the base, 0 for none
+	uint16_t hint[3];
+};
+static const struct GsArmGen gsArmGens[] = {
+	{ _armGenGs2Fmt2, GS_ARMGEN_GS2FMT2_WORDS, GS_ARMGEN_GS2FMT2_SIG, GS_ARMGEN_GS2FMT2_HINT_0,
+	  { GS_ARMGEN_GS2FMT2_AT_108 }, { GS_ARMGEN_GS2FMT2_HINT_108 } },
+	{ _armGenGs2Lz01, GS_ARMGEN_GS2LZ01_WORDS, GS_ARMGEN_GS2LZ01_SIG, GS_ARMGEN_GS2LZ01_HINT_0,
+	  { GS_ARMGEN_GS2LZ01_AT_48, GS_ARMGEN_GS2LZ01_AT_258, GS_ARMGEN_GS2LZ01_AT_270 },
+	  { GS_ARMGEN_GS2LZ01_HINT_48, GS_ARMGEN_GS2LZ01_HINT_258, GS_ARMGEN_GS2LZ01_HINT_270 } },
+};
+#define GS_ARMGENS (sizeof(gsArmGens) / sizeof(*gsArmGens))
+static uint32_t gsArmGenOkBase[GS_ARMGENS], gsArmGenOkGen[GS_ARMGENS];
+
+// ARM_PC (one word ahead) where the last run stopped inside its routine, 0
+// for none, and which native that was (arm.c compares the PC).
+uint32_t gsGs2Fmt2ResumePc = 0;
+static uint32_t gsArmGenResumeGen;
+static const struct GsArmGen* gsArmGenResume;
+static uint32_t gsArmGenResumeBase;
+unsigned gsGs2Fmt2Runs = 0;
+
+#ifdef GS_PERF_LOG
+// Lockstep check (perf builds, sdmc:/3ds/mgba/armcheck.on): each run of a
+// native is redone by the interpreter alone from the same state up to the
+// same cycle count, and armcheck.log gets the first differences (registers,
+// flags, cycles, pipeline, the bytes around r1, the output pointer). The
+// interpreter's run is kept.
+extern void gsArmStep1(struct ARMCore* cpu);
+static int gsArmCheckOn = -1;
+unsigned gsArmChecks, gsArmCheckBad;
+static struct ARMCore gsArmCheckIn, gsArmCheckNat;
+static uint8_t gsArmCheckBytes[0x10000];
+
+static bool _armChecked(struct ARMCore* cpu, const struct GsArmGen* g, uint32_t pc, uint32_t base) {
+	gsArmCheckIn = *cpu;
+	uint32_t dst0 = cpu->gprs[1];
+	if (!g->run(cpu, pc, base)) {
+		return false;
+	}
+	gsArmCheckNat = *cpu;
+	uint32_t dst1 = cpu->gprs[1];
+	uint32_t len = dst1 - dst0 < sizeof(gsArmCheckBytes) - 1 ? dst1 - dst0 + 1 : 0;
+	uint32_t i;
+	for (i = 0; i < len; ++i) {
+		gsArmCheckBytes[i] = cpu->memory.load8(cpu, dst0 + i, NULL);
+	}
+	// Back to the state between instructions it started from (same region).
+	*cpu = gsArmCheckIn;
+	unsigned steps = 0;
+	while (cpu->cycles < gsArmCheckNat.cycles && steps < 2000000) {
+		gsArmStep1(cpu);
+		++steps;
+	}
+	++gsArmChecks;
+	char d[600];
+	int n = 0;
+	for (i = 0; i < 16; ++i) {
+		if (cpu->gprs[i] != gsArmCheckNat.gprs[i] && n < (int) sizeof(d) - 40) {
+			n += snprintf(d + n, sizeof(d) - n, " r%u %08X/%08X", (unsigned) i, (unsigned) gsArmCheckNat.gprs[i], (unsigned) cpu->gprs[i]);
+		}
+	}
+	if (cpu->cpsr.packed != gsArmCheckNat.cpsr.packed) {
+		n += snprintf(d + n, sizeof(d) - n, " cpsr %08X/%08X", (unsigned) gsArmCheckNat.cpsr.packed, (unsigned) cpu->cpsr.packed);
+	}
+	if (cpu->cycles != gsArmCheckNat.cycles) {
+		n += snprintf(d + n, sizeof(d) - n, " cyc %d/%d", (int) (gsArmCheckNat.cycles - gsArmCheckIn.cycles), (int) (cpu->cycles - gsArmCheckIn.cycles));
+	}
+	if (cpu->prefetch[0] != gsArmCheckNat.prefetch[0] || cpu->prefetch[1] != gsArmCheckNat.prefetch[1]) {
+		n += snprintf(d + n, sizeof(d) - n, " pf %08X,%08X/%08X,%08X", (unsigned) gsArmCheckNat.prefetch[0], (unsigned) gsArmCheckNat.prefetch[1],
+		              (unsigned) cpu->prefetch[0], (unsigned) cpu->prefetch[1]);
+	}
+	for (i = 0; i < len; ++i) {
+		if (cpu->memory.load8(cpu, dst0 + i, NULL) != gsArmCheckBytes[i]) {
+			n += snprintf(d + n, sizeof(d) - n, " byte+%u", (unsigned) i);
+			break;
+		}
+	}
+	if (n && gsArmCheckBad++ < 40) {
+		FILE* f = fopen("sdmc:/3ds/mgba/armcheck.log", "a");
+		if (f) {
+			fprintf(f, "#%u %08X from %08X steps %u bytes %u; native/interp:%s\n", gsArmChecks, (unsigned) base, (unsigned) pc, steps, (unsigned) len, d);
+			fclose(f);
+		}
+	}
+	return true;
+}
+#endif
+
+bool gsTryGs2DecompJump(struct ARMCore* cpu) {
+	struct GBA* gba = (struct GBA*) cpu->master;
+	uint32_t armPc = cpu->gprs[ARM_PC];
+	uint32_t pc = armPc - WORD_SIZE_ARM;
+	const struct GsArmGen* g = NULL;
+	uint32_t base = 0;
+	if (armPc == gsGs2Fmt2ResumePc && gsArmGenResumeGen == gsIwramWriteGen) {
+		g = gsArmGenResume;
+		base = gsArmGenResumeBase;
+	}
+	gsGs2Fmt2ResumePc = 0;
+#ifdef GS_PERF_LOG
+	// natmask / actab gate 27 off: the interpreter's (the A/B).
+	extern uint32_t gsNatMask;
+	if (!((gsNatMask >> 27) & 1)) {
+		return false;
+	}
+#endif
+	if (!gsHleDecompEnabled || gba->memory.activeRegion != GBA_REGION_IWRAM) {
+		return false;
+	}
+	if (!g) {
+		size_t k;
+		int e;
+		uint16_t hint = gsHint16(cpu->prefetch[0]);
+		for (k = 0; k < GS_ARMGENS && !g; ++k) {
+			const struct GsArmGen* c = &gsArmGens[k];
+			for (e = 0; e < 3 && c->entry[e]; ++e) {
+				if (c->hint[e] != hint) {
+					continue;
+				}
+				uint32_t at = pc - c->entry[e];
+				if (at - GBA_BASE_IWRAM > GBA_SIZE_IWRAM - c->words * 4 || (at & 3)) {
+					continue;
+				}
+				const uint8_t* code = (const uint8_t*) gba->memory.iwram + (at & (GBA_SIZE_IWRAM - 1));
+				uint32_t first;
+				LOAD_32(first, 0, code);
+				if (gsHint16(first) != c->hint0) {
+					continue;
+				}
+				if (!(gsArmGenOkBase[k] == at && gsArmGenOkGen[k] == gsIwramWriteGen)) {
+					if (gsSig32(code, c->words) != c->sig) {
+						continue;
+					}
+					gsArmGenOkBase[k] = at;
+					gsArmGenOkGen[k] = gsIwramWriteGen;
+				}
+				g = c;
+				base = at;
+				break;
+			}
+		}
+		if (!g) {
+			return false;
+		}
+	}
+	bool ran;
+#ifdef GS_PERF_LOG
+	if (gsArmCheckOn < 0) {
+		FILE* on = fopen("sdmc:/3ds/mgba/armcheck.on", "r");
+		gsArmCheckOn = on != NULL;
+		if (on) {
+			fclose(on);
+		}
+	}
+	ran = gsArmCheckOn ? _armChecked(cpu, g, pc, base) : g->run(cpu, pc, base);
+#else
+	ran = g->run(cpu, pc, base);
+#endif
+	if (!ran) {
+		return false;
+	}
+	++gsGs2Fmt2Runs;
+	if (cpu->gprs[ARM_PC] - WORD_SIZE_ARM - base < g->words * 4u) {
+		gsGs2Fmt2ResumePc = cpu->gprs[ARM_PC];
+		gsArmGenResumeGen = gsIwramWriteGen;
+		gsArmGenResume = g;
+		gsArmGenResumeBase = base;
+	}
+	return true;
+}

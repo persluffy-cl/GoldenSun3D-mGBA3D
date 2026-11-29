@@ -292,6 +292,8 @@ static int gsDetKeyLogLen = 0;
 static int gsDetKeyLogPos = 0;
 static int gsDetKeyLogEnd = 0;
 static bool gsDetRecording = false;
+static int gsDetDumpAt[8];
+static int gsDetDumpN = 0;
 
 static void _gsDetKeyLogFlush(void) {
 	char path[64];
@@ -449,6 +451,16 @@ void gsDeterminismStart(int slot) {
 	gsDetFrame = 0;
 	gsDetSlot = slot;
 	gsDetKeyLogLen = gsDetKeyLogPos = gsDetKeyLogEnd = 0;
+	// iwdump.on "F1 F2 ...": IWRAM and EWRAM saved at those frames of the check
+	// (iwram_F.bin / ewram_F.bin), to read code an overlay loads mid-run.
+	gsDetDumpN = 0;
+	FILE* dump = fopen("sdmc:/3ds/mgba/iwdump.on", "r");
+	if (dump) {
+		while (gsDetDumpN < 8 && fscanf(dump, "%d", &gsDetDumpAt[gsDetDumpN]) == 1) {
+			++gsDetDumpN;
+		}
+		fclose(dump);
+	}
 	FILE* rec = fopen("sdmc:/3ds/mgba/rec.on", "r");
 	gsDetRecording = rec != NULL;
 	if (rec) {
@@ -584,6 +596,24 @@ void gsDeterminismFrame(void) {
 		return;
 	}
 	++gsDetFrame;
+	int d;
+	for (d = 0; d < gsDetDumpN; ++d) {
+		if (gsDetDumpAt[d] == gsDetFrame) {
+			char path[64];
+			snprintf(path, sizeof(path), "sdmc:/3ds/mgba/iwram_%d.bin", gsDetFrame);
+			FILE* f = fopen(path, "wb");
+			if (f) {
+				fwrite(gsGbaForDump->memory.iwram, 1, GBA_SIZE_IWRAM, f);
+				fclose(f);
+			}
+			snprintf(path, sizeof(path), "sdmc:/3ds/mgba/ewram_%d.bin", gsDetFrame);
+			f = fopen(path, "wb");
+			if (f) {
+				fwrite(gsGbaForDump->memory.wram, 1, GBA_SIZE_EWRAM, f);
+				fclose(f);
+			}
+		}
+	}
 	extern bool gsCodeProfOn;
 	if (gsCodeProfOn) {
 		extern void gsCodeProfFrame(int frame, int battleT);
