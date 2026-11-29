@@ -565,6 +565,7 @@ static inline uint32_t _aRorR(uint32_t v, uint32_t s, bool c, uint32_t* co) {
 #include "gs_gen/gs2_fmt2.inc"
 #include "gs_gen/gs2_lz01.inc"
 #include "gs_gen/gs2_menurot.inc"
+#include "gs_gen/gs2_mtf4.inc"
 
 // The generated natives (tools/gen_arm_native.py, position independent:
 // the game's overlays load these routines at different addresses by area),
@@ -590,6 +591,10 @@ static const struct GsArmGen gsArmGens[] = {
 	{ _armGenGs2MenuRot, GS_ARMGEN_GS2MENUROT_WORDS, GS_ARMGEN_GS2MENUROT_SIG, GS_ARMGEN_GS2MENUROT_HINT_0,
 	  { GS_ARMGEN_GS2MENUROT_AT_10, GS_ARMGEN_GS2MENUROT_AT_34 },
 	  { GS_ARMGEN_GS2MENUROT_HINT_10, GS_ARMGEN_GS2MENUROT_HINT_34 } },
+	// The menu's 4-bit move-to-front decoder (its graphics on each move).
+	{ _armGenGs2Mtf4, GS_ARMGEN_GS2MTF4_WORDS, GS_ARMGEN_GS2MTF4_SIG, GS_ARMGEN_GS2MTF4_HINT_0,
+	  { GS_ARMGEN_GS2MTF4_AT_C, GS_ARMGEN_GS2MTF4_AT_44, GS_ARMGEN_GS2MTF4_AT_58 },
+	  { GS_ARMGEN_GS2MTF4_HINT_C, GS_ARMGEN_GS2MTF4_HINT_44, GS_ARMGEN_GS2MTF4_HINT_58 } },
 };
 #define GS_ARMGENS (sizeof(gsArmGens) / sizeof(*gsArmGens))
 static uint32_t gsArmGenOkBase[GS_ARMGENS], gsArmGenOkGen[GS_ARMGENS];

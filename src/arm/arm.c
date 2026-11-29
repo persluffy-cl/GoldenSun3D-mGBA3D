@@ -745,7 +745,9 @@ void ARMRunLoop(struct ARMCore* cpu) {
 			// #1) or where they stopped; also the menu's rotate / scale drawer.
 			if (UNLIKELY(cpu->gprs[ARM_PC] == gsGs2Fmt2ResumePc || cpu->prefetch[0] == 0xE1B020A2u ||
 			             cpu->prefetch[0] == 0xE4D0E001u || cpu->prefetch[0] == 0xE1B0E08Eu ||
-			             cpu->prefetch[0] == 0xE1D060F4u || cpu->prefetch[0] == 0xE1A0AD28u) &&
+			             cpu->prefetch[0] == 0xE1D060F4u || cpu->prefetch[0] == 0xE1A0AD28u ||
+			             cpu->prefetch[0] == 0xE3A0500Fu || cpu->prefetch[0] == 0xE0036005u ||
+			             cpu->prefetch[0] == 0xE1B0C0ACu) &&
 			    gsTryGs2DecompJump(cpu)) {
 				continue;
 			}
@@ -960,6 +962,10 @@ void gsHooksSetGame(bool goldenSun, bool gs2) {
 		// ... and the menu's rotate / scale drawer's (ldrsh r6, [r0, #4] / lsr sl, r8, #26).
 		GS_ARM_OP_MARK(0xE1D060F4u);
 		GS_ARM_OP_MARK(0xE1A0AD28u);
+		// ... and the menu's 4-bit move-to-front decoder's (mov r5, #15 / and r6, r3, r5 / lsrs ip, ip, #1).
+		GS_ARM_OP_MARK(0xE3A0500Fu);
+		GS_ARM_OP_MARK(0xE0036005u);
+		GS_ARM_OP_MARK(0xE1B0C0ACu);
 		// The generated native's block starts (gs_gen/gs2_hooks.inc).
 		GS_GEN_GS2_MARKS();
 		// The battle reward tally's stores (gsRewardPc), Spain and Reloaded 2.

@@ -1074,6 +1074,12 @@ static void _drawSprites(struct GBA* gba, float ox, float oy, float f, int camX,
 // as big; its map screen scrolls over it, the visible part copied each time).
 #define MM_WTEX 512
 static int mmWW = MM_WORLD_W, mmWH = MM_WORLD_H;
+// The world's own period (the player's position wraps over it): Golden
+// Sun's picture is the world; La Edad Perdida's map screen picture is
+// bigger than its world (480 x 320 world pixels, the picture 512 x 384: its
+// map screen scrolls BG1 up to x 272, y 224; measured 2026-11-29, the
+// southern continent's coast was cut off at 320 rows).
+static int mmWPW = MM_WORLD_W, mmWPH = MM_WORLD_H;
 static bool mmWorldDirty = false;
 #define MM_WORLD_FILE "sdmc:/3ds/mgba/gs_worldmap.bin"
 #define MM_WORLD_MAGIC 0x4D575347 // "GSWM"
@@ -1099,9 +1105,20 @@ static void _worldLoad(void) {
 	}
 	uint32_t magic = 0;
 	bool ok = fread(&magic, sizeof(magic), 1, f) == 1 && magic == MM_WORLD_MAGIC;
+	// A picture saved at the world's size by builds before La Edad Perdida's
+	// was known to be bigger goes in its top-left corner (the rest is filled
+	// as the map screen shows it).
+	fseek(f, 0, SEEK_END);
+	long size = ftell(f);
+	fseek(f, sizeof(magic), SEEK_SET);
+	int w = mmWW, h = mmWH;
+	if (size == (long) (sizeof(magic) + mmWPW * mmWPH * sizeof(uint16_t))) {
+		w = mmWPW;
+		h = mmWPH;
+	}
 	int y;
-	for (y = 0; ok && y < mmWH; ++y) {
-		ok = fread(&mmWorldBuf[y * MM_WTEX], sizeof(uint16_t), mmWW, f) == (size_t) mmWW;
+	for (y = 0; ok && y < h; ++y) {
+		ok = fread(&mmWorldBuf[y * MM_WTEX], sizeof(uint16_t), w, f) == (size_t) w;
 	}
 	fclose(f);
 	if (ok) {
@@ -1133,8 +1150,10 @@ static void _worldReset(bool gs2) {
 	if (!mmWorldOk) {
 		return;
 	}
-	mmWW = gs2 ? MM_WORLD_W * 2 : MM_WORLD_W;
-	mmWH = gs2 ? MM_WORLD_H * 2 : MM_WORLD_H;
+	mmWPW = gs2 ? MM_WORLD_W * 2 : MM_WORLD_W;
+	mmWPH = gs2 ? MM_WORLD_H * 2 : MM_WORLD_H;
+	mmWW = gs2 ? 512 : MM_WORLD_W;
+	mmWH = gs2 ? 384 : MM_WORLD_H;
 	mmWorldFile = !gs2 ? MM_WORLD_FILE : mmIsGs2Reloaded ? "sdmc:/3ds/mgba/gs2r_worldmap.bin" : "sdmc:/3ds/mgba/gs2_worldmap.bin";
 	mmWorldHave = false;
 	mmWorldDirty = false;
@@ -1269,8 +1288,8 @@ static void _worldDraw(struct GBA* gba, C3D_RenderTarget* target) {
 		mapX = _rd32(ew, 0x30CCC) / 65536.0f * 15 / 256 - 240.5f;
 		mapY = _rd32(ew, 0x30CD4) / 65536.0f * 5 / 128 - 14.5f;
 	}
-	mapX -= floorf(mapX / mmWW) * mmWW;
-	mapY -= floorf(mapY / mmWH) * mmWH;
+	mapX -= floorf(mapX / mmWPW) * mmWPW;
+	mapY -= floorf(mapY / mmWPH) * mmWPH;
 	// Fitted (4:3 screen, 3:2 picture) or, zoomed, twice that around him.
 	float scale = 240.0f / mmWH;
 	if (320.0f / mmWW < scale) {

@@ -1,0 +1,10 @@
+{
+ "name": "Gs2Mtf4",
+ "comment": "La Edad Perdida's 4-bit move-to-front decoder (menu graphics on each move), loaded into the IWRAM overlay at 0x0300670C; read from a console training dump (Azahar's held another routine's tail). Return bx left to the interpreter.",
+ "base": "0x0300670C",
+ "end": "0x03006984",
+ "data": [["0x03006740", "0x03006748"]],
+ "stop_before": ["0x03006980"],
+ "hints": ["0x03006718", "0x03006750", "0x03006764"],
+ "out": "../../../src/gba/gs_gen/gs2_mtf4.inc"
+}
