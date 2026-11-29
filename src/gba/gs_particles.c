@@ -4683,8 +4683,124 @@ static bool _actJumpStepped(struct ARMCore* cpu, uint32_t pc) {
 // battle, from an Azahar codeprof of slot 3 walking into a battle): the
 // generated native, entered at its block starts (arm.c marks them for GS2
 // only). Gate 25 (natmask / actab) turns it off for an A/B.
+#ifdef GS_PERF_LOG
+// Lockstep check of the generated native at one instruction (perf builds):
+// sdmc:/3ds/mgba/gencheck.on holds its address in hex. Each entry there runs
+// the native, then the interpreter alone from the same state up to the
+// native's exit PC and cycle count, and gencheck.log gets the first
+// differences (the interpreter's result is kept). Debug only: memory isn't
+// rolled back, so a native that stored and went on has its stores repeated.
+extern void gsThumbStep1(struct ARMCore* cpu);
+struct GsGenSnap {
+	struct ARMCore cpu;
+	int region;
+	uint32_t last, lastJump, biosPrefetch;
+	bool haltPending;
+	int idleStep;
+};
+static uint32_t gsGenCheckPc = 1; // 1: gencheck.on not read yet
+static unsigned gsGenChecks, gsGenCheckBad;
+static struct GsGenSnap gsGenIn, gsGenNat;
+
+static void _genSnap(const struct ARMCore* cpu, struct GsGenSnap* sn) {
+	const struct GBA* gba = (const struct GBA*) cpu->master;
+	sn->cpu = *cpu;
+	sn->region = gba->memory.activeRegion;
+	sn->last = gba->memory.lastPrefetchedPc;
+	sn->lastJump = gba->lastJump;
+	sn->biosPrefetch = gba->memory.biosPrefetch;
+	sn->haltPending = gba->haltPending;
+	sn->idleStep = gba->idleDetectionStep;
+}
+
+static void _genRestore(struct ARMCore* cpu, const struct GsGenSnap* sn) {
+	struct GBA* gba = (struct GBA*) cpu->master;
+	*cpu = sn->cpu;
+	gba->memory.activeRegion = sn->region;
+	gba->memory.lastPrefetchedPc = sn->last;
+	gba->lastJump = sn->lastJump;
+	gba->memory.biosPrefetch = sn->biosPrefetch;
+	gba->haltPending = sn->haltPending;
+	gba->idleDetectionStep = sn->idleStep;
+}
+
+static bool _gs2GenChecked(struct ARMCore* cpu) {
+	_genSnap(cpu, &gsGenIn);
+	if (!gsTryGenGs2(cpu)) {
+		return false;
+	}
+	_genSnap(cpu, &gsGenNat);
+	_genRestore(cpu, &gsGenIn);
+	int steps = 0;
+	do {
+		gsThumbStep1(cpu);
+		++steps;
+	} while (steps < 4096 && cpu->cpsr.t &&
+	         cpu->gprs[ARM_PC] != gsGenNat.cpu.gprs[ARM_PC] &&
+	         cpu->cycles < gsGenNat.cpu.cycles + 2000);
+	struct GsGenSnap it;
+	_genSnap(cpu, &it);
+	++gsGenChecks;
+	char d[512];
+	int n = 0;
+	int i;
+	for (i = 0; i < 16; ++i) {
+		if (it.cpu.gprs[i] != gsGenNat.cpu.gprs[i]) {
+			n += snprintf(d + n, sizeof(d) - n, " r%d %08X/%08X", i, (unsigned) gsGenNat.cpu.gprs[i], (unsigned) it.cpu.gprs[i]);
+		}
+	}
+#define GS_GC_CMP(NAME, A, B) \
+	if ((uint32_t) (A) != (uint32_t) (B) && n < (int) sizeof(d) - 48) { \
+		n += snprintf(d + n, sizeof(d) - n, " %s %08X/%08X", NAME, (unsigned) (A), (unsigned) (B)); \
+	}
+	GS_GC_CMP("cpsr", gsGenNat.cpu.cpsr.packed, it.cpu.cpsr.packed)
+	GS_GC_CMP("cyc", gsGenNat.cpu.cycles - gsGenIn.cpu.cycles, it.cpu.cycles - gsGenIn.cpu.cycles)
+	GS_GC_CMP("pf0", gsGenNat.cpu.prefetch[0], it.cpu.prefetch[0])
+	GS_GC_CMP("pf1", gsGenNat.cpu.prefetch[1], it.cpu.prefetch[1])
+	GS_GC_CMP("region", gsGenNat.region, it.region)
+	GS_GC_CMP("lastPf", gsGenNat.last, it.last)
+	GS_GC_CMP("lastJump", gsGenNat.lastJump, it.lastJump)
+	GS_GC_CMP("halt", gsGenNat.haltPending, it.haltPending)
+	GS_GC_CMP("ne", gsGenNat.cpu.nextEvent, it.cpu.nextEvent)
+#undef GS_GC_CMP
+	if (n && gsGenCheckBad++ < 40) {
+		FILE* f = fopen("sdmc:/3ds/mgba/gencheck.log", "a");
+		if (f) {
+			fprintf(f, "#%u at %08X in: lr %08X sp %08X lastPf %08X lastJump %08X cyc %d ne %d; steps %d; native/interp:%s\n",
+			        gsGenChecks, (unsigned) gsGenCheckPc, (unsigned) gsGenIn.cpu.gprs[ARM_LR], (unsigned) gsGenIn.cpu.gprs[ARM_SP],
+			        (unsigned) gsGenIn.last, (unsigned) gsGenIn.lastJump, (int) gsGenIn.cpu.cycles, (int) gsGenIn.cpu.nextEvent, steps, d);
+			fclose(f);
+		}
+	}
+	if ((gsGenChecks & 0xFFF) == 0) {
+		FILE* f = fopen("sdmc:/3ds/mgba/gencheck.log", "a");
+		if (f) {
+			fprintf(f, "checks %u differing %u\n", gsGenChecks, gsGenCheckBad);
+			fclose(f);
+		}
+	}
+	return true;
+}
+#endif
+
 __attribute__((noinline)) bool gsTryGs2GenJump(struct ARMCore* cpu) {
 	GS_NAT_GATE(25);
+#ifdef GS_PERF_LOG
+	if (UNLIKELY(gsGenCheckPc == 1)) {
+		gsGenCheckPc = 0;
+		FILE* f = fopen("sdmc:/3ds/mgba/gencheck.on", "r");
+		if (f) {
+			unsigned v;
+			if (fscanf(f, "%x", &v) == 1) {
+				gsGenCheckPc = v;
+			}
+			fclose(f);
+		}
+	}
+	if (UNLIKELY(gsGenCheckPc) && cpu->gprs[ARM_PC] - WORD_SIZE_THUMB == gsGenCheckPc) {
+		return _gs2GenChecked(cpu);
+	}
+#endif
 	return gsTryGenGs2(cpu);
 }
 

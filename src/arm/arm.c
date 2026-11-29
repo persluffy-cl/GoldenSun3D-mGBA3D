@@ -952,3 +952,11 @@ bool gsThumbHooked(uint32_t armPc, uint16_t opcode) {
 	return GS_THUMB_HOOK_AT((armPc >> 1) & GS_THUMB_HOOK_MASK) || gsThumbHookOp[opcode >> 6];
 }
 #endif
+
+#ifdef GS_PERF_LOG
+// One interpreter step, nothing else (gs_particles.c's lockstep check of the
+// generated native, gencheck.on).
+void gsThumbStep1(struct ARMCore* cpu) {
+	ThumbStep(cpu);
+}
+#endif

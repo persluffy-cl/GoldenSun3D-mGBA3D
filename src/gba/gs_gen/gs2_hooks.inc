@@ -15,39 +15,86 @@ extern bool gsTryGenGs2(struct ARMCore* cpu);
 		_gsThumbHookMark(0x03000356u, 0x03000356u); \
 		_gsThumbHookMark(0x03000536u, 0x03000536u); \
 		_gsThumbHookMark(0x030007B6u, 0x030007B6u); \
+		_gsThumbHookMark(0x030007C2u, 0x030007C2u); \
+		_gsThumbHookMark(0x030007E6u, 0x030007E6u); \
+		_gsThumbHookMark(0x030007FAu, 0x030007FAu); \
+		_gsThumbHookMark(0x0300081Au, 0x0300081Au); \
+		_gsThumbHookMark(0x03000834u, 0x03000834u); \
+		_gsThumbHookMark(0x03000846u, 0x03000846u); \
+		_gsThumbHookMark(0x03000862u, 0x03000862u); \
+		_gsThumbHookMark(0x0300086Cu, 0x0300086Cu); \
 		_gsThumbHookMark(0x03000CFEu, 0x03000CFEu); \
 		_gsThumbHookMark(0x03000D04u, 0x03000D04u); \
 		_gsThumbHookMark(0x08002098u, 0x08002098u); \
-		_gsThumbHookMark(0x0801428Au, 0x0801428Au); \
+		_gsThumbHookMark(0x08014106u, 0x08014106u); \
+		_gsThumbHookMark(0x08014118u, 0x08014118u); \
+		_gsThumbHookMark(0x0801414Au, 0x0801414Au); \
+		_gsThumbHookMark(0x0801427Eu, 0x0801427Eu); \
+		_gsThumbHookMark(0x08014288u, 0x08014288u); \
+		_gsThumbHookMark(0x080142DAu, 0x080142DAu); \
+		_gsThumbHookMark(0x080142ECu, 0x080142ECu); \
+		_gsThumbHookMark(0x080142FAu, 0x080142FAu); \
+		_gsThumbHookMark(0x0801455Eu, 0x0801455Eu); \
+		_gsThumbHookMark(0x08014582u, 0x08014582u); \
 		_gsThumbHookMark(0x0801481Au, 0x0801481Au); \
 		_gsThumbHookMark(0x08014820u, 0x08014820u); \
+		_gsThumbHookMark(0x08014828u, 0x08014828u); \
+		_gsThumbHookMark(0x0801482Eu, 0x0801482Eu); \
+		_gsThumbHookMark(0x08014882u, 0x08014882u); \
+		_gsThumbHookMark(0x08014888u, 0x08014888u); \
+		_gsThumbHookMark(0x08014890u, 0x08014890u); \
 		_gsThumbHookMark(0x08014A0Eu, 0x08014A0Eu); \
 		_gsThumbHookMark(0x08014A16u, 0x08014A16u); \
 		_gsThumbHookMark(0x080157A6u, 0x080157A6u); \
 		_gsThumbHookMark(0x080157BCu, 0x080157BCu); \
 		_gsThumbHookMark(0x080157CCu, 0x080157CCu); \
 		_gsThumbHookMark(0x080157D2u, 0x080157D2u); \
+		_gsThumbHookMark(0x080157DCu, 0x080157DCu); \
+		_gsThumbHookMark(0x080157E6u, 0x080157E6u); \
 		_gsThumbHookMark(0x080157ECu, 0x080157ECu); \
 		_gsThumbHookMark(0x080157F8u, 0x080157F8u); \
+		_gsThumbHookMark(0x080157FCu, 0x080157FCu); \
 		_gsThumbHookMark(0x08015804u, 0x08015804u); \
 		_gsThumbHookMark(0x08015816u, 0x08015816u); \
 		_gsThumbHookMark(0x08015822u, 0x08015822u); \
+		_gsThumbHookMark(0x08015834u, 0x08015834u); \
 		_gsThumbHookMark(0x0801583Eu, 0x0801583Eu); \
+		_gsThumbHookMark(0x08016CD2u, 0x08016CD2u); \
+		_gsThumbHookMark(0x08016CD8u, 0x08016CD8u); \
+		_gsThumbHookMark(0x08016D08u, 0x08016D08u); \
 		_gsThumbHookMark(0x08016D12u, 0x08016D12u); \
+		_gsThumbHookMark(0x08021A86u, 0x08021A86u); \
+		_gsThumbHookMark(0x08021ADCu, 0x08021ADCu); \
 		_gsThumbHookMark(0x08021AEAu, 0x08021AEAu); \
 		_gsThumbHookMark(0x08021AF8u, 0x08021AF8u); \
 		_gsThumbHookMark(0x08021B00u, 0x08021B00u); \
-		_gsThumbHookMark(0x08021BD8u, 0x08021BD8u); \
+		_gsThumbHookMark(0x08021BD0u, 0x08021BD0u); \
 		_gsThumbHookMark(0x08021BE0u, 0x08021BE0u); \
+		_gsThumbHookMark(0x08021C52u, 0x08021C52u); \
 		_gsThumbHookMark(0x08021C78u, 0x08021C78u); \
 		_gsThumbHookMark(0x08021C82u, 0x08021C82u); \
+		_gsThumbHookMark(0x08021C8Eu, 0x08021C8Eu); \
 		_gsThumbHookMark(0x08021C98u, 0x08021C98u); \
 		_gsThumbHookMark(0x08021CA4u, 0x08021CA4u); \
+		_gsThumbHookMark(0x08021CAEu, 0x08021CB0u); \
+		_gsThumbHookMark(0x08021CD6u, 0x08021CD6u); \
+		_gsThumbHookMark(0x08021FE2u, 0x08021FE2u); \
+		_gsThumbHookMark(0x08022002u, 0x08022002u); \
 		_gsThumbHookMark(0x0802254Eu, 0x0802254Eu); \
 		_gsThumbHookMark(0x08022574u, 0x08022574u); \
 		_gsThumbHookMark(0x0802257Eu, 0x0802257Eu); \
 		_gsThumbHookMark(0x0802258Au, 0x0802258Au); \
-		_gsThumbHookMark(0x08022792u, 0x08022792u); \
+		_gsThumbHookMark(0x08022596u, 0x08022598u); \
+		_gsThumbHookMark(0x08022678u, 0x08022678u); \
+		_gsThumbHookMark(0x0802267Cu, 0x0802267Cu); \
+		_gsThumbHookMark(0x080226B8u, 0x080226B8u); \
+		_gsThumbHookMark(0x080226CAu, 0x080226CAu); \
+		_gsThumbHookMark(0x080226D0u, 0x080226D0u); \
+		_gsThumbHookMark(0x080226E2u, 0x080226E2u); \
+		_gsThumbHookMark(0x08022774u, 0x08022774u); \
+		_gsThumbHookMark(0x0802277Eu, 0x0802277Eu); \
+		_gsThumbHookMark(0x0802278Au, 0x0802278Au); \
+		_gsThumbHookMark(0x08022790u, 0x08022792u); \
 		_gsThumbHookMark(0x08023D82u, 0x08023D82u); \
 		_gsThumbHookMark(0x08023D9Eu, 0x08023D9Eu); \
 		_gsThumbHookMark(0x08023DA6u, 0x08023DA6u); \
@@ -70,9 +117,25 @@ extern bool gsTryGenGs2(struct ARMCore* cpu);
 		_gsThumbHookMark(0x0802402Au, 0x0802402Au); \
 		_gsThumbHookMark(0x08024032u, 0x08024032u); \
 		_gsThumbHookMark(0x08024048u, 0x08024048u); \
+		_gsThumbHookMark(0x08024050u, 0x08024050u); \
+		_gsThumbHookMark(0x080241C4u, 0x080241C4u); \
+		_gsThumbHookMark(0x080242B8u, 0x080242B8u); \
+		_gsThumbHookMark(0x080242CAu, 0x080242CAu); \
+		_gsThumbHookMark(0x080242D4u, 0x080242D4u); \
+		_gsThumbHookMark(0x080242DCu, 0x080242DCu); \
+		_gsThumbHookMark(0x0802431Au, 0x0802431Au); \
+		_gsThumbHookMark(0x0802432Au, 0x0802432Au); \
+		_gsThumbHookMark(0x08024498u, 0x08024498u); \
+		_gsThumbHookMark(0x080244A4u, 0x080244A4u); \
+		_gsThumbHookMark(0x080244B6u, 0x080244B6u); \
+		_gsThumbHookMark(0x080244C2u, 0x080244C2u); \
+		_gsThumbHookMark(0x080244EEu, 0x080244EEu); \
+		_gsThumbHookMark(0x080244F2u, 0x080244F2u); \
 		_gsThumbHookMark(0x0802453Eu, 0x0802453Eu); \
 		_gsThumbHookMark(0x08024584u, 0x08024584u); \
 		_gsThumbHookMark(0x08024590u, 0x08024590u); \
+		_gsThumbHookMark(0x08024594u, 0x08024594u); \
+		_gsThumbHookMark(0x08024598u, 0x08024598u); \
 		_gsThumbHookMark(0x080245FCu, 0x080245FCu); \
 		_gsThumbHookMark(0x08024632u, 0x08024632u); \
 		_gsThumbHookMark(0x0802465Cu, 0x0802465Cu); \
@@ -85,23 +148,60 @@ extern bool gsTryGenGs2(struct ARMCore* cpu);
 		_gsThumbHookMark(0x08024714u, 0x08024714u); \
 		_gsThumbHookMark(0x0802492Au, 0x0802492Au); \
 		_gsThumbHookMark(0x08024932u, 0x08024932u); \
+		_gsThumbHookMark(0x08024DDEu, 0x08024DDEu); \
+		_gsThumbHookMark(0x0802CB90u, 0x0802CB90u); \
+		_gsThumbHookMark(0x0802CC52u, 0x0802CC52u); \
+		_gsThumbHookMark(0x08039ECCu, 0x08039ECCu); \
+		_gsThumbHookMark(0x08039EFAu, 0x08039EFAu); \
+		_gsThumbHookMark(0x08039F68u, 0x08039F68u); \
+		_gsThumbHookMark(0x0803C576u, 0x0803C576u); \
+		_gsThumbHookMark(0x0803C582u, 0x0803C582u); \
+		_gsThumbHookMark(0x0803C992u, 0x0803C992u); \
+		_gsThumbHookMark(0x0803C9A0u, 0x0803C9A0u); \
 		_gsThumbHookMark(0x080418ACu, 0x080418ACu); \
-		_gsThumbHookMark(0x080418BCu, 0x080418BCu); \
-		_gsThumbHookMark(0x080418D0u, 0x080418D0u); \
+		_gsThumbHookMark(0x080418BAu, 0x080418BCu); \
+		_gsThumbHookMark(0x080418CEu, 0x080418D0u); \
+		_gsThumbHookMark(0x08042956u, 0x08042956u); \
+		_gsThumbHookMark(0x08042980u, 0x08042980u); \
+		_gsThumbHookMark(0x08045368u, 0x08045368u); \
+		_gsThumbHookMark(0x08045388u, 0x08045388u); \
 		_gsThumbHookMark(0x0804538Cu, 0x0804538Cu); \
 		_gsThumbHookMark(0x08045392u, 0x08045392u); \
 		_gsThumbHookMark(0x08045396u, 0x08045398u); \
+		_gsThumbHookMark(0x080453A4u, 0x080453A4u); \
 		_gsThumbHookMark(0x08045700u, 0x08045700u); \
 		_gsThumbHookMark(0x0804573Cu, 0x0804573Cu); \
+		_gsThumbHookMark(0x080B8DD0u, 0x080B8DD0u); \
+		_gsThumbHookMark(0x080B8DD6u, 0x080B8DD6u); \
+		_gsThumbHookMark(0x080B8DDCu, 0x080B8DDCu); \
+		_gsThumbHookMark(0x08126684u, 0x08126684u); \
 		_gsThumbHookMark(0x081266A2u, 0x081266A2u); \
 		_gsThumbHookMark(0x081266D8u, 0x081266D8u); \
 		_gsThumbHookMark(0x081266E8u, 0x081266E8u); \
+		_gsThumbHookMark(0x0815E918u, 0x0815E918u); \
+		_gsThumbHookMark(0x0815E97Eu, 0x0815E97Eu); \
+		_gsThumbHookMark(0x081C09D2u, 0x081C09D2u); \
+		_gsThumbHookMark(0x081C09DCu, 0x081C09DCu); \
+		_gsThumbHookMark(0x081C09E8u, 0x081C09E8u); \
+		_gsThumbHookMark(0x081C09EEu, 0x081C09EEu); \
+		_gsThumbHookMark(0x081C0A04u, 0x081C0A04u); \
 		_gsThumbHookMark(0x081C0A2Au, 0x081C0A2Au); \
-		_gsThumbHookMark(0x081C0ADCu, 0x081C0ADCu); \
-		_gsThumbHookMark(0x081C0B36u, 0x081C0B36u); \
+		_gsThumbHookMark(0x081C0A34u, 0x081C0A34u); \
+		_gsThumbHookMark(0x081C0A40u, 0x081C0A40u); \
+		_gsThumbHookMark(0x081C0A48u, 0x081C0A48u); \
+		_gsThumbHookMark(0x081C0A4Eu, 0x081C0A4Eu); \
+		_gsThumbHookMark(0x081C0A60u, 0x081C0A60u); \
+		_gsThumbHookMark(0x081C0A66u, 0x081C0A66u); \
+		_gsThumbHookMark(0x081C0ADAu, 0x081C0ADAu); \
+		_gsThumbHookMark(0x081C0AE0u, 0x081C0AE0u); \
+		_gsThumbHookMark(0x081C0B32u, 0x081C0B32u); \
+		_gsThumbHookMark(0x081C0B3Au, 0x081C0B3Au); \
 		_gsThumbHookMark(0x081C0B64u, 0x081C0B64u); \
 		_gsThumbHookMark(0x081C0B6Au, 0x081C0B6Au); \
 		_gsThumbHookMark(0x081C0BFAu, 0x081C0BFAu); \
+		_gsThumbHookMark(0x081C0C00u, 0x081C0C00u); \
+		_gsThumbHookMark(0x081C2B26u, 0x081C2B26u); \
+		_gsThumbHookMark(0x081C2F26u, 0x081C2F26u); \
 	} while (0)
 #define GS_GEN_GS2_CALL() \
 	if (GS_HT_CALL(GS_HT_PART, gsTryGenGs2)) { \

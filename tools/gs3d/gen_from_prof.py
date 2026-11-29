@@ -7,7 +7,10 @@ instructions, at least --min executions each, and writes a spec covering
 exactly those (cover_list), entered at block starts (hook: leaders).
 
 Usage: py -I gen_from_prof.py codeprof.log out_spec.json --name Battle
-       [--pct 60] [--min 200]
+       [--pct 60] [--min 200] [--exclude 0x08013566-0x08013570 ...]
+--exclude leaves address ranges [start, end) to the interpreter: an idle
+loop mGBA skips (gba->idleLoop, e.g. La Edad Perdida's 0x08013566) must not
+be run natively, or the cycles it burns differ from the interpreter's skip.
 (then: python gen_native.py <spec> --rom <ROM> --state <.ss with the overlays loaded>)
 """
 import argparse
@@ -23,7 +26,9 @@ def main():
     ap.add_argument('--pct', type=float, default=60.0)
     ap.add_argument('--min', type=int, default=200)
     ap.add_argument('--gate', type=int)
+    ap.add_argument('--exclude', nargs='*', default=[])
     a = ap.parse_args()
+    excl = [tuple(int(v, 16) for v in r.split('-')) for r in a.exclude]
     rows = []
     for line in open(a.prof):
         if line.startswith('#'):
@@ -31,7 +36,10 @@ def main():
         parts = line.split()
         if len(parts) < 3 or not parts[0].endswith('t'):
             continue
-        rows.append((int(parts[2]), int(parts[0][:8], 16), int(parts[1], 16)))
+        pc = int(parts[0][:8], 16)
+        if any(lo <= pc < hi for lo, hi in excl):
+            continue
+        rows.append((int(parts[2]), pc, int(parts[1], 16)))
     total = sum(c for c, pc, op in rows)
     rows.sort(reverse=True)
     pick = []

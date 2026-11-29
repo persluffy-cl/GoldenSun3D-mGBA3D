@@ -266,7 +266,12 @@ static inline bool _gPopPc(struct GsNer* s, uint32_t mask, uint32_t insn) {
 	if (!_gJumpOk(s, target)) {
 		return false;
 	}
-	s->cycles += s->p + s->ns + _stall(s->cpu, s->mem, insn + 4, _gLoadMultiWait(s, address, n), &s->last);
+	// The stall against the popped PC, not insn + 4: GBA(Fast)LoadMultiple
+	// has already written it to gprs[ARM_PC] when it calls GBAMemoryStall.
+	// (Only differs with the prefetch buffer under 16 bytes ahead, e.g. after
+	// a ROM str; the Lost Age's 0x08014148, 2 cycles, 2026-11-28 gencheck.)
+	(void) insn;
+	s->cycles += s->p + s->ns + _stall(s->cpu, s->mem, target, _gLoadMultiWait(s, address, n), &s->last);
 	uint32_t a = address;
 	int i;
 	for (i = 0; i < 15; ++i) {
