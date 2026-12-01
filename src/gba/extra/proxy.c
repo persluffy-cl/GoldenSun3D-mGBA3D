@@ -32,6 +32,9 @@ static void GBAVideoProxyRendererGetPixels(struct GBAVideoRenderer* renderer, si
 static void GBAVideoProxyRendererPutPixels(struct GBAVideoRenderer* renderer, size_t stride, const void* pixels);
 
 static void _handleEvent(struct mVideoLogger* logger, enum mVideoLoggerEvent event);
+#ifdef GS_PERF_LOG
+uint32_t gsExpFlags = 0;
+#endif
 static bool _parsePacket(struct mVideoLogger* logger, const struct mVideoLoggerDirtyInfo* packet);
 static uint16_t* _vramBlock(struct mVideoLogger* logger, uint32_t address);
 
@@ -307,6 +310,12 @@ uint16_t GBAVideoProxyRendererWriteVideoRegister(struct GBAVideoRenderer* render
 	if (address >= GBA_REG_SOUND1CNT_LO) {
 		return value;
 	}
+#ifdef GS_PERF_LOG
+	// exp.on bit 0 (measurement only): the affine registers never reach the renderer.
+	if ((gsExpFlags & 1) && address >= GBA_REG_BG2PA && address < GBA_REG_WIN0H) {
+		return value;
+	}
+#endif
 	if (renderer->cache) {
 		GBAVideoCacheWriteVideoRegister(renderer->cache, address, value);
 	}

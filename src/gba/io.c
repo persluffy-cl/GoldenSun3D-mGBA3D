@@ -297,8 +297,40 @@ void GBAIOInit(struct GBA* gba) {
 	}
 }
 
+#ifdef __3DS__
+void gsTimerLazySync(struct GBA* gba);
+
+// A DMA writing a register the renderer only stores (the scroll offsets, the
+// affine matrices) with the value it already has changes nothing there: the
+// render thread isn't sent it. I/O keeps the last value the renderer took,
+// and every reset of the renderer is followed by writes outside DMA (state
+// loads, GBAVideoAssociateRenderer), so the two can't differ here. The world
+// maps' HBlank DMAs rewrite all 16 affine halfwords on every line, PB-PD
+// almost never changed.
+bool gsVidDedupEnabled = true;
+unsigned gsVidDedupSkips = 0;
+
+static inline bool _gsVidSame(const struct GBA* gba, uint32_t address, uint16_t value) {
+	if (address - GBA_REG_BG0HOFS < 0x10u) {
+		return gba->memory.io[address >> 1] == (value & 0x1FF);
+	}
+	return (address & ~0x10u) - GBA_REG_BG2PA < 8u && address < GBA_REG_BG3X_LO && gba->memory.io[address >> 1] == value;
+}
+#endif
+
 void GBAIOWrite(struct GBA* gba, uint32_t address, uint16_t value) {
+#ifdef __3DS__
+	if (address - GBA_REG_SOUND1CNT_LO < 0xB0u) {
+		gsTimerLazySync(gba); // sound, DMA and timer registers (timer.c)
+	}
+#endif
 	if (address < GBA_REG_SOUND1CNT_LO && (address > GBA_REG_VCOUNT || address < GBA_REG_DISPSTAT)) {
+#ifdef __3DS__
+		if (gba->performingDMA && gsVidDedupEnabled && _gsVidSame(gba, address, value)) {
+			++gsVidDedupSkips;
+			return;
+		}
+#endif
 		gba->memory.io[address >> 1] = gba->video.renderer->writeVideoRegister(gba->video.renderer, address, value);
 		return;
 	}
@@ -574,6 +606,11 @@ void GBAIOWrite(struct GBA* gba, uint32_t address, uint16_t value) {
 }
 
 void GBAIOWrite8(struct GBA* gba, uint32_t address, uint8_t value) {
+#ifdef __3DS__
+	if (address - GBA_REG_SOUND1CNT_LO < 0xB0u) {
+		gsTimerLazySync(gba); // sound, DMA and timer registers (timer.c)
+	}
+#endif
 	if (address >= GBA_REG_DEBUG_STRING && address - GBA_REG_DEBUG_STRING < sizeof(gba->debugString)) {
 		gba->debugString[address - GBA_REG_DEBUG_STRING] = value;
 		return;
@@ -674,6 +711,11 @@ void GBAIOWrite8(struct GBA* gba, uint32_t address, uint8_t value) {
 }
 
 void GBAIOWrite32(struct GBA* gba, uint32_t address, uint32_t value) {
+#ifdef __3DS__
+	if (address - GBA_REG_SOUND1CNT_LO < 0xB0u) {
+		gsTimerLazySync(gba); // sound, DMA and timer registers (timer.c)
+	}
+#endif
 	switch (address) {
 	// Wave RAM can be written and read even if the audio hardware is disabled.
 	// However, it is not possible to switch between the two banks because it
@@ -767,6 +809,11 @@ bool GBAIOIsReadConstant(uint32_t address) {
 }
 
 uint16_t GBAIORead(struct GBA* gba, uint32_t address) {
+#ifdef __3DS__
+	if (address - GBA_REG_TM0CNT_LO < 0x10u) {
+		gsTimerLazySync(gba);
+	}
+#endif
 	if (!GBAIOIsReadConstant(address)) {
 		// Most IO reads need to disable idle removal
 		gba->haltPending = false;

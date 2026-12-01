@@ -395,6 +395,10 @@ static void GBAVideoSoftwareRendererWritePalette(struct GBAVideoRenderer* render
 static uint16_t GBAVideoSoftwareRendererWriteVideoRegister(struct GBAVideoRenderer* renderer, uint32_t address, uint16_t value);
 static void GBAVideoSoftwareRendererDrawScanline(struct GBAVideoRenderer* renderer, int y);
 static void GBAVideoSoftwareRendererFinishFrame(struct GBAVideoRenderer* renderer);
+#ifdef GS_PERF_LOG
+uint32_t gsFbHash = 2166136261u;
+unsigned gsFbFrames = 0;
+#endif
 static void GBAVideoSoftwareRendererGetPixels(struct GBAVideoRenderer* renderer, size_t* stride, const void** pixels);
 static void GBAVideoSoftwareRendererPutPixels(struct GBAVideoRenderer* renderer, size_t stride, const void* pixels);
 
@@ -2518,6 +2522,23 @@ static void GBAVideoSoftwareRendererDrawScanline(struct GBAVideoRenderer* render
 static void GBAVideoSoftwareRendererFinishFrame(struct GBAVideoRenderer* renderer) {
 	struct GBAVideoSoftwareRenderer* softwareRenderer = (struct GBAVideoSoftwareRenderer*) renderer;
 
+#ifdef GS_PERF_LOG
+	// exp.on bit 2: a running hash of every frame drawn (A/B of the picture).
+	extern uint32_t gsExpFlags;
+	// (The first frames after the reset at the state load are left out: the
+	// render thread may still be finishing one from before it.)
+	if ((gsExpFlags & 4) && softwareRenderer->outputBuffer && ++gsFbFrames > 4) {
+		uint32_t h = gsFbHash;
+		int y, x;
+		for (y = 0; y < GBA_VIDEO_VERTICAL_PIXELS; ++y) {
+			const mColor* row = &softwareRenderer->outputBuffer[softwareRenderer->outputBufferStride * y];
+			for (x = 0; x < GBA_VIDEO_HORIZONTAL_PIXELS; ++x) {
+				h = (h ^ row[x]) * 16777619u;
+			}
+		}
+		gsFbHash = h;
+	}
+#endif
 #ifdef __3DS__
 	_gsPublishFrame(softwareRenderer);
 #endif

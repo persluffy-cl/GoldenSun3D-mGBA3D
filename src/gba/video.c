@@ -563,6 +563,29 @@ void gsDeterminismStart(int slot) {
 		gsHleMixOutEnabled = (natMask >> 1) & 1;
 		gsHleParticleEnabled = (natMask >> 2) & 1;
 	}
+	// exp.on: hex, measurement-only experiments (they change what is shown).
+	extern uint32_t gsExpFlags;
+	gsExpFlags = 0;
+	FILE* expBits = fopen("sdmc:/3ds/mgba/exp.on", "r");
+	if (expBits) {
+		unsigned bits;
+		if (fscanf(expBits, "%x", &bits) == 1) {
+			gsExpFlags = bits;
+		}
+		fclose(expBits);
+	}
+	// exp.on bit 1: no dedup of unchanged register writes (io.c), for A/B.
+	extern bool gsVidDedupEnabled;
+	gsVidDedupEnabled = !(gsExpFlags & 2);
+	// exp.on bit 3: an event per timer 0 overflow again (timer.c), for A/B.
+	extern bool gsTmLazyEnabled;
+	gsTmLazyEnabled = !(gsExpFlags & 8);
+	extern unsigned gsTmMispredict;
+	gsTmMispredict = 0;
+	extern uint32_t gsFbHash;
+	extern unsigned gsFbFrames;
+	gsFbHash = 2166136261u;
+	gsFbFrames = 0;
 	// natmask.on: hex, the single Thumb natives to run (gs_particles.c GS_NAT_GATE).
 	extern uint32_t gsNatMask;
 	extern uint32_t gsNatAbMask(void); gsNatMask = gsNatAbMask(); // (actab.on, gs_particles.c)

@@ -941,9 +941,11 @@ static void gsDumpDetRun(void) {
 			fprintf(f, "  mixloop (session): entries=%u unusable=%u stops: ram=%u end=%u unreadable=%u event=%u; resumed=%u gs2mix8=%u (calls=%u pc=%u code=%u seen9A8=%u op=%08X)\n",
 				gsMixLoopFail[5], gsMixLoopFail[0], gsMixLoopFail[1], gsMixLoopFail[2], gsMixLoopFail[3],
 				gsMixLoopFail[4], gsMixLoopFail[6], gs2Mix8Passes, gs2Mix8Dbg[0], gs2Mix8Dbg[1], gs2Mix8Dbg[2], gs2Mix8Dbg[3], (unsigned) gs2Mix8SeenOp);
+			extern unsigned gsVidDedupSkips, gsFbFrames, gsTmLazyDone, gsTmMispredict;
+			extern uint32_t gsFbHash;
 			extern unsigned gs2OutPasses, gs2OutSteps, gs2SynthSteps, gsPsgHoldBatches, gsPsgHoldMiss, gsGs2Fmt2Runs, gsArmChecks, gsArmCheckBad;
-			fprintf(f, "  gs2 (session): out=%u outSteps=%u fmt2=%u armcheck=%u/%u synth=%u | psg held batches=%u not=%u\n", gs2OutPasses, gs2OutSteps, gsGs2Fmt2Runs, gsArmChecks, gsArmCheckBad, gs2SynthSteps,
-				gsPsgHoldBatches, gsPsgHoldMiss);
+			fprintf(f, "  gs2 (session): out=%u outSteps=%u fmt2=%u armcheck=%u/%u synth=%u | psg held batches=%u not=%u | vid dedup=%u fb=%08X/%u tmLazy=%u mispredict=%u\n", gs2OutPasses, gs2OutSteps, gsGs2Fmt2Runs, gsArmChecks, gsArmCheckBad, gs2SynthSteps,
+				gsPsgHoldBatches, gsPsgHoldMiss, gsVidDedupSkips, (unsigned) gsFbHash, gsFbFrames, gsTmLazyDone, gsTmMispredict);
 			extern unsigned gsJitStats[8];
 			extern uint64_t gsJitTranslateTicks;
 			extern unsigned gsJitHot;

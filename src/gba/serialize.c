@@ -25,6 +25,10 @@ struct GBABundledState {
 };
 
 void GBASerialize(struct GBA* gba, struct GBASerializedState* state) {
+#ifdef __3DS__
+	extern void gsTimerLazySync(struct GBA* gba);
+	gsTimerLazySync(gba); // timer 0 as with an event per overflow (timer.c)
+#endif
 	STORE_32(GBASavestateMagic + GBASavestateVersion, 0, &state->versionMagic);
 	STORE_32(gba->biosChecksum, 0, &state->biosChecksum);
 	STORE_32(gba->romCrc32, 0, &state->romCrc32);
@@ -94,6 +98,11 @@ void GBASerialize(struct GBA* gba, struct GBASerializedState* state) {
 }
 
 bool GBADeserialize(struct GBA* gba, const struct GBASerializedState* state) {
+#ifdef __3DS__
+	// The overflows due first: the state may be refused below.
+	extern void gsTimerLazySync(struct GBA* gba);
+	gsTimerLazySync(gba);
+#endif
 	bool error = false;
 	int32_t check;
 	uint32_t ucheck;

@@ -128,6 +128,12 @@ bool mTimingIsScheduled(const struct mTiming* timing, const struct mTimingEvent*
 	return false;
 }
 
+#ifdef __3DS__
+const struct mTimingEvent* gsTickEvent = NULL;
+extern bool gsTmLazy;
+void gsTimerLazyTick(int32_t when, unsigned priority, int32_t base, bool event);
+#endif
+
 int32_t mTimingTick(struct mTiming* timing, int32_t cycles) {
 	timing->masterCycles += cycles;
 #ifdef ENABLE_DEBUGGERS
@@ -138,9 +144,28 @@ int32_t mTimingTick(struct mTiming* timing, int32_t cycles) {
 		struct mTimingEvent* next = timing->root;
 		int32_t nextWhen = next->when - masterCycles;
 		if (nextWhen > 0) {
+#ifdef __3DS__
+			if (gsTmLazy) {
+				gsTimerLazyTick(0, 0, masterCycles, false);
+			}
+#endif
 			return nextWhen;
 		}
+#ifdef __3DS__
+		// Timer 0's overflows not run as events, in their place (gba/timer.c).
+		if (gsTmLazy) {
+			gsTimerLazyTick(next->when, next->priority, masterCycles, true);
+			if (timing->root != next) {
+				continue;
+			}
+		}
+#endif
 		timing->root = next->next;
+#ifdef __3DS__
+		// The event being run (gba/timer.c: which timer 0 overflows the
+		// interpreter has done at this point).
+		gsTickEvent = next;
+#endif
 #if defined(__3DS__) && defined(GS_PERF_LOG)
 		// gs_hostprof.c: which event the host is in.
 		extern volatile const char* gsHostEvent;
@@ -167,7 +192,15 @@ int32_t mTimingTick(struct mTiming* timing, int32_t cycles) {
 #if defined(__3DS__) && defined(GS_PERF_LOG)
 		gsHostEvent = NULL;
 #endif
+#ifdef __3DS__
+		gsTickEvent = NULL;
+#endif
 	}
+#ifdef __3DS__
+	if (gsTmLazy) {
+		gsTimerLazyTick(0, 0, masterCycles, false);
+	}
+#endif
 	if (UNLIKELY(timing->reroot)) {
 		timing->root = timing->reroot;
 		timing->reroot = NULL;

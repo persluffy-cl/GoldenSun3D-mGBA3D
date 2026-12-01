@@ -421,14 +421,21 @@ void GBAAudioSampleFIFO(struct GBAAudio* audio, int fifoId, int32_t cycles) {
 			channel->fifoRead = 0;
 		}
 	}
-	// The slot counts back from the sample event using the current time, not
-	// the pop's own: a timer event processed late, past a per-block sample
-	// event still pending behind it, wrote nothing in that block. So the
-	// count is from that block's event: the first one after the pop's time
-	// (on the same cycle the sample event goes first), `ahead` blocks before
-	// the batched event.
+	// The slot counts back from the sample event. Upstream counts from the
+	// current time, so a pop processed a few cycles late can land a slot
+	// later; here it is from the pop's own time (the overflow's, as on the
+	// hardware), so it doesn't depend on when it is processed: timer.c does
+	// most of timer 0's overflows later than their events would have run.
+	// The count is from that block's event: the first one after the pop's
+	// time (on the same cycle the sample event goes first), `ahead` blocks
+	// before the batched event.
 	int32_t untilEvent = mTimingUntil(&audio->p->timing, &audio->sampleEvent);
+#ifdef __3DS__
+	untilEvent += cycles;
+	int32_t ahead = (untilEvent - 1) / SAMPLE_BLOCK;
+#else
 	int32_t ahead = (untilEvent + cycles - 1) / SAMPLE_BLOCK;
+#endif
 	if (ahead < 0) {
 		ahead = 0;
 	} else if (ahead >= GBA_AUDIO_BATCH) {
@@ -488,6 +495,11 @@ static bool _gsPsgHeld(const struct GBAudio* psg, int32_t last) {
 #endif
 
 void GBAAudioSample(struct GBAAudio* audio, int32_t timestamp) {
+#ifdef __3DS__
+	// The timer 0 overflows due by now (timer.c) wrote the slots mixed here.
+	extern void gsTimerLazyBeforeMix(struct GBA* gba);
+	gsTimerLazyBeforeMix(audio->p);
+#endif
 	timestamp -= audio->lastSample;
 	timestamp -= audio->sampleIndex * audio->sampleInterval; // TODO: This can break if the interval changes between samples
 
