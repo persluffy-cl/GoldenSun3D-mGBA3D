@@ -3077,7 +3077,14 @@ static int _gsSeriesAsk(struct GUIParams* params, const char* title, const char*
 	return picked;
 }
 
+// `lang`: -1 asks (when both languages have a game), 0 Spanish, 1 English.
+static bool _gsSeriesChooseLang(struct GUIParams* params, const char* dirPath, char* outPath, size_t outLen, int lang);
+
 static bool _gsSeriesChoose(struct GUIParams* params, const char* dirPath, char* outPath, size_t outLen) {
+	return _gsSeriesChooseLang(params, dirPath, outPath, outLen, -1);
+}
+
+static bool _gsSeriesChooseLang(struct GUIParams* params, const char* dirPath, char* outPath, size_t outLen, int lang) {
 	char names[GS_SERIES_MAX][PATH_MAX] = { { 0 } };
 	struct VDir* dir = VDirOpen(dirPath);
 	if (!dir) {
@@ -3097,6 +3104,12 @@ static bool _gsSeriesChoose(struct GUIParams* params, const char* dirPath, char*
 	dir->close(dir);
 	bool spanish = names[GS_SERIES_N1][0] || names[GS_SERIES_N2][0] || names[GS_SERIES_H1][0] || names[GS_SERIES_H2][0];
 	bool english = names[GS_SERIES_E1][0] || names[GS_SERIES_E2][0];
+	// A language given: only its games (backing out leaves the menus).
+	if (lang == 0 && spanish) {
+		english = false;
+	} else if (lang == 1 && english) {
+		spanish = false;
+	}
 	while (true) {
 		// Language, when both have a game.
 		bool inEnglish = english;
@@ -3757,11 +3770,15 @@ int main(int argc, char* argv[]) {
 		}
 		memcpy(dirPath, initialPath, dirLen);
 		dirPath[dirLen] = '\0';
-		if (_gsSeriesKind(dirPath, name) >= 0) {
+		int kind = _gsSeriesKind(dirPath, name);
+		if (kind >= 0) {
 			series = true;
 			mGUILoadInputMaps(&runner);
 			strlcpy(runner.params.currentPath, dirPath, PATH_MAX);
-			if (!_gsSeriesChoose(&runner.params, dirPath, initialPath, sizeof(initialPath))) {
+			// The language of the game booted: no question for it (the game
+			// list's Golden Sun entry asks it).
+			int lang = kind == GS_SERIES_E1 || kind == GS_SERIES_E2;
+			if (!_gsSeriesChooseLang(&runner.params, dirPath, initialPath, sizeof(initialPath), lang)) {
 				initialPath[0] = '\0';
 			}
 		}
