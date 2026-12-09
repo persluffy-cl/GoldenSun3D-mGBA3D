@@ -180,6 +180,8 @@ static int gsUiFieldStyle = 0;
 // In battle: 0 no, 1 HUD and commands (messages stay on top), 2 all.
 static int gsUiBattleStyle = 0;
 static bool gsIsGoldenSun = false;
+// The bottom screen labels in English for the English game (AGSE), else Spanish.
+static bool gsUiEnglish = false;
 // The windows-to-the-bottom-screen and dialog options work in Golden Sun and
 // La Edad Perdida, from these EWRAM offsets: the field menu flag, the battle
 // phase (2 choosing commands; 0: not known), the map ID, and BG1CNT of the
@@ -289,12 +291,13 @@ static void _gsLeaderSetup(struct mGUIRunner* runner) {
 			.frames = 204, .anims = 31, .gs2 = true
 		};
 	} else if (gsIsGoldenSun) {
-		// Spain's table and Reloaded 1's (the same entries, the data moved).
+		// Spain's table, and Reloaded 1's and the English one's (the same
+		// entries, the data moved).
 		gsL = (struct GSLeaderGame) {
 			.table = 0x187824, .chars = 4, .base = 0, .party = 0x438, .states = 0x1E5C, .menu = 0x30172, .menu2 = 0x30172,
 			.frames = 210, .anims = 25, .gs2 = false
 		};
-		if (gsRomGameOf((const char*) &cart->id, romSize) == GS_GAME_RELOADED1) {
+		if (gsRomGameOf((const char*) &cart->id, romSize) != GS_GAME_SPAIN) {
 			gsL.table = 0x185024;
 		}
 	} else {
@@ -1269,6 +1272,7 @@ static void _gameLoaded(struct mGUIRunner* runner) {
 		runner->core->getGameInfo(runner->core, &info);
 		const struct GBA* gba = runner->core->board;
 		gsIsGoldenSun = gsRomGameOf(info.code, gba->memory.romSize) != GS_GAME_OTHER;
+		gsUiEnglish = info.code[3] == 'E';
 		if (gsIsGoldenSun) {
 			gsDialogHideStyle = dialogStyle == 1 ? 0x07F0 : dialogStyle == 2 ? 0xFFFE : 0;
 			gsDialogBlendStyle = dialogStyle == 3 ? 0x07F0 : 0;
@@ -2391,17 +2395,21 @@ static void _drawFrame(struct mGUIRunner* runner, bool faded) {
 	if (gsEncButton && !faded) {
 		C3D_FrameDrawOn(bottomScreen);
 		ctrSetViewportSize(320, 240, true);
-		static const char* const labels[4] = { "Batallas: ON", "Batallas: OFF", "Batallas: 50%", "Batallas: 25%" };
+		static const char* const labels[2][4] = {
+			{ "Batallas: ON", "Batallas: OFF", "Batallas: 50%", "Batallas: 25%" },
+			{ "Battles: ON", "Battles: OFF", "Battles: 50%", "Battles: 25%" },
+		};
 		static const u32 colors[4] = { 0xFF50FF50, 0xFF5050FF, 0xFF40E0FF, 0xFF40A0FF };
-		const char* label = labels[gsEncMode & 3];
+		const char* label = labels[gsUiEnglish][gsEncMode & 3];
 		int x = GS_ENC_BTN_X + GS_ENC_BTN_W - 6, y = GS_ENC_BTN_Y + 22;
 		gsFontPrintOutlined(runner->params.font, x, y, 0xFF000000, colors[gsEncMode & 3], label);
 		// The rewards label below it: white at x1, gold when multiplied.
-		static const char* const rewLabels[5] = {
-			"Recompensas: x1", "Recompensas: x1.5", "Recompensas: x2", "Recompensas: x3", "Recompensas: x4"
+		static const char* const rewLabels[2][5] = {
+			{ "Recompensas: x1", "Recompensas: x1.5", "Recompensas: x2", "Recompensas: x3", "Recompensas: x4" },
+			{ "Rewards: x1", "Rewards: x1.5", "Rewards: x2", "Rewards: x3", "Rewards: x4" },
 		};
 		y = GS_REW_BTN_Y + 22;
-		gsFontPrintOutlined(runner->params.font, x, y, 0xFF000000, gsRewardMode ? 0xFF30D0FF : 0xFFFFFFFF, rewLabels[gsRewardMode]);
+		gsFontPrintOutlined(runner->params.font, x, y, 0xFF000000, gsRewardMode ? 0xFF30D0FF : 0xFFFFFFFF, rewLabels[gsUiEnglish][gsRewardMode]);
 		ctrFlushBatch();
 	}
 }

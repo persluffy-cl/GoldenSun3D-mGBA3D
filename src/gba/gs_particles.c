@@ -57,13 +57,14 @@ uint32_t gsNatMask = ~0u;
 
 // Called on every reset (gba.c), before the hook tables are marked (arm.c).
 void gsRomSetGame(int game) {
-	static const int32_t reloaded1[GS_ROM_SEGMENTS] = { 0, -0x20, 0x800, 0xF8C, 0xF6C, -0x4000, -0x3800 };
+	static const int32_t reloaded1[GS_ROM_SEGMENTS] = { 0, -0x20, 0x800, 0xF8C, 0xF8C, 0xF8C, 0xF6C, -0x4000, -0x3800 };
+	static const int32_t english[GS_ROM_SEGMENTS] = { 0, -0x60, 0x800, 0xFF0, 0xFE8, 0xFE4, 0xFC4, -0x4018, -0x3800 };
 	static uintptr_t resets;
 	int i;
 	gsRomGame = game;
 	gsRomKey = (const void*) ++resets;
 	for (i = 0; i < GS_ROM_SEGMENTS; ++i) {
-		gsRomOffset[i] = game == GS_GAME_RELOADED1 ? (uint32_t) reloaded1[i] : 0;
+		gsRomOffset[i] = game == GS_GAME_RELOADED1 ? (uint32_t) reloaded1[i] : game == GS_GAME_ENGLISH ? (uint32_t) english[i] : 0;
 	}
 }
 
