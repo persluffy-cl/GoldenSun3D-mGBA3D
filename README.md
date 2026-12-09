@@ -22,7 +22,7 @@
 - **3D estereoscópico:** los fondos y los sprites se separan en capas a distinta profundidad. Funciona con el deslizador 3D de la consola.
 - Optimizaciones del emulador para la 3DS: el código del juego se emula más rápido, con perfil PGO y mejor distribución del código en memoria.
 
-**Golden Sun 3D (Golden Sun 1 y La Edad Perdida, ROM española):**
+**Golden Sun 3D (Golden Sun 1 y La Edad Perdida, ROM española o inglesa de USA/Europa):**
 - **Pantalla de título en 3D:** el logo flota sobre el fondo, y el "TM" pasa a ser nuestro sello **"3D"**. También en el menú de título y en el logo de la pantalla inferior durante las batallas.
 - **Las dos pantallas en uso:**
   - minimapa en la pantalla inferior (mapa del mundo y zonas);
@@ -53,8 +53,9 @@
 ## Cómo se usa
 
 **Elegir el juego:** al abrir mGBA 3D aparece el explorador de archivos de la SD. Si tienes juegos de Golden Sun, se agrupan en una sola entrada **"Golden Sun"**. Al elegirla:
-1. Si tienes los originales y también Reloaded, pregunta la **dificultad**: *Normal (originales)* o *Difícil (Reloaded)*.
-2. Después eliges **Golden Sun 1** o **Golden Sun 2: La Edad Perdida**.
+1. Si tienes juegos en español y en inglés, pregunta el **idioma**: *Espanol* o *English*.
+2. Si tienes los originales y también Reloaded, pregunta la **dificultad**: *Normal (originales)* o *Difícil (Reloaded)*.
+3. Después eliges **Golden Sun 1** o **Golden Sun 2: La Edad Perdida**.
 
 | Lista de juegos | Elegir dificultad |
 |:-:|:-:|
@@ -114,10 +115,14 @@ Las opciones de Golden Sun no afectan a otros juegos.
 
 Los cuatro juegos (GS1, La Edad Perdida, Reloaded y Reloaded 2) abren y se juegan en Old y New 3DS.
 
+**Versiones en inglés (USA/Europa, sirve también la del Reino Unido):** tienen las mismas funciones: 3D, las dos pantallas, minimapa, menús abajo y la transferencia del password de oro. Las partidas guardadas (`.sav`) en español se pueden usar en inglés y al revés, pero los *save states* no. En La Edad Perdida en inglés, la pantalla del password de oro se ve vacía aunque ya está cargado: pulsa **Start** y sale *"Password accepted"*.
+
 | ROM | Código | SHA-1 | Estado |
 |---|---|---|---|
 | Golden Sun (España) | AGSS | `de0bdc889594b012cad213ca83707feb81ada28b` | ✅ Todo (incluidas las optimizaciones) |
 | Golden Sun: La Edad Perdida (España) | AGFS | — | ✅ Funciones de 3D e interfaz |
+| Golden Sun (USA, Europa) | AGSE | `5c4695205413df7db52b9a184815a07783999971` | ✅ 3D, interfaz y casi todas las optimizaciones |
+| Golden Sun: The Lost Age (USA, Europa) | AGFE | `b500663220cb9bf56b9f8e8c0c544f1d6fa3a824` | 🟡 3D e interfaz; todavía sin las optimizaciones de La Edad Perdida (más lento) |
 | Golden Sun Reloaded (parche aplicado) | AGSI | `a74fae720f6e30a4efe58699957a26dd713bc232` | 🟡 3D e interfaz; parte de las optimizaciones |
 | Golden Sun Reloaded 2 (parche aplicado) | AGFI | `bd9cad7f0dae74b664e67f3f2decbbb9a9856a6b` | 🟡 3D e interfaz |
 | Otras regiones | — | — | 🟡 3D genérico, sin las optimizaciones de Golden Sun |
@@ -195,7 +200,7 @@ Proyecto de fans, **sin fines de lucro y no afiliado a Nintendo, Camelot ni a lo
 
 **Any GBA game (mGBA 3D):** stereoscopic 3D (backgrounds and sprites on separate depth layers, following the 3D slider), plus emulator speed-ups for the 3DS (faster CPU emulation, PGO profile, hot/cold code layout).
 
-**Golden Sun 3D (GS1 and The Lost Age, Spanish ROMs):**
+**Golden Sun 3D (GS1 and The Lost Age, Spanish or English USA/Europe ROMs; UK copies are the same ROM):**
 - 3D title screen, with the "TM" replaced by our **"3D"** mark (also on the title menu and the bottom-screen logo in battles);
 - minimap, dialogs, menus and battle menus on the bottom screen;
 - floating battle effects and full-screen battle backgrounds;
@@ -209,7 +214,7 @@ Proyecto de fans, **sin fines de lucro y no afiliado a Nintendo, Camelot ni a lo
 
 **How to use:**
 - Screenshots above: the field with the minimap below while walking as **Garet**, a boss battle, the title-screen transfer button and the *Configure* menu.
-- The file browser groups your Golden Sun ROMs under one **"Golden Sun"** entry. Pick the difficulty (*Normal* = originals, *Difícil* = Reloaded) if you have both, then GS1 or GS2. See the screenshots above.
+- The file browser groups your Golden Sun ROMs under one **"Golden Sun"** entry. Pick the language (*Espanol* / *English*) and the difficulty (*Normal* = originals, *Difícil* = Reloaded) when you have both, then GS1 or GS2. See the screenshots above.
 - **In game:** **X** opens the pause menu (states, screenshot, cheats, *Configure*, reset, exit); **Y** changes the screen mode; the C-Stick (New 3DS) sets brightness; the 3D slider sets depth.
 - **Options:** pause menu → **Configure**. The table above lists them all.
 
@@ -219,6 +224,7 @@ Proyecto de fans, **sin fines de lucro y no afiliado a Nintendo, Camelot ni a lo
 - **New 3DS:** GS1 is the only game optimized almost completely (full speed); The Lost Age is in progress (nearly full speed).
 - **Old 3DS / 2DS:** GS1 optimization in progress (~20–27 fps); The Lost Age is on hold until GS1 is done (it runs, slower).
 - All four games (GS1, The Lost Age, Reloaded, Reloaded 2) boot and play on Old and New 3DS.
+- **English (USA/Europe) versions:** same features, including the Gold password transfer. GS1 has almost all the speed-ups; The Lost Age doesn't have its speed-ups yet (slower in places). Spanish `.sav` saves work in English and vice versa; save states don't. In The Lost Age the Gold password screen looks empty though the password is loaded: press **Start** to get *"Password accepted"*.
 - **Other GBA games:** generic 3D works (list above); their dual-screen layouts are not mapped yet.
 - **ROM hashes:** see the table above.
 
