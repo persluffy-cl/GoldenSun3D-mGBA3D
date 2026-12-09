@@ -3007,11 +3007,13 @@ THREAD_ENTRY _core2Test(void* context) {
 	UNUSED(context);
 }
 
-// The Golden Sun series as one entry of the game list: Normal is the
-// originals (Golden Sun AGSS, La Edad Perdida AGFS), Hard the Reloaded hacks
-// (AGSI over 8MB, AGFI over 16MB: the Italian originals are those sizes).
-// Picking it asks the difficulty, then the game.
-enum { GS_SERIES_N1, GS_SERIES_N2, GS_SERIES_H1, GS_SERIES_H2, GS_SERIES_MAX };
+// The Golden Sun series as one entry of the game list: in Spanish, Normal
+// is the originals (Golden Sun AGSS, La Edad Perdida AGFS), Hard the
+// Reloaded hacks (AGSI over 8MB, AGFI over 16MB: the Italian originals are
+// those sizes); in English, the USA/Europe originals (AGSE, AGFE). Picking it
+// asks the language (when both are there), then the difficulty (Spanish,
+// when both are there), then the game.
+enum { GS_SERIES_N1, GS_SERIES_N2, GS_SERIES_H1, GS_SERIES_H2, GS_SERIES_E1, GS_SERIES_E2, GS_SERIES_MAX };
 
 static int _gsSeriesKind(const char* dirPath, const char* name) {
 	size_t len = strlen(name);
@@ -3041,6 +3043,12 @@ static int _gsSeriesKind(const char* dirPath, const char* name) {
 	}
 	if (!memcmp(code, "AGFI", 4) && size > 0x1000000) {
 		return GS_SERIES_H2;
+	}
+	if (!memcmp(code, "AGSE", 4) && size == 0x800000) {
+		return GS_SERIES_E1;
+	}
+	if (!memcmp(code, "AGFE", 4) && size == 0x1000000) {
+		return GS_SERIES_E2;
 	}
 	return -1;
 }
@@ -3087,7 +3095,41 @@ static bool _gsSeriesChoose(struct GUIParams* params, const char* dirPath, char*
 		}
 	}
 	dir->close(dir);
+	bool spanish = names[GS_SERIES_N1][0] || names[GS_SERIES_N2][0] || names[GS_SERIES_H1][0] || names[GS_SERIES_H2][0];
+	bool english = names[GS_SERIES_E1][0] || names[GS_SERIES_E2][0];
 	while (true) {
+		// Language, when both have a game.
+		bool inEnglish = english;
+		if (spanish && english) {
+			const char* langs[] = { "Espanol", "English" };
+			int lang = _gsSeriesAsk(params, "Idioma / Language", langs, 2);
+			if (lang < 0) {
+				return false;
+			}
+			inEnglish = lang == 1;
+		}
+		if (inEnglish) {
+			const char* games[2];
+			int kinds[2];
+			int n = 0;
+			if (names[GS_SERIES_E1][0]) {
+				games[n] = "Golden Sun";
+				kinds[n++] = GS_SERIES_E1;
+			}
+			if (names[GS_SERIES_E2][0]) {
+				games[n] = "Golden Sun: The Lost Age";
+				kinds[n++] = GS_SERIES_E2;
+			}
+			int game = _gsSeriesAsk(params, "English", games, n);
+			if (game >= 0) {
+				snprintf(outPath, outLen, "%s%s%s", dirPath, (dirPath[0] && dirPath[strlen(dirPath) - 1] == '/') ? "" : "/", names[kinds[game]]);
+				return true;
+			}
+			if (!spanish) {
+				return false;
+			}
+			continue;
+		}
 		// Difficulty, when both pairs have a game.
 		bool normal = names[GS_SERIES_N1][0] || names[GS_SERIES_N2][0];
 		bool hard = names[GS_SERIES_H1][0] || names[GS_SERIES_H2][0];
@@ -3096,6 +3138,9 @@ static bool _gsSeriesChoose(struct GUIParams* params, const char* dirPath, char*
 			const char* levels[] = { "Normal (originales)", "Dificil (Reloaded)" };
 			int level = _gsSeriesAsk(params, "Dificultad", levels, 2);
 			if (level < 0) {
+				if (english) {
+					continue; // back to the language
+				}
 				return false;
 			}
 			first = level ? GS_SERIES_H1 : GS_SERIES_N1;
@@ -3118,7 +3163,7 @@ static bool _gsSeriesChoose(struct GUIParams* params, const char* dirPath, char*
 			snprintf(outPath, outLen, "%s%s%s", dirPath, (dirPath[0] && dirPath[strlen(dirPath) - 1] == '/') ? "" : "/", names[kinds[game]]);
 			return true;
 		}
-		if (!(normal && hard)) {
+		if (!(normal && hard) && !english) {
 			return false;
 		}
 	}
