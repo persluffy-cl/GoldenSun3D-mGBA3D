@@ -254,6 +254,8 @@ void GBAReset(struct ARMCore* cpu) {
 	int gsGame = gsCart ? gsRomGameOf((const char*) &gsCart->id, gba->memory.romSize) : GS_GAME_OTHER;
 	gsRomSetGame(gsGame);
 	bool gsGs2 = gsCart && gsRomIsGs2((const char*) &gsCart->id, gba->memory.romSize);
+	extern bool gsGs2English;
+	gsGs2English = gsGs2 && !memcmp(&gsCart->id, "AGFE", 4);
 	gsHooksSetGame(gsGame != GS_GAME_OTHER, gsGs2);
 #endif
 	gba->memory.savedata.maskWriteback = false;

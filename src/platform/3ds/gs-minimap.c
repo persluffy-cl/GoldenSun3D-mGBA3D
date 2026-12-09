@@ -1686,7 +1686,7 @@ static float _mtTitleFade(const uint16_t* pal) {
 		for (i = 0; i < 256; ++i) {
 			h = (h ^ pal[i]) * 16777619u;
 		}
-		if (h != GS_TITLE_PAL_HASH) {
+		if (h != GS_TITLE_PAL_HASH && h != GS_TITLE_PAL_HASH_EN) {
 			return -1;
 		}
 		memcpy(mmTitlePal, pal, sizeof(mmTitlePal));

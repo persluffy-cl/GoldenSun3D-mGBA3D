@@ -54,8 +54,13 @@ void gsRomSetGame(int game);
 // hack of the Italian one (AGFI) expanded past 16MB, with the same field
 // sprite table and RAM layout (ROM checked 2026-11-11). The frontend's GS2
 // features (minimap, world map, field leader, windows below) take either.
+// The English one (USA and Europe, AGFE) too: its RAM layout is Spain's
+// (11737 of the RAM addresses its code names, the same; 2026-12-09) and so is
+// the sprite table; its code moved, so the natives that check their code stay
+// off there.
 static inline bool gsRomIsGs2(const char* code, size_t romSize) {
-	return !memcmp(code, "AGFS", 4) || (!memcmp(code, "AGFI", 4) && romSize > 0x1000000);
+	return !memcmp(code, "AGFS", 4) || (!memcmp(code, "AGFI", 4) && romSize > 0x1000000) ||
+	    (!memcmp(code, "AGFE", 4) && romSize == 0x1000000);
 }
 
 static inline bool gsRomIsGs2Reloaded(const char* code, size_t romSize) {

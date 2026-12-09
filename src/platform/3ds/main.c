@@ -679,9 +679,12 @@ static void _gsXferSetup(const char* code, size_t romSize) {
 	gsXferRole = GS_XFER_NONE;
 	gsXferStable = 0;
 	gsXferHave = false;
-	if (!memcmp(code, "AGSS", 4) || (!memcmp(code, "AGSI", 4) && romSize > 0x800000)) {
+	// (The English pair, AGSE -> AGFE, as the originals: the same RAM layout,
+	// and the password file the same, so one game's password reaches the
+	// other language's too.)
+	if (!memcmp(code, "AGSS", 4) || !memcmp(code, "AGSE", 4) || (!memcmp(code, "AGSI", 4) && romSize > 0x800000)) {
 		gsXferRole = GS_XFER_SEND;
-	} else if (!memcmp(code, "AGFS", 4) || (!memcmp(code, "AGFI", 4) && romSize > 0x1000000)) {
+	} else if (gsRomIsGs2(code, romSize)) {
 		gsXferRole = GS_XFER_RECEIVE;
 	} else {
 		return;
@@ -1713,6 +1716,29 @@ static bool _gsTitleScreen(struct GBA* gba) {
 		gsTitleSpanCount = GS2_TITLE_SPANS;
 		return true;
 	}
+#ifdef GS_PERF_LOG
+	// A title-like screen of an unknown game version: its picture (VRAM,
+	// palette, I/O) once a second, for new hashes and logo spans.
+	static uint32_t lastHash;
+	static int seen;
+	if (gsIsGoldenSun || gsUiGame.on) {
+		if (h != lastHash) {
+			lastHash = h;
+			seen = 0;
+		}
+		if (++seen == 60) {
+			char path[64];
+			snprintf(path, sizeof(path), "sdmc:/3ds/mgba/title_%08X.bin", (unsigned) h);
+			FILE* f = fopen(path, "wb");
+			if (f) {
+				fwrite(gba->video.vram, 1, 0x18000, f);
+				fwrite(gba->video.palette, 1, 0x400, f);
+				fwrite(gba->memory.io, 1, 0x400, f);
+				fclose(f);
+			}
+		}
+	}
+#endif
 	return false;
 }
 
@@ -2381,7 +2407,11 @@ static void _drawFrame(struct mGUIRunner* runner, bool faded) {
 	if (gsXferButton && gsXferRole == GS_XFER_SEND && !faded) {
 		C3D_FrameDrawOn(bottomScreen);
 		ctrSetViewportSize(320, 240, true);
-		const char* lines[] = { "Toca aqui para transferir", "a Golden Sun 2 (Enviar)" };
+		static const char* const lines2[2][2] = {
+			{ "Toca aqui para transferir", "a Golden Sun 2 (Enviar)" },
+			{ "Touch here to transfer", "to Golden Sun 2 (Send)" },
+		};
+		const char* const* lines = lines2[gsUiEnglish];
 		int i;
 		for (i = 0; i < 2; ++i) {
 			int y = GS_XFER_BUTTON_Y + 22 + i * 24;

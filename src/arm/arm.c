@@ -402,6 +402,7 @@ static bool gsThumbHookReady;
 // and its "you got ..." messages show the multiplied amounts. ARM_PC of each
 // str (instruction + 2); 0 when the game has none.
 static uint32_t gsRewardPc[3];
+bool gsGs2English = false; // The Lost Age in English (gba.c sets it at reset)
 static int gsRewardHalves = 2; // the multiplier in halves: 2 = x1
 
 void gsRewardSetHalves(int halves) {
@@ -968,10 +969,12 @@ void gsHooksSetGame(bool goldenSun, bool gs2) {
 		GS_ARM_OP_MARK(0xE1B0C0ACu);
 		// The generated native's block starts (gs_gen/gs2_hooks.inc).
 		GS_GEN_GS2_MARKS();
-		// The battle reward tally's stores (gsRewardPc), Spain and Reloaded 2.
-		gsRewardPc[0] = 0x081283B8u;
-		gsRewardPc[1] = 0x08128412u;
-		gsRewardPc[2] = 0x0812841Eu;
+		// The battle reward tally's stores (gsRewardPc), Spain and Reloaded 2;
+		// 0x18 bytes before in the English one.
+		uint32_t back = gsGs2English ? 0x18u : 0u;
+		gsRewardPc[0] = 0x081283B8u - back;
+		gsRewardPc[1] = 0x08128412u - back;
+		gsRewardPc[2] = 0x0812841Eu - back;
 		_gsThumbHookMark(gsRewardPc[0], gsRewardPc[0]);
 		_gsThumbHookMark(gsRewardPc[1], gsRewardPc[1]);
 		_gsThumbHookMark(gsRewardPc[2], gsRewardPc[2]);

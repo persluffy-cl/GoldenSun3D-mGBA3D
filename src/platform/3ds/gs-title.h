@@ -25,6 +25,9 @@ static const uint8_t gsTitleSpans[GS_TITLE_SPANS][3] = {
 // toward black or white): the minimap code copies the palette from the game
 // when it sees it, so none of the picture ships here.
 #define GS_TITLE_PAL_HASH 0x91318AC3u
+// The English one's (USA/Europe): the same picture and screen entries, a
+// palette of its own (2026-12-09).
+#define GS_TITLE_PAL_HASH_EN 0xACE11992u
 
 // Generated from La Edad Perdida (Spain)'s title screen, laid out the same way
 // (BG2 alone at BG2CNT 0x0681, 8bpp): the logo picked by warm color (gold,
