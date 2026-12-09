@@ -615,6 +615,9 @@ static int gsXferRole = GS_XFER_NONE;
 static const char* gsXferPath = NULL;
 static uint8_t gsXferPassword[GS_XFER_LEN];
 static bool gsXferHave = false;
+// La Edad Perdida's Gold entry (EWRAM offset): 12 bytes later in the English
+// one (0x0200A74A; its page at 0x02036E80 as in Spain's).
+static uint32_t gsXferEntry = 0xA73E;
 static uint8_t gsXferCandidate[GS_XFER_LEN];
 static int gsXferStable = 0;
 // GS1's title menu hides Send behind Left+R+B: while the menu is up a button
@@ -686,6 +689,7 @@ static void _gsXferSetup(const char* code, size_t romSize) {
 		gsXferRole = GS_XFER_SEND;
 	} else if (gsRomIsGs2(code, romSize)) {
 		gsXferRole = GS_XFER_RECEIVE;
+		gsXferEntry = !memcmp(code, "AGFE", 4) ? 0xA74A : 0xA73E;
 	} else {
 		return;
 	}
@@ -713,7 +717,7 @@ static void _gsXferUpdate(struct mGUIRunner* runner) {
 	}
 	struct GBA* gba = runner->core->board;
 	if (gsXferRole == GS_XFER_RECEIVE) {
-		uint8_t* entry = (uint8_t*) gba->memory.wram + 0xA73E;
+		uint8_t* entry = (uint8_t*) gba->memory.wram + gsXferEntry;
 		uint8_t* page = (uint8_t*) gba->memory.wram + 0x36E80;
 		if (gsXferHave && _gsXferAll(entry, GS_XFER_LEN, GS_XFER_EMPTY) && _gsXferAll(page, GS_XFER_PAGE, GS_XFER_EMPTY)) {
 			memcpy(entry, gsXferPassword, GS_XFER_LEN);
@@ -725,6 +729,15 @@ static void _gsXferUpdate(struct mGUIRunner* runner) {
 	// the value after (the password screen has 3 and 7).
 	const uint8_t* ew = (const uint8_t*) gba->memory.wram;
 	gsXferButton = gba->memory.io[0] == 0x1540 && gba->memory.io[6] == 0x0681 && ew[0x3684A] == 3 && ew[0x3684C] == 9;
+	if (gsXferButton) {
+		// ... and nothing on BG0 above the icon bar (the English game's password
+		// pages hold those same values, under windows from the top).
+		const uint16_t* bg0 = (const uint16_t*) ((const uint8_t*) gba->video.vram + ((gba->memory.io[4] >> 8) & 0x1F) * 0x800);
+		int k;
+		for (k = 0; k < 32 * 8 && gsXferButton; ++k) {
+			gsXferButton = !(bg0[k] & 0x3FF);
+		}
+	}
 	// The touch's start (input is scanned more than once a frame, so
 	// hidKeysDown can miss it).
 	static bool touching = false;
