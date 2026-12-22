@@ -81,11 +81,18 @@ endif()
 # build says so in its name).
 if(GS_PERF_LOG)
 	set(GS_APP_TITLE "mGBA 3D (medicion)")
+	set(GS_APP_TITLE_CIA "Golden Sun 3D (medicion)")
 else()
 	set(GS_APP_TITLE "mGBA 3D")
+	set(GS_APP_TITLE_CIA "Golden Sun 3D")
 endif()
 add_custom_command(OUTPUT ${BINARY_NAME}.smdh
                    COMMAND ${BANNERTOOL} makesmdh -s "${GS_APP_TITLE}" -l "Golden Sun 3D - 3D estereoscopico para GBA" -p "persluffy-cl / mGBA: endrift" -i ${CMAKE_CURRENT_SOURCE_DIR}/gs3d-48.png -o ${BINARY_NAME}.smdh
+                   DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/gs3d-48.png
+                   VERBATIM)
+# The CIA is "Golden Sun 3D" on the HOME menu (it opens the Golden Sun games).
+add_custom_command(OUTPUT ${BINARY_NAME}-cia.smdh
+                   COMMAND ${BANNERTOOL} makesmdh -s "${GS_APP_TITLE_CIA}" -l "3D estereoscopico y dos pantallas / Stereoscopic 3D, dual screen" -p "persluffy-cl / mGBA: endrift" -i ${CMAKE_CURRENT_SOURCE_DIR}/gs3d-48.png -o ${BINARY_NAME}-cia.smdh
                    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/gs3d-48.png
                    VERBATIM)
 
@@ -94,8 +101,8 @@ add_custom_command(OUTPUT ${BINARY_NAME}.xml
                    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/hbl.xml)
 
 add_custom_command(OUTPUT ${BINARY_NAME}.bnr
-                   COMMAND ${BANNERTOOL} makebanner -ci ${CMAKE_CURRENT_SOURCE_DIR}/banner.cgfx -a ${CMAKE_CURRENT_SOURCE_DIR}/bios.wav -o ${BINARY_NAME}.bnr
-                   DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/banner.cgfx ${CMAKE_CURRENT_SOURCE_DIR}/bios.wav)
+                   COMMAND ${BANNERTOOL} makebanner -i ${CMAKE_CURRENT_SOURCE_DIR}/gs3d-banner.png -a ${CMAKE_CURRENT_SOURCE_DIR}/bios.wav -o ${BINARY_NAME}.bnr
+                   DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/gs3d-banner.png ${CMAKE_CURRENT_SOURCE_DIR}/bios.wav)
 
 # tex3ds binaries as of 2.0.1-3 crash if you try to do this
 #add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/icons.t3x
@@ -131,8 +138,8 @@ add_custom_target(${BINARY_NAME}.3dsx ALL DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/${
 
 add_custom_command(OUTPUT ${BINARY_NAME}.cia
                    COMMAND ${STRIP} -o ${BINARY_NAME}-stripped.elf ${BINARY_NAME}.elf
-                   COMMAND ${MAKEROM} -f cia -o ${BINARY_NAME}.cia -rsf cia.rsf -target t -exefslogo -elf ${BINARY_NAME}-stripped.elf -icon ${BINARY_NAME}.smdh -banner ${BINARY_NAME}.bnr -major ${LIB_VERSION_MAJOR} -minor ${LIB_VERSION_MINOR} -micro ${LIB_VERSION_PATCH}
-                   DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/cia.rsf ${BINARY_NAME}.elf ${BINARY_NAME}.smdh ${BINARY_NAME}.bnr)
+                   COMMAND ${MAKEROM} -f cia -o ${BINARY_NAME}.cia -rsf cia.rsf -target t -exefslogo -elf ${BINARY_NAME}-stripped.elf -icon ${BINARY_NAME}-cia.smdh -banner ${BINARY_NAME}.bnr -major ${LIB_VERSION_MAJOR} -minor ${LIB_VERSION_MINOR} -micro ${LIB_VERSION_PATCH}
+                   DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/cia.rsf ${BINARY_NAME}.elf ${BINARY_NAME}-cia.smdh ${BINARY_NAME}.bnr)
 add_custom_target(${BINARY_NAME}.cia ALL DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/${BINARY_NAME}.cia)
 
 add_custom_target(run ${3DSLINK} ${CMAKE_CURRENT_BINARY_DIR}/${BINARY_NAME}.3dsx

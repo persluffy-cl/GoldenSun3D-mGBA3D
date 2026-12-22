@@ -3201,6 +3201,58 @@ static const struct GUIFileGroup _gsSeries = {
 	.choose = _gsSeriesChoose,
 };
 
+// The CIA ("Golden Sun 3D" on the HOME menu) with nothing to boot: the first
+// Golden Sun ROM in the last folder used or the usual ROM folders, as a path
+// in `out`.
+static bool _gsSeriesFind(const char* lastDir, char* out, size_t outLen) {
+	const char* dirs[] = { lastDir, "/roms/gba", "/roms", "/gba", "/golden sun", "/_gba", "/3ds/mgba/roms", "/3ds/mgba", "/" };
+	size_t i;
+	for (i = 0; i < sizeof(dirs) / sizeof(*dirs); ++i) {
+		const char* dirPath = dirs[i];
+		if (!dirPath || !dirPath[0]) {
+			continue;
+		}
+		struct VDir* dir = VDirOpen(dirPath);
+		if (!dir) {
+			continue;
+		}
+		struct VDirEntry* de;
+		bool found = false;
+		while ((de = dir->listNext(dir))) {
+			const char* name = de->name(de);
+			if (de->type(de) == VFS_DIRECTORY || name[0] == '.') {
+				continue;
+			}
+			if (_gsSeriesKind(dirPath, name) >= 0) {
+				snprintf(out, outLen, "%s%s%s", dirPath, dirPath[strlen(dirPath) - 1] == '/' ? "" : "/", name);
+				found = true;
+				break;
+			}
+		}
+		dir->close(dir);
+		if (found) {
+			return true;
+		}
+	}
+	return false;
+}
+
+// No Golden Sun ROM found: where to copy it (any button goes on to the list).
+static void _gsSeriesNoRom(struct GUIParams* params) {
+	const char* lines[] = {
+		"No encuentro la ROM de Golden Sun.",
+		"Copia tu ROM a sd:/roms/gba/",
+		"y vuelve a abrir Golden Sun 3D.",
+		"",
+		"Golden Sun ROM not found.",
+		"Copy your ROM to sd:/roms/gba/",
+		"and open Golden Sun 3D again.",
+		"",
+		"A: lista de juegos / game list",
+	};
+	_gsSeriesAsk(params, "Golden Sun 3D", lines, sizeof(lines) / sizeof(*lines));
+}
+
 int main(int argc, char* argv[]) {
 	char initialPath[PATH_MAX] = { 0 };
 	if (argc > 1) {
@@ -3771,6 +3823,18 @@ int main(int argc, char* argv[]) {
 	}
 
 	GUIFileGroupActive = &_gsSeries;
+	// The CIA with nothing to boot: the Golden Sun ROMs found, with the
+	// series' menus (language question included); none: say where to copy
+	// them, then the game list. The 3dsx opens the game list as before.
+	bool askLang = false;
+	if (!initialPath[0] && !useRomfs && !envIsHomebrew()) {
+		if (_gsSeriesFind(runner.params.currentPath, initialPath, sizeof(initialPath))) {
+			askLang = true;
+		} else {
+			mGUILoadInputMaps(&runner);
+			_gsSeriesNoRom(&runner.params);
+		}
+	}
 	// Booting a Golden Sun game: the series' menus pick which (backing out of
 	// them leads to the game list).
 	bool series = false;
@@ -3790,7 +3854,7 @@ int main(int argc, char* argv[]) {
 			strlcpy(runner.params.currentPath, dirPath, PATH_MAX);
 			// The language of the game booted: no question for it (the game
 			// list's Golden Sun entry asks it).
-			int lang = kind == GS_SERIES_E1 || kind == GS_SERIES_E2;
+			int lang = askLang ? -1 : kind == GS_SERIES_E1 || kind == GS_SERIES_E2;
 			if (!_gsSeriesChooseLang(&runner.params, dirPath, initialPath, sizeof(initialPath), lang)) {
 				initialPath[0] = '\0';
 			}

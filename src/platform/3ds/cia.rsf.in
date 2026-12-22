@@ -1,6 +1,6 @@
 BasicInfo:
-  Title                   : "${PROJECT_NAME}"
-  ProductCode             : "CTR-P-MGBA"
+  Title                   : "GS3D" # the process name: 8 characters at most
+  ProductCode             : "CTR-H-GS3D"
   Logo                    : Homebrew # Nintendo / Licensed / Distributed / iQue / iQueForSystem / Homebrew
 
 #RomFs:
@@ -9,7 +9,7 @@ BasicInfo:
 
 TitleInfo:
   Category                : Application
-  UniqueId                : 0xD721
+  UniqueId                : 0xA65D3 # Golden Sun 3D (not mGBA's 0xD721: both can be installed)
 
 Option:
   UseOnSD                 : true # true if App is to be installed to SD
