@@ -14,6 +14,16 @@
 
 *Las capturas alternan la imagen del ojo izquierdo y la del derecho: así se ve la profundidad sin lentes.*
 
+## Instalar en 3 pasos
+
+<img src="screenshots/qr-cia.png" width="200" align="right" alt="Código QR para instalar Golden Sun 3D con FBI">
+
+1. **Instala el CIA:** en la 3DS abre **FBI** → *Remote Install* → *Scan QR Code* y escanea este código. FBI descarga e instala **Golden Sun 3D** directo desde GitHub. También puedes descargar [`GoldenSun3D.cia`](https://github.com/persluffy-cl/GoldenSun3D-mGBA3D/releases/latest/download/GoldenSun3D.cia), copiarlo a la SD e instalarlo con FBI.
+2. **Copia tu ROM** de Golden Sun o La Edad Perdida (en español o en inglés) a `sd:/roms/gba/`. No incluimos ROMs: tiene que ser una copia de tu propio cartucho.
+3. **Abre "Golden Sun 3D"** desde el menú HOME: encuentra la ROM solo, pregunta el idioma y entra al juego con todas las mejoras.
+
+Necesitas una 3DS con [custom firmware (Luma3DS)](https://3ds.hacks.guide/) y FBI. Para el sonido, la SD debe tener `sd:/3ds/dspfirm.cdc`, que se crea una sola vez con [DSP1](https://github.com/zoogie/DSP1). Para actualizar, instala el CIA nuevo encima: tus partidas y tu configuración se mantienen.
+
 > ⚠️ **Beta (v0.1).** Funciona y se puede jugar, pero no está todo pulido. Necesitamos ayuda para probarlo en más consolas y juegos (ver [Cómo ayudar](#cómo-ayudar)).
 
 ## Qué tiene
@@ -147,11 +157,16 @@ Las **hack ROMs** y traducciones de fans (como Pokémon Quetzal) funcionan igual
 
 ## Instalación
 
+**Con el CIA (lo más fácil):** ver [Instalar en 3 pasos](#instalar-en-3-pasos). Aparece en el menú HOME como **Golden Sun 3D** y busca solo las ROMs de Golden Sun en `sd:/roms/gba/`, `sd:/roms/`, `sd:/gba/` o la última carpeta que usaste. Si no encuentra ninguna, te dice dónde copiarla.
+
+**Con el Homebrew Launcher (`.3dsx`):**
 1. Necesitas una 3DS con [custom firmware (Luma3DS)](https://3ds.hacks.guide/) y el Homebrew Launcher.
 2. Descarga `mgba.3dsx` de [Releases](../../releases) y cópialo a `sd:/3ds/mgba/` en la tarjeta SD.
 3. Copia **tu propia ROM** a la SD. **No incluimos ROMs ni archivos del juego:** tienes que hacer una copia de tu cartucho original.
 4. Para el audio, la SD debe tener `sd:/3ds/dspfirm.cdc`. Se obtiene con [DSP1](https://github.com/zoogie/DSP1).
 5. Abre **mGBA 3D** desde el Homebrew Launcher.
+
+El CIA y el `.3dsx` comparten las partidas y la configuración (`sd:/3ds/mgba/` y la carpeta de tus ROMs): puedes usar cualquiera de los dos.
 
 **Golden Sun Reloaded:** descarga el parche desde la página oficial del hack (comunidad [Golden Sun Hacking](http://forum.goldensunhacking.net/)), aplícalo a tu ROM original siguiendo sus instrucciones y compara el SHA-1 con la tabla. No distribuimos el parche ni ROMs parchadas.
 
@@ -228,10 +243,19 @@ Proyecto de fans, **sin fines de lucro y no afiliado a Nintendo, Camelot ni a lo
 - **Other GBA games:** generic 3D works (list above); their dual-screen layouts are not mapped yet.
 - **ROM hashes:** see the table above.
 
-**Install:**
-1. Copy `mgba.3dsx` from [Releases](../../releases) to `sd:/3ds/mgba/` (needs Luma3DS + the Homebrew Launcher, and `sd:/3ds/dspfirm.cdc` for sound).
-2. Add **your own legally dumped ROM**. No ROMs or game files are included.
-3. **Golden Sun Reloaded:** get the patch from its official source and apply it to your own ROM.
+**Install in 3 steps (CIA):**
+
+<img src="screenshots/qr-cia.png" width="200" align="right" alt="QR code to install Golden Sun 3D with FBI">
+
+1. **Install the CIA:** on the 3DS open **FBI** → *Remote Install* → *Scan QR Code* and scan this code; FBI downloads and installs **Golden Sun 3D** straight from GitHub. Or download [`GoldenSun3D.cia`](https://github.com/persluffy-cl/GoldenSun3D-mGBA3D/releases/latest/download/GoldenSun3D.cia), copy it to the SD card and install it with FBI.
+2. **Copy your ROM** of Golden Sun or The Lost Age (Spanish or English) to `sd:/roms/gba/`. No ROMs are included: use a dump of your own cartridge.
+3. **Open "Golden Sun 3D"** from the HOME menu: it finds the ROM by itself, asks the language and starts the game with all the features.
+
+You need a 3DS with [custom firmware (Luma3DS)](https://3ds.hacks.guide/) and FBI. For sound, the SD card needs `sd:/3ds/dspfirm.cdc` (made once with [DSP1](https://github.com/zoogie/DSP1)). To update, install the new CIA over it: your saves and settings stay.
+
+**Homebrew Launcher instead:** copy `mgba.3dsx` from [Releases](../../releases) to `sd:/3ds/mgba/` and open **mGBA 3D**. The CIA and the 3dsx share saves and settings.
+
+**Golden Sun Reloaded:** get the patch from its official source and apply it to your own ROM.
 
 **Help wanted:**
 - Old 3DS / 2DS testing;
