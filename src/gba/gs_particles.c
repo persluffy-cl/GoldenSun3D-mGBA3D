@@ -4675,6 +4675,8 @@ static bool _actJumpStepped(struct ARMCore* cpu, uint32_t pc) {
 #include "gs_gen/gs_gen_helpers.inc"
 #include "gs_gen/actor.inc"
 #include "gs_gen/gs2.inc"
+// The same, moved to the English ROM (AGFE; tools/gs3d/gen_specs/gs2en.json).
+#include "gs_gen/gs2en.inc"
 #ifdef GS_GEN_BATTLE
 #include "gs_gen/battle.inc"
 #include "gs_gen/battle20.inc"
@@ -4726,8 +4728,9 @@ static void _genRestore(struct ARMCore* cpu, const struct GsGenSnap* sn) {
 }
 
 static bool _gs2GenChecked(struct ARMCore* cpu) {
+	extern bool gsGs2English;
 	_genSnap(cpu, &gsGenIn);
-	if (!gsTryGenGs2(cpu)) {
+	if (!(gsGs2English ? gsTryGenGs2En(cpu) : gsTryGenGs2(cpu))) {
 		return false;
 	}
 	_genSnap(cpu, &gsGenNat);
@@ -4802,6 +4805,11 @@ __attribute__((noinline)) bool gsTryGs2GenJump(struct ARMCore* cpu) {
 		return _gs2GenChecked(cpu);
 	}
 #endif
+	// The English ROM's version (arm.c marks its block starts there).
+	extern bool gsGs2English;
+	if (gsGs2English) {
+		return gsTryGenGs2En(cpu);
+	}
 	return gsTryGenGs2(cpu);
 }
 

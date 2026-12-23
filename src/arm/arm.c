@@ -287,6 +287,8 @@ extern bool gsTryActorJump(struct ARMCore* cpu);
 extern bool gsTryVisJump(struct ARMCore* cpu);
 // La Edad Perdida's generated native (gs_particles.c gsTryGs2GenJump).
 #include "../gba/gs_gen/gs2_hooks.inc"
+// ... and the same code in the English ROM (AGFE: gs2en.inc, moved there).
+#include "../gba/gs_gen/gs2en_hooks.inc"
 extern bool gsTryGs2GenJump(struct ARMCore* cpu);
 #ifdef GS_GEN_BATTLE
 // The generated battle natives: measured slower on the Old 3DS (icache,
@@ -967,8 +969,13 @@ void gsHooksSetGame(bool goldenSun, bool gs2) {
 		GS_ARM_OP_MARK(0xE3A0500Fu);
 		GS_ARM_OP_MARK(0xE0036005u);
 		GS_ARM_OP_MARK(0xE1B0C0ACu);
-		// The generated native's block starts (gs_gen/gs2_hooks.inc).
-		GS_GEN_GS2_MARKS();
+		// The generated native's block starts (gs_gen/gs2_hooks.inc; the
+		// English ROM's own, gs2en_hooks.inc).
+		if (gsGs2English) {
+			GS_GEN_GS2EN_MARKS();
+		} else {
+			GS_GEN_GS2_MARKS();
+		}
 		// The battle reward tally's stores (gsRewardPc), Spain and Reloaded 2;
 		// 0x18 bytes before in the English one.
 		uint32_t back = gsGs2English ? 0x18u : 0u;
