@@ -28,6 +28,23 @@ void GBAVideoSoftwareRendererDrawBackgroundMode4(struct GBAVideoSoftwareRenderer
 void GBAVideoSoftwareRendererDrawBackgroundMode5(struct GBAVideoSoftwareRenderer* renderer,
                                                  struct GBAVideoSoftwareBackground* background, int y);
 
+// The line's semi-transparent sprites are plain ones: blended 16/0 over
+// layers that are all second targets, they come out in their own colour
+// (Golden Sun's battlers, all battle long). Set per line.
+extern bool gsSemiPlain;
+// Columns [gsSprX0, gsSprX1) of spriteLayer the last sprite pass touched.
+extern int gsSprX0, gsSprX1;
+#if defined(GS_PERF_LOG) && defined(GS_RENDER_AB)
+// To compare pictures (build.ps1 -Perf with -DGS_RENDER_AB in -Opt; not in
+// every measurement build, these checks cost the hot functions their PGO
+// profile). exp.on: bit 4 the ways without these shortcuts, bit 5 sprites
+// left in the frame with 3D on; bit 2 logs each frame's hash (fbhash.log).
+extern uint32_t gsExpFlags;
+#define GS_EXP(BITS) (gsExpFlags & (BITS))
+#else
+#define GS_EXP(BITS) 0
+#endif
+
 int GBAVideoSoftwareRendererPreprocessSprite(struct GBAVideoSoftwareRenderer* renderer, struct GBAObj* sprite, int index, int y);
 void GBAVideoSoftwareRendererPostprocessSprite(struct GBAVideoSoftwareRenderer* renderer, unsigned priority);
 

@@ -80,6 +80,7 @@ struct GsUiTrace {
 };
 static struct GsUiTrace gsUiTraceRing[64];
 static uint32_t gsUiTraceFrame = 0;
+static bool gsUiTraceOn = false; // uitrace.on is there
 static int gsUiTraceLeft = 0;
 static uint8_t gsUiTraceMenu = 0;
 static uint8_t gsUiTraceOamMid = 0, gsUiTraceBg0Mid = 0;
@@ -200,8 +201,17 @@ static void _gsLatchApply(const uint16_t* regs) {
 enum { GS_RP_SPR, GS_RP_COMP, GS_RP_MIX, GS_RP_POST, GS_RP_UI, GS_RP_ST, GS_RP_UICHK, GS_RP_UISPR, GS_RP_PRE, GS_RP_OUT, GS_RP_N };
 static u64 gsRenderPart[GS_RP_N];
 static uint32_t gsRenderLines, gsRenderMixLines;
-#define GS_RP_T(VAR) VAR = svcGetSystemTick()
-#define GS_RP_ADD(PART, VAR) gsRenderPart[PART] += svcGetSystemTick() - (VAR)
+// Some 30 reads a line cost over a millisecond a frame: one frame in 8 is
+// measured, the others repeat its figures.
+static bool gsRpOn = true;
+static float gsRpLastMs[GS_RP_N];
+#define GS_RP_T(VAR) VAR = gsRpOn ? svcGetSystemTick() : 0
+#define GS_RP_ADD(PART, VAR) \
+	do { \
+		if (gsRpOn) { \
+			gsRenderPart[PART] += svcGetSystemTick() - (VAR); \
+		} \
+	} while (0)
 #else
 #define GS_RP_T(VAR)
 #define GS_RP_ADD(PART, VAR)
@@ -267,9 +277,13 @@ static void _gsPublishFrame(struct GBAVideoSoftwareRenderer* softwareRenderer) {
 	gsFrameBusyTicks = 0;
 	int p;
 	for (p = 0; p < GS_RP_N; ++p) {
-		slot->partMs[p] = (float) (gsRenderPart[p] / CPU_TICKS_PER_MSEC);
-		gsRenderPart[p] = 0;
+		if (gsRpOn) {
+			gsRpLastMs[p] = (float) (gsRenderPart[p] / CPU_TICKS_PER_MSEC);
+			gsRenderPart[p] = 0;
+		}
+		slot->partMs[p] = gsRpLastMs[p];
 	}
+	gsRpOn = !(frameNo & 7);
 	slot->lines = gsRenderLines;
 	slot->mixLines = gsRenderMixLines;
 	gsRenderLines = gsRenderMixLines = 0;
@@ -919,6 +933,27 @@ static void _breakWindowInner(struct GBAVideoSoftwareRenderer* softwareRenderer,
 #endif
 }
 
+// Whether the line can have pixels flagged as a first target: its sprites'
+// (forceTarget1, known once they're drawn) or an alpha-blended background's.
+static bool _gsAnyTarget1(const struct GBAVideoSoftwareRenderer* renderer) {
+	return renderer->forceTarget1 || ((renderer->blendEffect == BLEND_ALPHA || GS_EXP(0x10)) &&
+	       (renderer->bg[0].target1 || renderer->bg[1].target1 || renderer->bg[2].target1 || renderer->bg[3].target1)) ||
+	       GS_EXP(0x10);
+}
+
+static bool _gsSemiIsPlain(const struct GBAVideoSoftwareRenderer* renderer) {
+	if (renderer->blda != 0x10 || renderer->bldb || !renderer->target2Bd || GBARegisterDISPCNTIsObjwinEnable(renderer->dispcnt)) {
+		return false;
+	}
+	int i;
+	for (i = 0; i < 4; ++i) {
+		if (renderer->bg[i].enabled && !renderer->bg[i].target2) {
+			return false;
+		}
+	}
+	return true;
+}
+
 static void GBAVideoSoftwareRendererPrepareWindow(struct GBAVideoSoftwareRenderer* renderer) {
 	int objwinSlowPath = GBARegisterDISPCNTIsObjwinEnable(renderer->dispcnt);
 	if (objwinSlowPath) {
@@ -1486,6 +1521,7 @@ static int _gsUiRowKey(const struct GBAVideoSoftwareRenderer* renderer, int y, i
 // With `withBgs` off only the sprites (battle panel lines whose message
 // stays on top); with `bg1` BG1 at whatever priority (battle panel: the
 // command icon row, which slides in at priority 1 before going to 0).
+static int gsUiSprX0, gsUiSprX1; // gsUiSpriteLayer's columns with sprites
 static void _gsUiComposeRow(struct GBAVideoSoftwareRenderer* softwareRenderer, int y, int uiSpriteLayers, bool withBgs,
                             bool bg1) {
 	extern uint16_t gsDialogBlendMask;
@@ -1538,7 +1574,12 @@ static void _gsUiComposeRow(struct GBAVideoSoftwareRenderer* softwareRenderer, i
 	for (x = 0; x < GBA_VIDEO_HORIZONTAL_PIXELS; ++x) {
 		softwareRenderer->row[x] = blank;
 	}
-	memcpy(softwareRenderer->spriteLayer, gsUiSpriteLayer, sizeof(gsUiSpriteLayer));
+	if (uiSpriteLayers && gsUiSprX1 > gsUiSprX0) {
+		memcpy(&softwareRenderer->spriteLayer[gsUiSprX0], &gsUiSpriteLayer[gsUiSprX0],
+		       (gsUiSprX1 - gsUiSprX0) * sizeof(gsUiSpriteLayer[0]));
+	}
+	gsSprX0 = gsUiSprX0;
+	gsSprX1 = gsUiSprX1;
 	// Nothing below to mix with here: the window is drawn as it is.
 	uint16_t blendMask = gsDialogBlendMask;
 	gsDialogBlendMask = 0;
@@ -1622,8 +1663,12 @@ static __attribute__((noinline)) void _gsStereoSpriteRow(struct GBAVideoSoftware
 	int win = 0;
 	int winEnd = softwareRenderer->windows[0].endX;
 	bool winObj = GBAWindowControlIsObjEnable(softwareRenderer->windows[0].control.packed);
+	int x0 = gsSprX0;
+	int x1 = gsSprX1 > gsSprX0 ? gsSprX1 : gsSprX0;
+	memset(out, 0, x0 * sizeof(uint16_t));
+	memset(&out[x1], 0, (GBA_VIDEO_HORIZONTAL_PIXELS - x1) * sizeof(uint16_t));
 	int sx;
-	for (sx = 0; sx < GBA_VIDEO_HORIZONTAL_PIXELS; ++sx) {
+	for (sx = x0; sx < x1; ++sx) {
 		uint32_t px = softwareRenderer->spriteLayer[sx];
 		softwareRenderer->spriteLayer[sx] = FLAG_UNWRITTEN;
 		while (sx >= winEnd && win + 1 < softwareRenderer->nWindows) {
@@ -1649,27 +1694,23 @@ static __attribute__((noinline)) void _gsStereoSpriteRow(struct GBAVideoSoftware
 // The stereo layer is drawn over everything, so its sprite pixels that a
 // background in front covers in the frame (priority number below the
 // sprite's; a sprite wins ties) come off it: the intro's sun is a box of sky
-// behind the clouds and the mountain. (Not under an alpha-blended
-// background, a cave's light glow: the sprite shows through it, so it keeps
-// floating over it.)
-static __attribute__((noinline)) void _gsStereoOcclude(struct GBAVideoSoftwareRenderer* softwareRenderer, int y) {
+// behind the clouds and the mountain. Called for each priority with sprites
+// before its backgrounds are drawn: row[] then holds just the ones in front.
+// (Not under an alpha-blended background, a cave's light glow: the sprite
+// shows through it, so it keeps floating over it.)
+static __attribute__((noinline)) void _gsStereoOcclude(struct GBAVideoSoftwareRenderer* softwareRenderer, int y,
+                                                       unsigned priority) {
 	uint16_t* out = &gsSpriteTexRows[y * 256];
-	uint32_t used = 0;
 	bool alpha = softwareRenderer->blendEffect == BLEND_ALPHA;
-	int sx;
-	for (sx = 0; sx < GBA_VIDEO_HORIZONTAL_PIXELS; ++sx) {
-		uint32_t px = gsStereoPx[sx];
-		if (px == FLAG_UNWRITTEN) {
-			continue;
-		}
+	int sx = softwareRenderer->start > gsSprX0 ? softwareRenderer->start : gsSprX0;
+	int end = softwareRenderer->end < gsSprX1 ? softwareRenderer->end : gsSprX1;
+	for (; sx < end; ++sx) {
 		uint32_t top = softwareRenderer->row[sx];
-		if ((top & FLAG_IS_BACKGROUND) && (top & FLAG_UNWRITTEN) != FLAG_UNWRITTEN &&
-		    (top & FLAG_PRIORITY) < (px & FLAG_PRIORITY) && !((top & FLAG_TARGET_1) && alpha)) {
+		if ((top & FLAG_UNWRITTEN) != FLAG_UNWRITTEN && (gsStereoPx[sx] & FLAG_PRIORITY) >> OFFSET_PRIORITY == priority &&
+		    !((top & FLAG_TARGET_1) && alpha)) {
 			out[sx] = 0;
 		}
-		used |= out[sx];
 	}
-	gsSpriteRowUsed[y] = used != 0;
 }
 
 // A mix line's merge: gsMixA holds the line composed with the sprites,
@@ -1934,6 +1975,10 @@ static void _drawScanline(struct GBAVideoRenderer* renderer, int y) {
 	GBAVideoSoftwareRendererPreprocessBuffer(softwareRenderer);
 	softwareRenderer->spriteCyclesRemaining = GBARegisterDISPCNTIsHblankIntervalFree(softwareRenderer->dispcnt) ? OBJ_HBLANK_FREE_LENGTH : OBJ_LENGTH;
 	int uiSpriteLayers = 0;
+	gsSemiPlain = _gsSemiIsPlain(softwareRenderer) && !GS_EXP(0x10);
+#ifdef __3DS__
+	int gsOccludeLayers = 0;
+#endif
 #if defined(__3DS__) && defined(GS_PERF_LOG)
 	GS_RP_ADD(GS_RP_PRE, gsRpT);
 #endif
@@ -2041,16 +2086,24 @@ static void _drawScanline(struct GBAVideoRenderer* renderer, int y) {
 		int cycles = softwareRenderer->spriteCyclesRemaining;
 		gsSpritePrio = 0;
 		uiSpriteLayers = GBAVideoSoftwareRendererPreprocessSpriteLayer(softwareRenderer, y);
-		memcpy(gsUiSpriteLayer, softwareRenderer->spriteLayer, sizeof(gsUiSpriteLayer));
+		gsUiSprX0 = gsSprX0;
+		gsUiSprX1 = gsSprX1;
+		if (GS_UI_ROW_CACHE || gsUiRowCacheField) {
+			// (The rows' keys take in the whole line.)
+			memcpy(gsUiSpriteLayer, softwareRenderer->spriteLayer, sizeof(gsUiSpriteLayer));
+		} else if (gsSprX1 > gsSprX0) {
+			memcpy(&gsUiSpriteLayer[gsSprX0], &softwareRenderer->spriteLayer[gsSprX0],
+			       (gsSprX1 - gsSprX0) * sizeof(gsUiSpriteLayer[0]));
+		}
 		int sx;
-		for (sx = 0; sx < GBA_VIDEO_HORIZONTAL_PIXELS; ++sx) {
+		for (sx = gsSprX0; sx < gsSprX1; ++sx) {
 			softwareRenderer->spriteLayer[sx] = FLAG_UNWRITTEN;
 		}
 		softwareRenderer->spriteCyclesRemaining = cycles;
 		gsSpritePrio = 1;
 	}
 	GS_RP_ADD(GS_RP_UISPR, gsRpT);
-	bool gsStereoLine = gsStripNow && gsSpriteTexRows;
+	bool gsStereoLine = gsStripNow && gsSpriteTexRows && !GS_EXP(0x20);
 	gsSemiDetect = gsStereoLine;
 	gsSemiSeen = false;
 	GS_RP_T(gsRpT);
@@ -2078,7 +2131,7 @@ static void _drawScanline(struct GBAVideoRenderer* renderer, int y) {
 		}
 	}
 	bool gsMixLine = gsStereoLine && (gsFxBgMask || (spriteLayers && (gsSemiSeen ||
-	                                  (softwareRenderer->target1Obj && softwareRenderer->blendEffect == BLEND_ALPHA))));
+	                                  (!gsSemiPlain && softwareRenderer->target1Obj && softwareRenderer->blendEffect == BLEND_ALPHA))));
 	bool gsSemiSplit = gsStereoLine && !gsMixLine;
 	int gsMixPass = 0;
 	// The second pass of a mix line only matters where its sprites are (the
@@ -2114,7 +2167,7 @@ static void _drawScanline(struct GBAVideoRenderer* renderer, int y) {
 #if defined(__3DS__) && defined(GS_PERF_LOG)
 	// For the residue detector: priority-0 sprite pixels left in the frame.
 	int gsResidueSprPx = 0;
-	{
+	if (gsUiTraceOn) {
 		int sx;
 		for (sx = 0; sx < GBA_VIDEO_HORIZONTAL_PIXELS; ++sx) {
 			uint32_t px = softwareRenderer->spriteLayer[sx];
@@ -2138,6 +2191,9 @@ static void _drawScanline(struct GBAVideoRenderer* renderer, int y) {
 			}
 		} else if (gsSemiSplit) {
 			_gsStereoSpriteRow(softwareRenderer, y);
+			// The frame's own layer is empty now.
+			gsOccludeLayers = spriteLayers;
+			spriteLayers = 0;
 		}
 	}
 	GS_RP_ADD(GS_RP_ST, gsRpT);
@@ -2171,10 +2227,23 @@ gsCompose:
 #endif
 		softwareRenderer->currentWindow = softwareRenderer->windows[w].control;
 		GBAVideoSoftwareRendererPrepareWindow(softwareRenderer);
+#ifdef __3DS__
+		bool gsBgDrawn = false;
+#endif
 		for (priority = 0; priority < 4; ++priority) {
 			if (spriteLayers & (1 << priority)) {
 				GBAVideoSoftwareRendererPostprocessSprite(softwareRenderer, priority);
 			}
+#ifdef __3DS__
+			// The stereo layer is drawn over everything, so its sprites come
+			// off it where a background in front of them (drawn by now)
+			// covers them.
+			if (gsBgDrawn && (gsOccludeLayers & (1 << priority))) {
+				_gsStereoOcclude(softwareRenderer, y, priority);
+			}
+			gsBgDrawn = gsBgDrawn || softwareRenderer->bg[0].priority == priority || softwareRenderer->bg[1].priority == priority ||
+			            softwareRenderer->bg[2].priority == priority || softwareRenderer->bg[3].priority == priority;
+#endif
 			// Split: in battle BG0 goes down whole; outside, all of it but the
 			// windows stays.
 			if (!(gsUiSplitNow && !gsUiNeedWindow) && TEST_LAYER_ENABLED(0) &&
@@ -2222,15 +2291,6 @@ gsCompose:
 
 #ifdef __3DS__
 	GS_RP_ADD(gsMixPass ? GS_RP_MIX : GS_RP_COMP, gsRpT);
-	GS_RP_T(gsRpT);
-	// The stereo layer is drawn over everything, so its sprite pixels that a
-	// background in front covers in the frame (priority number below the
-	// sprite's; a sprite wins ties) come off it: the intro's sun is a box
-	// of sky behind the clouds and the mountain.
-	if (gsSemiSplit && gsSpriteRowUsed[y]) {
-		_gsStereoOcclude(softwareRenderer, y);
-	}
-	GS_RP_ADD(GS_RP_ST, gsRpT);
 #endif
 
 	// Wide view: extend background-only rendering past the real GBA_VIDEO_HORIZONTAL_PIXELS edge.
@@ -2277,6 +2337,7 @@ gsCompose:
 		if (enabled < 0) {
 			FILE* on = fopen("sdmc:/3ds/mgba/uitrace.on", "r");
 			enabled = on != NULL;
+			gsUiTraceOn = enabled;
 			if (on) {
 				fclose(on);
 			}
@@ -2529,14 +2590,42 @@ static void GBAVideoSoftwareRendererFinishFrame(struct GBAVideoRenderer* rendere
 	// render thread may still be finishing one from before it.)
 	if ((gsExpFlags & 4) && softwareRenderer->outputBuffer && ++gsFbFrames > 4) {
 		uint32_t h = gsFbHash;
+		unsigned overPx = 0;
 		int y, x;
 		for (y = 0; y < GBA_VIDEO_VERTICAL_PIXELS; ++y) {
 			const mColor* row = &softwareRenderer->outputBuffer[softwareRenderer->outputBufferStride * y];
+			// As seen: the stereo sprite layer over the frame.
+			const uint16_t* over = gsStripNow && gsSpriteTexRows && !GS_EXP(0x20) ? &gsSpriteTexRows[256 * y] : NULL;
 			for (x = 0; x < GBA_VIDEO_HORIZONTAL_PIXELS; ++x) {
-				h = (h ^ row[x]) * 16777619u;
+				uint16_t v = over ? over[x] : 0;
+				overPx += v != 0;
+				h = (h ^ (v ? (v & 0xFFC0) | ((v >> 1) & 0x1F) : row[x] & 0xFFDF)) * 16777619u;
+			}
+			if (gsUiTexRows) {
+				for (x = 0; x < GBA_VIDEO_HORIZONTAL_PIXELS; ++x) {
+					h = (h ^ gsUiTexRows[256 * y + x]) * 16777619u;
+				}
 			}
 		}
 		gsFbHash = h;
+		// Each frame's own hash, pixels in the stereo layer and lines composed
+		// twice, 256 at a time: fbhash.log.
+		static uint32_t frames[256];
+		static uint16_t overs[256], mixes[256];
+		overs[gsFbFrames & 255] = overPx;
+		mixes[gsFbFrames & 255] = gsRenderMixLines;
+		static uint32_t before;
+		frames[gsFbFrames & 255] = h ^ before;
+		before = h;
+		if ((gsFbFrames & 255) == 255) {
+			FILE* f = fopen("sdmc:/3ds/mgba/fbhash.log", "a");
+			if (f) {
+				for (x = 0; x < 256; ++x) {
+					fprintf(f, "%u %08X %u %u\n", (gsFbFrames & ~255) + x, (unsigned) frames[x], overs[x], mixes[x]);
+				}
+				fclose(f);
+			}
+		}
 	}
 #endif
 #ifdef __3DS__
@@ -2790,7 +2879,7 @@ void GBAVideoSoftwareRendererPreprocessBuffer(struct GBAVideoSoftwareRenderer* s
 
 void GBAVideoSoftwareRendererPostprocessBuffer(struct GBAVideoSoftwareRenderer* softwareRenderer) {
 	int x, w;
-	if ((softwareRenderer->forceTarget1 || softwareRenderer->bg[0].target1 || softwareRenderer->bg[1].target1 || softwareRenderer->bg[2].target1 || softwareRenderer->bg[3].target1) && softwareRenderer->target2Bd) {
+	if (_gsAnyTarget1(softwareRenderer) && softwareRenderer->target2Bd) {
 		x = 0;
 		for (w = 0; w < softwareRenderer->nWindows; ++w) {
 			uint32_t backdrop = 0;
@@ -2849,6 +2938,8 @@ void GBAVideoSoftwareRendererPostprocessBuffer(struct GBAVideoSoftwareRenderer* 
 int GBAVideoSoftwareRendererPreprocessSpriteLayer(struct GBAVideoSoftwareRenderer* renderer, int y) {
 	int w;
 	int spriteLayers = 0;
+	gsSprX0 = GBA_VIDEO_HORIZONTAL_PIXELS;
+	gsSprX1 = 0;
 	if (GBARegisterDISPCNTIsObjEnable(renderer->dispcnt) && !renderer->d.disableOBJ) {
 		if (renderer->oamDirty) {
 			renderer->oamMax = GBAVideoRendererCleanOAM(renderer->d.oam->obj, renderer->sprites, renderer->objOffsetY);
@@ -2874,7 +2965,7 @@ int GBAVideoSoftwareRendererPreprocessSpriteLayer(struct GBAVideoSoftwareRendere
 			if (gsSpritePrio >= 0 && gsUiObjIsUi[sprite->index & 127] != (gsSpritePrio == 0)) {
 				continue;
 			}
-			if (gsSemiDetect && GBAObjAttributesAGetMode(sprite->obj.a) == OBJ_MODE_SEMITRANSPARENT) {
+			if (gsSemiDetect && !gsSemiPlain && GBAObjAttributesAGetMode(sprite->obj.a) == OBJ_MODE_SEMITRANSPARENT) {
 				gsSemiSeen = true;
 			}
 #endif
@@ -2901,6 +2992,10 @@ int GBAVideoSoftwareRendererPreprocessSpriteLayer(struct GBAVideoSoftwareRendere
 			}
 			renderer->spriteCyclesRemaining -= sprite->cycles;
 		}
+	}
+	if (GS_EXP(0x10)) {
+		gsSprX0 = 0;
+		gsSprX1 = GBA_VIDEO_HORIZONTAL_PIXELS;
 	}
 	return spriteLayers;
 }
@@ -2932,7 +3027,9 @@ static void _updatePalettes(struct GBAVideoSoftwareRenderer* renderer) {
 
 void _updateFlags(struct GBAVideoSoftwareRenderer* renderer, struct GBAVideoSoftwareBackground* background) {
 	uint32_t flags = (background->priority << OFFSET_PRIORITY) | (background->index << OFFSET_INDEX) | FLAG_IS_BACKGROUND;
-	if (background->target2) {
+	// (Only matters with a first target somewhere on the line; drawing is
+	// quicker without.)
+	if (background->target2 && _gsAnyTarget1(renderer)) {
 		flags |= FLAG_TARGET_2;
 	}
 	uint32_t objwinFlags = flags;

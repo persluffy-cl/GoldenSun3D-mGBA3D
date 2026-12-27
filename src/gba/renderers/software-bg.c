@@ -76,6 +76,54 @@
 		} \
 	}
 
+// A line of an affine background that isn't rotated (dy 0: the battle
+// background, zoomed 2x), no mosaic, OBJ window nor blending: every pixel
+// from one row of its map and of its tiles.
+static void _gsMode2Row(struct GBAVideoSoftwareRenderer* renderer, const struct GBAVideoSoftwareBackground* background,
+                        int32_t x, int32_t y, uint32_t flags, const mColor* palette) {
+	const uint32_t size = 0x8000 << background->size;
+	const bool overflow = background->overflow;
+	if (overflow) {
+		y &= size - 1;
+	} else if (y & ~(size - 1)) {
+		return;
+	}
+	const uint8_t* vram = (const uint8_t*) renderer->d.vram;
+	const uint8_t* map = &vram[background->screenBase + (((y >> 7) & 0x7F0) << background->size)];
+	const uint8_t* chars = &vram[background->charBase + ((y & 0x700) >> 5)];
+	const mColor* normal = renderer->normalPalette;
+	const int32_t dx = background->dx;
+	uint32_t* pixel = &renderer->row[renderer->start];
+	uint32_t* last = &renderer->row[renderer->end];
+	int32_t column = -1;
+	const uint8_t* tile = chars;
+	for (; pixel < last; ++pixel) {
+		x += dx;
+		int32_t localX = x;
+		if (localX & ~(size - 1)) {
+			if (!overflow) {
+				continue;
+			}
+			localX &= size - 1;
+		}
+		if (localX >> 11 != column) {
+			column = localX >> 11;
+			tile = &chars[map[column] << 6];
+		}
+		unsigned data = tile[(localX >> 8) & 7];
+		uint32_t current = *pixel;
+		if (!data || !IS_WRITABLE(current)) {
+			continue;
+		}
+		uint32_t color = flags;
+		color |= (current & (FLAG_IS_BACKGROUND | FLAG_REBLEND)) == FLAG_REBLEND ? normal[data] : palette[data];
+		if (color >= current) {
+			color = current & (0x00FFFFFF | FLAG_REBLEND | FLAG_OBJWIN);
+		}
+		*pixel = color;
+	}
+}
+
 void GBAVideoSoftwareRendererDrawBackgroundMode2(struct GBAVideoSoftwareRenderer* renderer, struct GBAVideoSoftwareBackground* background, int inY) {
 	int sizeAdjusted = 0x8000 << background->size;
 
@@ -88,6 +136,11 @@ void GBAVideoSoftwareRendererDrawBackgroundMode2(struct GBAVideoSoftwareRenderer
 
 	int outX;
 	uint32_t* pixel;
+
+	if (!objwinSlowPath && !(flags & FLAG_TARGET_2) && !background->dy && !background->mosaic && !GS_EXP(0x10)) {
+		_gsMode2Row(renderer, background, x, y, flags, palette);
+		return;
+	}
 
 	if (!objwinSlowPath) {
 		if (!(flags & FLAG_TARGET_2)) {
