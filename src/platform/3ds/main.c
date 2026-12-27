@@ -663,9 +663,14 @@ static bool gsEncLabelsShown = true;
 // gui-font.c: an outlined right-aligned label, drawn grouped by font sheet.
 void gsFontPrintOutlined(struct GUIFont* font, int x, int y, uint32_t outline, uint32_t color, const char* text);
 
+// The rewards label is up in battles too (they count when it is won), higher.
+#define GS_REW_BATTLE_Y 138
+static bool gsRewShown = false;
+static int gsRewY = GS_REW_BTN_Y;
+
 static bool _gsRewButtonContains(int x, int y) {
-	return gsEncButton && x >= GS_ENC_BTN_X && x < GS_ENC_BTN_X + GS_ENC_BTN_W &&
-	    y >= GS_REW_BTN_Y && y < GS_REW_BTN_Y + GS_REW_BTN_H;
+	return gsRewShown && x >= GS_ENC_BTN_X && x < GS_ENC_BTN_X + GS_ENC_BTN_W &&
+	    y >= gsRewY && y < gsRewY + GS_REW_BTN_H - 1;
 }
 
 static bool _gsEncOnlyContains(int x, int y) {
@@ -673,12 +678,11 @@ static bool _gsEncOnlyContains(int x, int y) {
 	    y >= GS_ENC_BTN_Y && y < GS_ENC_BTN_Y + GS_ENC_BTN_H;
 }
 
-// For gs-minimap.c: a touch on either label isn't a minimap zoom.
-#ifdef GS_PERF_LOG
+// Configure > Music, enemies, backdrop (config gsExtras: 0 hide, 1 show): the
+// three lists further down.
+static bool gsExtrasOn = false;
 static bool gsBgmContains(int x, int y);
-#else
-#define gsBgmContains(X, Y) false
-#endif
+// For gs-minimap.c: a touch on either label isn't a minimap zoom.
 bool gsEncButtonContains(int x, int y) {
 	return gsBgmContains(x, y) || _gsEncOnlyContains(x, y) || _gsRewButtonContains(x, y);
 }
@@ -1274,6 +1278,9 @@ static void _gameLoaded(struct mGUIRunner* runner) {
 	int switches = 0;
 	mCoreConfigGetIntValue(&runner->config, "gsSwitches", &switches);
 	gsEncLabelsShown = switches != 1;
+	int extras = 0;
+	mCoreConfigGetIntValue(&runner->config, "gsExtras", &extras);
+	gsExtrasOn = extras == 1;
 	int minimapSprites = 1;
 	mCoreConfigGetIntValue(&runner->config, "gsMinimapSprites", &minimapSprites);
 	gsMinimapGameLoaded(runner->core, minimapSprites);
@@ -1905,9 +1912,7 @@ static bool _gsTitleLift(mColor* frame, uint16_t* spriteRows) {
 	return true;
 }
 
-#ifdef GS_PERF_LOG
-// Battle and world map music chosen by touch, to measure each theme (measurement
-// builds). The Lost Age's ROM also carries Golden Sun's themes, not the other
+// Battle and world map music chosen by touch. The Lost Age's ROM also carries Golden Sun's themes, not the other
 // way round. Both games' sound driver is m4a:
 // the song table and the music player's structures are at the addresses
 // GSRecomp's notes give, the same in the Spanish and English ROMs. A theme is
@@ -2138,7 +2143,7 @@ static bool gsBdContains(int x, int y) {
 
 static void _gsBackdropUpdate(struct mGUIRunner* runner) {
 	gsBdShown = false;
-	if (runner->core->platform(runner->core) != mPLATFORM_GBA || !gsUiGame.on || !gsEncCounter) {
+	if (runner->core->platform(runner->core) != mPLATFORM_GBA || !gsUiGame.on || !gsEncCounter || !gsExtrasOn) {
 		return;
 	}
 	struct GBA* gba = runner->core->board;
@@ -2149,7 +2154,7 @@ static void _gsBackdropUpdate(struct mGUIRunner* runner) {
 	static int own = -1; // the battle's, while another one is up
 	const uint16_t* io = gba->memory.io;
 	const bool battle = (io[0] & 7) == 1;
-	gsBdY = battle ? 106 : 54;
+	gsBdY = battle ? 166 : 54;
 	gsBdShown = gsEncButton || (battle && gsFrameReq.layout != 3);
 	if (gsPickFire && gsBdContains(gsPickX, gsPickY)) {
 		gsBdChoice = (gsBdChoice + (gsPickX < 210 ? GS_BACKDROPS - 1 : 1)) % GS_BACKDROPS;
@@ -2176,7 +2181,7 @@ static void _gsBackdropUpdate(struct mGUIRunner* runner) {
 }
 
 // The enemies of The Lost Age's next battles chosen by touch in the field, to
-// see and measure its bosses (measurement builds). Every formation of the
+// see its bosses. Every formation of the
 // ROM's copy in memory becomes the boss's, whose HP goes up to outlast any
 // number of summons; "los del juego" puts the table back. Formations (24
 // bytes: five IDs less 8 as halfwords, then least and most of each at +10 and
@@ -2194,9 +2199,15 @@ static const struct { uint16_t row; const char* name; } gsFoes[] = {
 static int gsFoeChoice = 0;
 // Chosen in a battle: a moment after the last touch, back to a state one step
 // before one (arena_en.ss / arena_es.ss next to the logs) and walked into it.
+// Where the game was is kept first (before_arena.ss): "los del juego", chosen in
+// a battle, goes back there.
+#define GS_FOE_BACK "/3ds/mgba/before_arena.ss"
+static bool gsFoeAway = false;
 static int gsFoeWait = 0;
+#ifdef GS_PERF_LOG
 static int gsFoeLater = 0;
 static int gsFoeFrames = 0;
+#endif
 static int gsFoeWalk = 0;
 static bool gsFoeShown = false;
 static int gsFoeY = 28; // its label's: under the music's
@@ -2274,6 +2285,17 @@ static void _gsFoeUpdate(struct mGUIRunner* runner) {
 	if (!gba->memory.rom || gba->memory.romSize != 0x1000000 || (memcmp(code, "AGFE", 4) && memcmp(code, "AGFS", 4))) {
 		return;
 	}
+	if (!gsExtrasOn) {
+		gsFoeWait = gsFoeWalk = 0;
+		_gsFoeApply(gba, 0);
+		return;
+	}
+	// Another state loaded, or the game reset: what was kept isn't this game's.
+	static int lastFrame = 0;
+	if ((unsigned) (gba->video.frameCounter - lastFrame) > 8) {
+		gsFoeAway = false;
+	}
+	lastFrame = gba->video.frameCounter;
 	const bool battle = (gba->memory.io[0] & 7) == 1;
 	const char* arena = code[3] == 'E' ? "/3ds/mgba/arena_en.ss" : "/3ds/mgba/arena_es.ss";
 	static int hasArena = -1;
@@ -2291,18 +2313,30 @@ static void _gsFoeUpdate(struct mGUIRunner* runner) {
 	gsFoeShown = !gsFoeWalk && (gsEncButton || (battle && hasArena && gsFrameReq.layout != 3));
 	if (gsPickFire && gsFoeContains(gsPickX, gsPickY)) {
 		gsFoeChoice = (gsFoeChoice + (gsPickX < (GS_BGM_X + 320) / 2 ? GS_FOES - 1 : 1)) % GS_FOES;
-		gsFoeWait = battle ? 75 : 0;
+		gsFoeWait = battle || (gsFoeAway && !gsFoeChoice) ? 75 : 0;
 	}
-	if (gsFoeLater > 0 && gsFoeLater < GS_FOES && ++gsFoeFrames == 300) {
-		gsFoeChoice = gsFoeLater;
+#ifdef GS_PERF_LOG
+	// Scripted: a boss at frame 300 and back at 1100.
+	if (gsFoeLater > 0 && gsFoeLater < GS_FOES && (++gsFoeFrames == 300 || gsFoeFrames == 1100)) {
+		gsFoeChoice = gsFoeFrames == 300 ? gsFoeLater : 0;
 		gsFoeWait = 75;
 	}
+#endif
 	_gsFoeApply(gba, gsFoeChoice);
 	if (gsFoeWait && !--gsFoeWait) {
-		struct VFile* vf = VFileOpen(arena, O_RDONLY);
+		struct VFile* vf;
+		bool kept = gsFoeAway;
+		if (gsFoeChoice && !kept && (vf = VFileOpen(GS_FOE_BACK, O_CREAT | O_TRUNC | O_RDWR))) {
+			kept = mCoreSaveStateNamed(runner->core, vf, SAVESTATE_RTC | SAVESTATE_METADATA);
+			vf->close(vf);
+		}
+		// (Not kept: no leaving either.)
+		vf = kept ? VFileOpen(gsFoeChoice ? arena : GS_FOE_BACK, O_RDONLY) : NULL;
 		if (vf) {
 			if (mCoreLoadStateNamed(runner->core, vf, SAVESTATE_RTC)) {
-				gsFoeWalk = 600;
+				gsFoeWalk = gsFoeChoice ? 600 : 0;
+				gsFoeAway = gsFoeChoice;
+				lastFrame = gba->video.frameCounter;
 			}
 			vf->close(vf);
 		}
@@ -2316,7 +2350,7 @@ static bool gsBgmContains(int x, int y) {
 
 static void _gsBgmUpdate(struct mGUIRunner* runner) {
 	gsBgmShown = -1;
-	if (runner->core->platform(runner->core) != mPLATFORM_GBA || !gsUiGame.on || !gsEncCounter) {
+	if (runner->core->platform(runner->core) != mPLATFORM_GBA || !gsUiGame.on || !gsEncCounter || !gsExtrasOn) {
 		return;
 	}
 	struct GBA* gba = runner->core->board;
@@ -2361,32 +2395,28 @@ static void _gsBgmUpdate(struct mGUIRunner* runner) {
 		}
 	}
 }
-#endif
 
 // Every frame: the random battles label (shown in the field and on the world
 // map: past the start menu, map 1, and not in battle, mode 1), its touch,
 // and with battles off the counter kept at 0.
-#ifdef GS_PERF_LOG
 static int gsFoeWalk;
-#endif
 static void _gsEncUpdate(struct mGUIRunner* runner) {
 	gsEncButton = false;
-#ifdef GS_PERF_LOG
+	gsRewShown = false;
 	if (gsFoeWalk) {
 		return;
 	}
-#endif
 	if (!gsEncCounter || !gsUiGame.on) {
 		return;
 	}
 	struct GBA* gba = runner->core->board;
 	uint8_t* ew = (uint8_t*) gba->memory.wram;
 	uint16_t mapId = ew[gsUiGame.mapId] | (ew[gsUiGame.mapId + 1] << 8);
-	if ((gba->memory.io[0] & 7) == 1 || mapId < 2) {
-		gsEncTracking = false;
-		return;
-	}
-	gsEncButton = screenMode >= SM_PA_TOP && gsEncLabelsShown;
+	const bool battle = (gba->memory.io[0] & 7) == 1;
+	const bool labels = screenMode >= SM_PA_TOP && gsEncLabelsShown;
+	gsEncButton = labels && !battle && mapId >= 2;
+	gsRewShown = gsEncButton || (labels && battle && gsFrameReq.layout != 3);
+	gsRewY = battle ? GS_REW_BATTLE_Y : GS_REW_BTN_Y;
 	// The touch's start (input is scanned more than once a frame).
 	static bool touching = false;
 	bool touched = (hidKeysHeld() & KEY_TOUCH) && !touching;
@@ -2406,6 +2436,10 @@ static void _gsEncUpdate(struct mGUIRunner* runner) {
 			mCoreConfigSave(&runner->config);
 		}
 	}
+	if (battle || mapId < 2) {
+		gsEncTracking = false;
+		return;
+	}
 	uint32_t counter;
 	memcpy(&counter, ew + gsEncCounter, 4);
 	if (gsEncMode == 1) {
@@ -2423,12 +2457,10 @@ static void _prepareForFrame(struct mGUIRunner* runner) {
 	_gsLeaderUpdate(runner);
 	_gsXferUpdate(runner);
 	_gsEncUpdate(runner);
-#ifdef GS_PERF_LOG
 	_gsPickUpdate();
 	_gsFoeUpdate(runner);
 	_gsBackdropUpdate(runner);
 	_gsBgmUpdate(runner);
-#endif
 	gsTopFrozen = false;
 	activeOutputTexture ^= 1;
 	if (gsUiGame.on && (gsUiFieldStyle || gsUiBattleStyle)) {
@@ -2910,7 +2942,6 @@ static void _drawFrame(struct mGUIRunner* runner, bool faded) {
 		}
 		ctrFlushBatch();
 	}
-#ifdef GS_PERF_LOG
 	if (gsFoeShown && !faded) {
 		C3D_FrameDrawOn(bottomScreen);
 		ctrSetViewportSize(320, 240, true);
@@ -2927,7 +2958,7 @@ static void _drawFrame(struct mGUIRunner* runner, bool faded) {
 		gsFontPrintOutlined(runner->params.font, 314, gsBdY + 20, 0xFF000000, gsBdChoice ? 0xFF50FF50 : 0xFFFFFFFF, line);
 		ctrFlushBatch();
 	}
-	if (gsBgmShown >= 0 && !faded) {
+	if (gsBgmShown >= 0 && gsFrameReq.layout != 3 && !faded) {
 		C3D_FrameDrawOn(bottomScreen);
 		ctrSetViewportSize(320, 240, true);
 		int choice = gsBgmChoice[gsBgmShown];
@@ -2936,7 +2967,6 @@ static void _drawFrame(struct mGUIRunner* runner, bool faded) {
 		gsFontPrintOutlined(runner->params.font, 314, gsBgmLists[gsBgmShown].y + 20, 0xFF000000, choice ? 0xFF30D0FF : 0xFFFFFFFF, line);
 		ctrFlushBatch();
 	}
-#endif
 	// The random battles switch (gsEncButton): green ON, yellow 50%, orange
 	// 25%, red OFF, outlined so it reads over the minimap.
 	if (gsEncButton && !faded) {
@@ -2950,13 +2980,17 @@ static void _drawFrame(struct mGUIRunner* runner, bool faded) {
 		const char* label = labels[gsUiEnglish][gsEncMode & 3];
 		int x = GS_ENC_BTN_X + GS_ENC_BTN_W - 6, y = GS_ENC_BTN_Y + 22;
 		gsFontPrintOutlined(runner->params.font, x, y, 0xFF000000, colors[gsEncMode & 3], label);
-		// The rewards label below it: white at x1, gold when multiplied.
+		ctrFlushBatch();
+	}
+	if (gsRewShown && !faded) {
+		C3D_FrameDrawOn(bottomScreen);
+		ctrSetViewportSize(320, 240, true);
+		// The rewards label: white at x1, gold when multiplied.
 		static const char* const rewLabels[2][5] = {
 			{ "Recompensas: x1", "Recompensas: x1.5", "Recompensas: x2", "Recompensas: x3", "Recompensas: x4" },
 			{ "Rewards: x1", "Rewards: x1.5", "Rewards: x2", "Rewards: x3", "Rewards: x4" },
 		};
-		y = GS_REW_BTN_Y + 22;
-		gsFontPrintOutlined(runner->params.font, x, y, 0xFF000000, gsRewardMode ? 0xFF30D0FF : 0xFFFFFFFF, rewLabels[gsUiEnglish][gsRewardMode]);
+		gsFontPrintOutlined(runner->params.font, GS_ENC_BTN_X + GS_ENC_BTN_W - 6, gsRewY + 22, 0xFF000000, gsRewardMode ? 0xFF30D0FF : 0xFFFFFFFF, rewLabels[gsUiEnglish][gsRewardMode]);
 		ctrFlushBatch();
 	}
 }
@@ -3115,11 +3149,9 @@ void gsPgoFrame(struct mGUIRunner* runner) {
 
 static uint16_t _pollGameInput(struct mGUIRunner* runner) {
 	UNUSED(runner);
-#ifdef GS_PERF_LOG
 	if (gsFoeWalk) {
 		return gsFoeWalk / 40 & 1 ? 0x20 : 0x10; // left, right
 	}
-#endif
 #ifdef GS_AUTOPLAY
 	if (gsPgoMode) {
 		return _gsPgoKeys(runner->core->platform(runner->core) == mPLATFORM_GBA ? runner->core->board : NULL);
@@ -4319,6 +4351,17 @@ int main(int argc, char* argv[]) {
 				.validStates = (const char*[]) {
 					"Show",
 					"Hide",
+				},
+				.nStates = 2
+			},
+			{
+				.title = "Music, enemies, backdrop",
+				.data = GUI_V_S("gsExtras"),
+				.submenu = 0,
+				.state = 0,
+				.validStates = (const char*[]) {
+					"Hide",
+					"Show",
 				},
 				.nStates = 2
 			},
