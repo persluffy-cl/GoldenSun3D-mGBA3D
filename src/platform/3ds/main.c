@@ -1907,14 +1907,16 @@ static bool _gsTitleLift(mColor* frame, uint16_t* spriteRows) {
 
 #ifdef GS_PERF_LOG
 // Battle and world map music chosen by touch, to measure each theme (measurement
-// builds; The Lost Age, whose ROM also carries Golden Sun's). Its sound driver is m4a:
+// builds). The Lost Age's ROM also carries Golden Sun's themes, not the other
+// way round. Both games' sound driver is m4a:
 // the song table and the music player's structures are at the addresses
 // GSRecomp's notes give, the same in the Spanish and English ROMs. A theme is
 // started as the driver's own MPlayStart does, between frames, only while the
 // player isn't being worked on (its ident word); whatever
 // theme of a list the game starts gives way to the one chosen in that list.
-#define GS_BGM_TABLE 0x1C4530
-#define GS_BGM_PLAYER 0x6A90
+// (Golden Sun's table: 0xFEE84 in Spain, 0xFC684 in English and Reloaded.)
+static uint32_t gsBgmTable = 0;
+static uint32_t gsBgmPlayer = 0; // in EWRAM
 struct GsBgmSong {
 	uint16_t song;
 	const char* name;
@@ -1927,21 +1929,31 @@ static const struct GsBgmSong gsBgmBattle[] = {
 static const struct GsBgmSong gsBgmMap[] = {
 	{ 0, "la del juego" }, { 42, "Mapa (GS2)" }, { 43, "Mapa (GS2, 2)" }, { 41, "Barco (GS2)" }, { 742, "Mapa (GS1)" }, { 741, "Mar de Karagol (GS1)" },
 };
+static const struct GsBgmSong gsBgmBattle1[] = {
+	{ 0, "la del juego" }, { 50, "Isaac / Hans" }, { 51, "Saturos" }, { 52, "Jefe" }, { 53, "Saturos y Menardi" },
+	{ 54, "Dragon Fusion" }, { 55, "Vs. (cable)" }, { 76, "Colosso" },
+};
+static const struct GsBgmSong gsBgmMap1[] = {
+	{ 0, "la del juego" }, { 42, "Mapa" }, { 41, "Mar de Karagol" },
+};
+// The Lost Age's battle and map, then Golden Sun's.
 static const struct {
 	const struct GsBgmSong* songs;
 	int count;
 	int y; // its label's touch area, 26 high
-} gsBgmLists[2] = {
+} gsBgmLists[4] = {
 	{ gsBgmBattle, sizeof(gsBgmBattle) / sizeof(*gsBgmBattle), 54 },
 	{ gsBgmMap, sizeof(gsBgmMap) / sizeof(*gsBgmMap), 2 },
+	{ gsBgmBattle1, sizeof(gsBgmBattle1) / sizeof(*gsBgmBattle1), 54 },
+	{ gsBgmMap1, sizeof(gsBgmMap1) / sizeof(*gsBgmMap1), 2 },
 };
 #define GS_BGM_X 100
-static int gsBgmChoice[2] = { 0, 0 };
+static int gsBgmChoice[4] = { 0 };
 static int gsBgmShown = -1; // the list on screen
 
 static uint32_t _gsBgmHeader(const struct GBA* gba, int song) {
 	const uint8_t* rom = (const uint8_t*) gba->memory.rom;
-	uint32_t at = GS_BGM_TABLE + song * 8, header, player;
+	uint32_t at = gsBgmTable + song * 8, header, player;
 	if (at + 8 > gba->memory.romSize) {
 		return 0;
 	}
@@ -1956,7 +1968,7 @@ static uint32_t _gsBgmHeader(const struct GBA* gba, int song) {
 
 static bool _gsBgmStart(struct GBA* gba, uint32_t header) {
 	uint8_t* ew = (uint8_t*) gba->memory.wram;
-	uint8_t* info = ew + GS_BGM_PLAYER;
+	uint8_t* info = ew + gsBgmPlayer;
 	const uint8_t* song = (const uint8_t*) gba->memory.rom + (header - GBA_BASE_ROM0);
 	uint32_t ident, tracks, tone;
 	memcpy(&ident, info + 0x34, 4);
@@ -2011,8 +2023,295 @@ static bool _gsBgmStart(struct GBA* gba, uint32_t header) {
 	return true;
 }
 
+// The touch the three lists below share: a tap, repeated while held.
+static bool gsPickFire = false;
+static int gsPickX = 0, gsPickY = 0;
+static void _gsPickUpdate(void) {
+	static int held = 0;
+	gsPickFire = false;
+	if (!(hidKeysHeld() & KEY_TOUCH)) {
+		held = 0;
+		return;
+	}
+	touchPosition touch;
+	hidTouchRead(&touch);
+	gsPickX = touch.px;
+	gsPickY = touch.py;
+	++held;
+	gsPickFire = held == 1 || (held > 30 && held % 6 == 0);
+}
+
+// The backdrop of The Lost Age's battles, changed while they go on: its
+// picture (an asset of the ROM: 128 colours, then 256x120 pixels as steps
+// between neighbours) goes to BG3's tiles and to the palette, in VRAM and in
+// the battle's own copy, and its number where the battle keeps it, for when an
+// animation brings it back. Only while the screen is as the battle left it.
+// Golden Sun's backdrops are among them.
+#define GS_BD_ASSETS 0x680000
+#define GS_BD_TILES 0x8000
+#define GS_BD_COLOUR 96
+#define GS_BD_ID 0x670 // in the battle's context, [0x03000024]
+#define GS_BD_PALETTE 0x56C
+static const struct { uint8_t id; const char* name; } gsBackdrops[] = {
+	{ 0, "el del juego" }, { 70, "Campo" }, { 66, "Arboleda" }, { 74, "Rocas" }, { 72, "Bosque" }, { 80, "Palmeras" }, { 76, "Canon" },
+	{ 77, "Tierra rosada" }, { 78, "Tierra rosada 2" }, { 84, "Montana" }, { 87, "Desfiladero" }, { 93, "Rocas rojas" }, { 107, "Laguna" },
+	{ 89, "Cascadas" }, { 71, "Playa" }, { 109, "Nieve" }, { 110, "Ventisca" }, { 111, "Nieve descartada" }, { 73, "Cueva con agua" },
+	{ 75, "Cueva azul" }, { 88, "Cueva de lava" }, { 90, "Cueva verde" }, { 103, "Cueva morada" }, { 82, "Bodega" }, { 83, "Cubierta" },
+	{ 79, "Templo" }, { 81, "Engranajes" }, { 85, "Ruinas" }, { 86, "Templo dorado" }, { 91, "Ruinas con agua" }, { 92, "Ruinas verdes" },
+	{ 94, "Templo de lava" }, { 108, "Piramides" }, { 97, "Faro morado" }, { 98, "Torre morada" }, { 99, "Torre naranja" },
+	{ 100, "Cima de dragones" }, { 112, "Cima de dragones 2" }, { 101, "Faro helado" }, { 102, "Orbe morado" }, { 104, "Boca de dragon" },
+	{ 105, "Dragon rojo" }, { 106, "Dragon helado" }, { 96, "Mar morado" }, { 95, "Arena" }, { 43, "Colosso" },
+	{ 40, "GS1: Rocas" }, { 63, "GS1: Selva" }, { 52, "GS1: Bosque" }, { 56, "GS1: Claro" }, { 68, "GS1: Bosque viejo" }, { 59, "GS1: Bosque maldito" },
+	{ 64, "GS1: Playa" }, { 65, "GS1: Nieve" }, { 47, "GS1: Desierto" }, { 51, "GS1: Desierto 2" }, { 48, "GS1: Cueva" }, { 55, "GS1: Cueva con agua" },
+	{ 57, "GS1: Cueva de aranas" }, { 42, "GS1: Cueva 2" }, { 67, "GS1: Mina" }, { 50, "GS1: Ruinas" }, { 49, "GS1: Ruinas verdes" },
+	{ 46, "GS1: Faro de Venus" }, { 61, "GS1: Faro de Mercurio" }, { 53, "GS1: Orbe azul" }, { 44, "GS1: Cima (fuego)" }, { 45, "GS1: Cima" },
+	{ 58, "GS1: Almacen" }, { 60, "GS1: Barco" }, { 54, "GS1: Barco 2" }, { 41, "GS1: Bodega" },
+	{ 69, "Cielo morado" }, { 113, "Atardecer" }, { 118, "Sol" }, { 115, "Dunas" }, { 116, "Tormenta" }, { 117, "Mundo" }, { 119, "Espacio" },
+	{ 120, "Atmosfera" }, { 39, "Luna" },
+};
+#define GS_BACKDROPS ((int) (sizeof(gsBackdrops) / sizeof(*gsBackdrops)))
+static int gsBdChoice = 0;
+static bool gsBdShown = false;
+static int gsBdY = 54;
+
+static bool _gsBackdropLoad(struct GBA* gba, unsigned id, uint32_t context) {
+	const uint8_t* rom = (const uint8_t*) gba->memory.rom;
+	uint32_t at;
+	memcpy(&at, rom + GS_BD_ASSETS + id * 4, 4);
+	at -= GBA_BASE_ROM0;
+	if (at > gba->memory.romSize - 0x10000) {
+		return false;
+	}
+	const uint8_t* from = rom + at + 256;
+	uint8_t* vram = (uint8_t*) gba->video.vram + GS_BD_TILES;
+	uint32_t bits = 0;
+	int have = 0, colour = 0, x, y;
+	for (y = 0; y < 120; ++y) {
+		for (x = 0; x < 256; ++x) {
+			while (have <= 24) {
+				bits |= (uint32_t) *from++ << have;
+				have += 8;
+			}
+			// Low bits first: the same colour, a small, a middling or a large
+			// step either way, or a colour by itself.
+			int used;
+			if (!(bits & 3)) {
+				used = 2;
+			} else if (bits & 1) {
+				bool far = bits & 2;
+				int step = far ? 3 + ((bits >> 3) & 7) : 1 + ((bits >> 3) & 1);
+				colour += bits & 4 ? -step : step;
+				used = far ? 6 : 4;
+			} else if (bits & 4) {
+				colour = bits >> 3;
+				used = 10;
+			} else {
+				int step = 11 + ((bits >> 4) & 15);
+				colour += bits & 8 ? -step : step;
+				used = 8;
+			}
+			colour &= 127;
+			bits >>= used;
+			have -= used;
+			vram[(y >> 3) * 2048 + (x >> 3) * 64 + (y & 7) * 8 + (x & 7)] = GS_BD_COLOUR + colour;
+		}
+	}
+	for (x = 0; x < 256 * 120; x += 2) {
+		gba->video.renderer->writeVRAM(gba->video.renderer, GS_BD_TILES + x);
+	}
+	uint8_t* ew = (uint8_t*) gba->memory.wram;
+	memcpy(ew + context + GS_BD_PALETTE, rom + at, 256);
+	for (x = 0; x < 128; ++x) {
+		uint16_t c;
+		memcpy(&c, rom + at + x * 2, 2);
+		gba->video.palette[GS_BD_COLOUR + x] = c;
+		gba->video.renderer->writePalette(gba->video.renderer, (GS_BD_COLOUR + x) * 2, c);
+	}
+	uint16_t number = id;
+	memcpy(ew + context + GS_BD_ID, &number, 2);
+	return true;
+}
+
+static bool gsBdContains(int x, int y) {
+	return gsBdShown && x >= 100 && y >= gsBdY && y < gsBdY + 26;
+}
+
+static void _gsBackdropUpdate(struct mGUIRunner* runner) {
+	gsBdShown = false;
+	if (runner->core->platform(runner->core) != mPLATFORM_GBA || !gsUiGame.on || !gsEncCounter) {
+		return;
+	}
+	struct GBA* gba = runner->core->board;
+	const char* code = (const char*) gba->memory.rom + 0xAC;
+	if (!gba->memory.rom || gba->memory.romSize != 0x1000000 || (memcmp(code, "AGFE", 4) && memcmp(code, "AGFS", 4))) {
+		return;
+	}
+	static int own = -1; // the battle's, while another one is up
+	const uint16_t* io = gba->memory.io;
+	const bool battle = (io[0] & 7) == 1;
+	gsBdY = battle ? 106 : 54;
+	gsBdShown = gsEncButton || (battle && gsFrameReq.layout != 3);
+	if (gsPickFire && gsBdContains(gsPickX, gsPickY)) {
+		gsBdChoice = (gsBdChoice + (gsPickX < 210 ? GS_BACKDROPS - 1 : 1)) % GS_BACKDROPS;
+	}
+	if (!battle) {
+		own = -1;
+		return;
+	}
+	uint32_t context;
+	memcpy(&context, (const uint8_t*) gba->memory.iwram + 0x24, 4);
+	if ((context >> 24) != 2 || (context & 3) || (context &= 0x3FFFF) > GBA_SIZE_EWRAM - 0x800 || io[0x0E >> 1] != 0xA80A ||
+	    memcmp(&gba->video.palette[GS_BD_COLOUR], (const uint8_t*) gba->memory.wram + context + GS_BD_PALETTE, 256)) {
+		return;
+	}
+	uint16_t now;
+	memcpy(&now, (const uint8_t*) gba->memory.wram + context + GS_BD_ID, 2);
+	int want = gsBdChoice ? gsBackdrops[gsBdChoice].id : own;
+	if (want >= 0 && want != now) {
+		if (own < 0) {
+			own = now;
+		}
+		_gsBackdropLoad(gba, want, context);
+	}
+}
+
+// The enemies of The Lost Age's next battles chosen by touch in the field, to
+// see and measure its bosses (measurement builds). Every formation of the
+// ROM's copy in memory becomes the boss's, whose HP goes up to outlast any
+// number of summons; "los del juego" puts the table back. Formations (24
+// bytes: five IDs less 8 as halfwords, then least and most of each at +10 and
+// +15) and enemy data (76 bytes, HP at +16) where GSRecomp's notes give them.
+#define GS_FOE_ROWS 0x294
+#define GS_FOE_ROW 24
+#define GS_FOE_DATA 0x4C
+#define GS_FOE_HP 30000
+static const struct { uint16_t row; const char* name; } gsFoes[] = {
+	{ 0, "los del juego" }, { 53, "Chestbeaters" }, { 55, "Rey Escorpion" }, { 56, "Briggs" }, { 59, "Aqua Hydra" }, { 61, "Serpiente" },
+	{ 66, "Avimander" }, { 67, "Poseidon" }, { 69, "Moapa y caballeros" }, { 74, "Karst y Agatio" }, { 77, "Dragones de fuego" },
+	{ 78, "Doom Dragon" }, { 233, "Sentinel" }, { 221, "Valukar" }, { 176, "Star Magician" }, { 230, "Dullahan" },
+};
+#define GS_FOES ((int) (sizeof(gsFoes) / sizeof(*gsFoes)))
+static int gsFoeChoice = 0;
+// Chosen in a battle: a moment after the last touch, back to a state one step
+// before one (arena_en.ss / arena_es.ss next to the logs) and walked into it.
+static int gsFoeWait = 0;
+static int gsFoeLater = 0;
+static int gsFoeFrames = 0;
+static int gsFoeWalk = 0;
+static bool gsFoeShown = false;
+static int gsFoeY = 28; // its label's: under the music's
+
+static void _gsFoeApply(struct GBA* gba, int choice) {
+	static uint8_t table[GS_FOE_ROWS * GS_FOE_ROW];
+	static uint16_t hp[5];
+	static uint32_t hpAt[5];
+	static const void* savedRom = NULL;
+	static uint32_t savedId = 0;
+	static int applied = 0;
+	uint8_t* rom = (uint8_t*) gba->memory.rom;
+	uint32_t id;
+	memcpy(&id, rom + 0xAC, 4);
+	const bool english = rom[0xAF] == 'E';
+	const uint32_t rows = english ? 0x12CE7C : 0x12CE94;
+	const uint32_t data = english ? 0xB9E7C : 0xC2E88;
+	if (savedRom != rom || savedId != id) {
+		memcpy(table, rom + rows, sizeof(table));
+		savedRom = rom;
+		savedId = id;
+		applied = 0;
+	}
+	if (applied == choice) {
+		return;
+	}
+	int i;
+	if (applied) {
+		memcpy(rom + rows, table, sizeof(table));
+		for (i = 0; i < 5; ++i) {
+			if (hpAt[i]) {
+				memcpy(rom + hpAt[i], &hp[i], 2);
+			}
+		}
+	}
+	memset(hpAt, 0, sizeof(hpAt));
+	applied = choice;
+	if (!choice) {
+		return;
+	}
+	const uint8_t* boss = &table[gsFoes[choice].row * GS_FOE_ROW];
+	for (i = 1; i < GS_FOE_ROWS; ++i) {
+		if (table[i * GS_FOE_ROW] | table[i * GS_FOE_ROW + 1]) {
+			memcpy(rom + rows + i * GS_FOE_ROW, boss, GS_FOE_ROW);
+		}
+	}
+	for (i = 0; i < 5; ++i) {
+		uint16_t foe, much = GS_FOE_HP;
+		memcpy(&foe, boss + i * 2, 2);
+		int k;
+		for (k = 0; k < i; ++k) { // (a pair of the same: once)
+			if (hpAt[k] == data + foe * GS_FOE_DATA + 0x10) {
+				foe = 0;
+			}
+		}
+		if (foe) {
+			hpAt[i] = data + foe * GS_FOE_DATA + 0x10;
+			memcpy(&hp[i], rom + hpAt[i], 2);
+			memcpy(rom + hpAt[i], &much, 2);
+		}
+	}
+}
+
+static bool gsFoeContains(int x, int y) {
+	return gsFoeShown && x >= GS_BGM_X && y >= gsFoeY && y < gsFoeY + 26;
+}
+
+static void _gsFoeUpdate(struct mGUIRunner* runner) {
+	gsFoeShown = false;
+	if (runner->core->platform(runner->core) != mPLATFORM_GBA || !gsUiGame.on || !gsEncCounter) {
+		return;
+	}
+	struct GBA* gba = runner->core->board;
+	const char* code = (const char*) gba->memory.rom + 0xAC;
+	if (!gba->memory.rom || gba->memory.romSize != 0x1000000 || (memcmp(code, "AGFE", 4) && memcmp(code, "AGFS", 4))) {
+		return;
+	}
+	const bool battle = (gba->memory.io[0] & 7) == 1;
+	const char* arena = code[3] == 'E' ? "/3ds/mgba/arena_en.ss" : "/3ds/mgba/arena_es.ss";
+	static int hasArena = -1;
+	if (hasArena < 0) {
+		struct VFile* vf = VFileOpen(arena, O_RDONLY);
+		hasArena = vf != NULL;
+		if (vf) {
+			vf->close(vf);
+		}
+	}
+	if (gsFoeWalk && (battle || !--gsFoeWalk)) {
+		gsFoeWalk = 0;
+	}
+	gsFoeY = battle ? 80 : 28;
+	gsFoeShown = !gsFoeWalk && (gsEncButton || (battle && hasArena && gsFrameReq.layout != 3));
+	if (gsPickFire && gsFoeContains(gsPickX, gsPickY)) {
+		gsFoeChoice = (gsFoeChoice + (gsPickX < (GS_BGM_X + 320) / 2 ? GS_FOES - 1 : 1)) % GS_FOES;
+		gsFoeWait = battle ? 75 : 0;
+	}
+	if (gsFoeLater > 0 && gsFoeLater < GS_FOES && ++gsFoeFrames == 300) {
+		gsFoeChoice = gsFoeLater;
+		gsFoeWait = 75;
+	}
+	_gsFoeApply(gba, gsFoeChoice);
+	if (gsFoeWait && !--gsFoeWait) {
+		struct VFile* vf = VFileOpen(arena, O_RDONLY);
+		if (vf) {
+			if (mCoreLoadStateNamed(runner->core, vf, SAVESTATE_RTC)) {
+				gsFoeWalk = 600;
+			}
+			vf->close(vf);
+		}
+	}
+}
+
 static bool gsBgmContains(int x, int y) {
-	return gsBgmShown >= 0 && x >= GS_BGM_X && y >= gsBgmLists[gsBgmShown].y && y < gsBgmLists[gsBgmShown].y + 26;
+	return gsFoeContains(x, y) || gsBdContains(x, y) ||
+	    (gsBgmShown >= 0 && x >= GS_BGM_X && y >= gsBgmLists[gsBgmShown].y && y < gsBgmLists[gsBgmShown].y + 26);
 }
 
 static void _gsBgmUpdate(struct mGUIRunner* runner) {
@@ -2022,14 +2321,24 @@ static void _gsBgmUpdate(struct mGUIRunner* runner) {
 	}
 	struct GBA* gba = runner->core->board;
 	const struct GBACartridge* cart = (const struct GBACartridge*) gba->memory.rom;
-	if (!cart || !gsRomIsGs2((const char*) &cart->id, gba->memory.romSize)) {
+	int first = 0;
+	if (!cart) {
+		return;
+	} else if (gsRomIsGs2((const char*) &cart->id, gba->memory.romSize)) {
+		gsBgmTable = 0x1C4530;
+		gsBgmPlayer = 0x6A90;
+	} else if (gsRomGame != GS_GAME_OTHER) {
+		first = 2;
+		gsBgmTable = gsRomGame == GS_GAME_SPAIN ? 0xFEE84 : 0xFC684;
+		gsBgmPlayer = 0x4290;
+	} else {
 		return;
 	}
 	// The list of what plays now (neither: the victory, a town, a silence).
 	uint32_t now;
-	memcpy(&now, (const uint8_t*) gba->memory.wram + GS_BGM_PLAYER, 4);
+	memcpy(&now, (const uint8_t*) gba->memory.wram + gsBgmPlayer, 4);
 	int l, i;
-	for (l = 0; l < 2 && gsBgmShown < 0; ++l) {
+	for (l = first; l < first + 2 && gsBgmShown < 0; ++l) {
 		for (i = 1; i < gsBgmLists[l].count; ++i) {
 			if (now && now == _gsBgmHeader(gba, gsBgmLists[l].songs[i].song)) {
 				gsBgmShown = l;
@@ -2037,20 +2346,13 @@ static void _gsBgmUpdate(struct mGUIRunner* runner) {
 			}
 		}
 	}
-	static bool touching = false;
-	bool touched = (hidKeysHeld() & KEY_TOUCH) && !touching;
-	touching = hidKeysHeld() & KEY_TOUCH;
 	if (gsBgmShown < 0) {
 		return;
 	}
 	l = gsBgmShown;
-	if (touched) {
-		touchPosition touch;
-		hidTouchRead(&touch);
-		if (gsBgmContains(touch.px, touch.py)) {
-			// The left half goes back, the right one on.
-			gsBgmChoice[l] = (gsBgmChoice[l] + (touch.px < (GS_BGM_X + 320) / 2 ? gsBgmLists[l].count - 1 : 1)) % gsBgmLists[l].count;
-		}
+	if (gsPickFire && gsPickX >= GS_BGM_X && gsPickY >= gsBgmLists[l].y && gsPickY < gsBgmLists[l].y + 26) {
+		// The left half goes back, the right one on.
+		gsBgmChoice[l] = (gsBgmChoice[l] + (gsPickX < (GS_BGM_X + 320) / 2 ? gsBgmLists[l].count - 1 : 1)) % gsBgmLists[l].count;
 	}
 	if (gsBgmChoice[l]) {
 		uint32_t want = _gsBgmHeader(gba, gsBgmLists[l].songs[gsBgmChoice[l]].song);
@@ -2064,8 +2366,16 @@ static void _gsBgmUpdate(struct mGUIRunner* runner) {
 // Every frame: the random battles label (shown in the field and on the world
 // map: past the start menu, map 1, and not in battle, mode 1), its touch,
 // and with battles off the counter kept at 0.
+#ifdef GS_PERF_LOG
+static int gsFoeWalk;
+#endif
 static void _gsEncUpdate(struct mGUIRunner* runner) {
 	gsEncButton = false;
+#ifdef GS_PERF_LOG
+	if (gsFoeWalk) {
+		return;
+	}
+#endif
 	if (!gsEncCounter || !gsUiGame.on) {
 		return;
 	}
@@ -2114,6 +2424,9 @@ static void _prepareForFrame(struct mGUIRunner* runner) {
 	_gsXferUpdate(runner);
 	_gsEncUpdate(runner);
 #ifdef GS_PERF_LOG
+	_gsPickUpdate();
+	_gsFoeUpdate(runner);
+	_gsBackdropUpdate(runner);
 	_gsBgmUpdate(runner);
 #endif
 	gsTopFrozen = false;
@@ -2598,6 +2911,22 @@ static void _drawFrame(struct mGUIRunner* runner, bool faded) {
 		ctrFlushBatch();
 	}
 #ifdef GS_PERF_LOG
+	if (gsFoeShown && !faded) {
+		C3D_FrameDrawOn(bottomScreen);
+		ctrSetViewportSize(320, 240, true);
+		char line[64];
+		snprintf(line, sizeof(line), "< Enemigos: %s >", gsFoes[gsFoeChoice].name);
+		gsFontPrintOutlined(runner->params.font, 314, gsFoeY + 20, 0xFF000000, gsFoeChoice ? 0xFF5050FF : 0xFFFFFFFF, line);
+		ctrFlushBatch();
+	}
+	if (gsBdShown && !faded) {
+		C3D_FrameDrawOn(bottomScreen);
+		ctrSetViewportSize(320, 240, true);
+		char line[64];
+		snprintf(line, sizeof(line), "< Escenario: %s >", gsBackdrops[gsBdChoice].name);
+		gsFontPrintOutlined(runner->params.font, 314, gsBdY + 20, 0xFF000000, gsBdChoice ? 0xFF50FF50 : 0xFFFFFFFF, line);
+		ctrFlushBatch();
+	}
 	if (gsBgmShown >= 0 && !faded) {
 		C3D_FrameDrawOn(bottomScreen);
 		ctrSetViewportSize(320, 240, true);
@@ -2750,9 +3079,18 @@ void gsPgoFrame(struct mGUIRunner* runner) {
 		FILE* song = fopen("sdmc:/3ds/mgba/pgo_song.txt", "r");
 		if (song) {
 			int battle = 0, map = 0;
-			fscanf(song, "%d %d", &battle, &map);
-			gsBgmChoice[0] = battle > 0 && battle < gsBgmLists[0].count ? battle : 0;
-			gsBgmChoice[1] = map > 0 && map < gsBgmLists[1].count ? map : 0;
+			int foe = 0;
+			// (A fourth one: the enemies chosen in the battle, at frame 300.)
+			fscanf(song, "%d %d %d %d", &battle, &map, &foe, &gsFoeLater);
+			if (fscanf(song, "%d", &gsBdChoice) != 1 || gsBdChoice < 0 || gsBdChoice >= GS_BACKDROPS) {
+				gsBdChoice = 0;
+			}
+			gsFoeChoice = foe > 0 && foe < GS_FOES ? foe : 0;
+			int l;
+			for (l = 0; l < 4; ++l) {
+				int n = l & 1 ? map : battle;
+				gsBgmChoice[l] = n > 0 && n < gsBgmLists[l].count ? n : 0;
+			}
 			fclose(song);
 		}
 #endif
@@ -2777,6 +3115,11 @@ void gsPgoFrame(struct mGUIRunner* runner) {
 
 static uint16_t _pollGameInput(struct mGUIRunner* runner) {
 	UNUSED(runner);
+#ifdef GS_PERF_LOG
+	if (gsFoeWalk) {
+		return gsFoeWalk / 40 & 1 ? 0x20 : 0x10; // left, right
+	}
+#endif
 #ifdef GS_AUTOPLAY
 	if (gsPgoMode) {
 		return _gsPgoKeys(runner->core->platform(runner->core) == mPLATFORM_GBA ? runner->core->board : NULL);
