@@ -3313,7 +3313,7 @@ static void _gsFormUndo(struct GBA* gba, int c) {
 }
 
 // The game built his list again (another class): that is what he gets back,
-// without what the class teaches over his own level; the attacks return.
+// with what the class teaches at his own level; the attacks return.
 static void _gsFormRebuilt(struct GBA* gba, int c) {
 	struct GSFormHero* h = &gsForms.hero[c];
 	uint8_t* r = _gsTeamRecord(gba, c);
@@ -3328,13 +3328,25 @@ static void _gsFormRebuilt(struct GBA* gba, int c) {
 	}
 	_gsFormLog(gba, c, "rebuilt");
 	memset(h->list, 0, sizeof(h->list));
+	// The class's, in its order, by his own level; the rest (objects') where
+	// they were, before or after those.
+	bool taught = false;
 	for (i = 0; i < 32; ++i) {
-		bool early = false;
+		bool ofClass = false;
 		for (j = 0; j < 16; ++j) {
-			early |= (list[i] & 0x3FFF) == _gsFormIn16(teach + j * 4) && _gsFormIn16(teach + j * 4 + 2) > h->was[0xF];
+			ofClass |= list[i] && (list[i] & 0x3FFF) == _gsFormIn16(teach + j * 4);
 		}
-		if (list[i] && !early) {
-			h->list[n++] = list[i];
+		if (!ofClass) {
+			if (list[i] && n < 32) {
+				h->list[n++] = list[i];
+			}
+		} else if (!taught) {
+			taught = true;
+			for (j = 0; j < 16; ++j) {
+				if (_gsFormIn16(teach + j * 4) && _gsFormIn16(teach + j * 4 + 2) <= h->was[0xF] && n < 32) {
+					h->list[n++] = (list[i] & ~0x3FFF) | _gsFormIn16(teach + j * 4);
+				}
+			}
 		}
 	}
 	_gsFormList(r, h);
