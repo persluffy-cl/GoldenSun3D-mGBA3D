@@ -999,7 +999,7 @@ static void gsDumpDetRun(void) {
 		fprintf(f, "  gs2 gen native (session): entries=%u steps=%u english entries=%u steps=%u\n", gsGenGs2Entries,
 		        gsGenGs2Steps, gsGenGs2EnEntries, gsGenGs2EnSteps);
 		extern unsigned gsTriSpans, gsTriTexels;
-		extern unsigned gsHalveBlocks, gsMix4Passes; fprintf(f, "  gs2 triangles (session): entries=%u texels=%u halve=%u mix4=%u\n", gsTriSpans, gsTriTexels, gsHalveBlocks, gsMix4Passes);
+		extern unsigned gsHalveBlocks, gsMix4Passes, gsTriRowsRun, gsFlatRows; fprintf(f, "  gs2 triangles (session): entries=%u rows=%u texels=%u flat=%u halve=%u mix4=%u\n", gsTriSpans, gsTriRowsRun, gsTriTexels, gsFlatRows, gsHalveBlocks, gsMix4Passes);
 	}
 #endif
 	fclose(f);

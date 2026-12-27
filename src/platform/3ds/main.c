@@ -2490,7 +2490,8 @@ static void _drawScreenshot(struct mGUIRunner* runner, const mColor* pixels, uns
 // random battles, m the same on a map, x a map with them and A in
 // battle, b presses A everywhere (battles, texts, menus). In measurement
 // builds, k: random battles on, the buttons from keys_<slot>.txt and the
-// check's logs as if the state had been loaded from the menu.
+// check's logs as if the state had been loaded from the menu (training
+// builds read that file themselves, for its first 256 changes).
 static char gsPgoMode = 0;
 static int gsPgoSlot, gsPgoFrames, gsPgoAt, gsPgoBattle;
 
@@ -2512,6 +2513,29 @@ static bool _gsPgoRead(char* path, size_t len) {
 	return true;
 }
 
+#ifdef MGBA_PGO_GENERATE
+static uint16_t _gsPgoScript(void) {
+	static struct { int frame; unsigned keys; } script[256];
+	static int n = -1, at = 0;
+	if (n < 0) {
+		n = 0;
+		char path[64];
+		snprintf(path, sizeof(path), "sdmc:/3ds/mgba/keys_%d.txt", gsPgoSlot);
+		FILE* f = fopen(path, "r");
+		while (f && n < 256 && fscanf(f, "%d %x", &script[n].frame, &script[n].keys) == 2) {
+			++n;
+		}
+		if (f) {
+			fclose(f);
+		}
+	}
+	while (at + 1 < n && script[at + 1].frame <= gsPgoAt) {
+		++at;
+	}
+	return n ? script[at].keys : 0;
+}
+#endif
+
 static uint16_t _gsPgoKeys(const struct GBA* gba) {
 	static const uint16_t dirs[] = { 0x10, 0x80, 0x20, 0x40 }; // right, down, left, up
 	uint16_t keys = 0;
@@ -2524,6 +2548,11 @@ static uint16_t _gsPgoKeys(const struct GBA* gba) {
 	// map it would open the menu and stay there.
 	bool battle = gba && (gba->memory.io[0] & 7) == 1;
 	gsPgoBattle += battle;
+#ifdef MGBA_PGO_GENERATE
+	if (gsPgoMode == 'k') {
+		return _gsPgoScript();
+	}
+#endif
 	if (gsPgoMode == 'b' || (gsPgoMode == 'x' && battle)) {
 		keys = gsPgoAt % 40 >= 32;
 	}

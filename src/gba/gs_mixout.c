@@ -1213,7 +1213,7 @@ static inline bool _triBody(const uint32_t* w, struct GsTri* t) {
 
 // Texels from the start of body `half`; returns the body it stopped at, or 2
 // once the loop ended.
-static inline __attribute__((always_inline)) int _triRun(struct GsNative* b, const struct GsTri* t, const int kind, const uint8_t* tex, uint8_t* ram, uint32_t code, int half, int32_t ne) {
+static inline __attribute__((always_inline)) int _triRun(struct GsNative* b, const struct GsTri* t, const int kind, const uint8_t* tex, uint8_t* ram, uint32_t code, uint32_t codeSize, int half, int32_t ne) {
 	const bool key = kind >= GS_TRI_KEYCOPY;
 	uint32_t* r = b->r;
 	const uint32_t r1 = r[1], base = r[2], step = r[9], mask = r[11];
@@ -1237,7 +1237,7 @@ static inline __attribute__((always_inline)) int _triRun(struct GsNative* b, con
 	while (cycles + most <= ne) {
 		uint32_t at = (pos << 3) | (pos >> 29);
 		// (code: the loop itself, never drawn over natively; ~0 in EWRAM.)
-		if (UNLIKELY(at >= 0x8000u || ((base + at) & ramMask) - code < 32 * WORD_SIZE_ARM)) {
+		if (UNLIKELY(at >= 0x8000u || ((base + at) & ramMask) - code < codeSize)) {
 			break;
 		}
 		uint8_t* dst = &ram[(base + at) & ramMask];
@@ -1317,6 +1317,164 @@ static inline __attribute__((always_inline)) int _triRun(struct GsNative* b, con
 	return half;
 }
 
+// (gsTryGs2HalveJump, gsTryGs2Mix4Jump) A block transfer's cycles for `words` words in a region (gsnLoadMask's and
+// gsnStoreMask's), without the load's extra one.
+static inline int32_t _blockWait(const struct GsNative* b, uint32_t address, int words) {
+	int region = address >> BASE_OFFSET;
+	return b->p + b->ns + b->mem->waitstatesSeq32[region] - b->mem->waitstatesNonseq32[region] + words * (b->mem->waitstatesSeq32[region] + 1);
+}
+
+// The whole rows: a prologue that clips the row to the canvas and sets its
+// texture position up, the texel loop, and the step to the next row. By the
+// words of both parts (the prologue's 45 and the end's 9), one per variant;
+// the last draws on a canvas 64 texels wide instead of 128.
+#define GS_TRI_PRO 45
+#define GS_TRI_END 9
+static const struct {
+	uint32_t sig;
+	int8_t kind, log2w;
+} gsTriRows[] = {
+	{ 0xB1477392u, GS_TRI_COPY, 7 }, { 0xD8DEB3DEu, GS_TRI_MAX, 7 }, { 0xC076F41Au, GS_TRI_ADD, 7 }, { 0x8D36F41Au, GS_TRI_KEYMAX, 7 },
+	{ 0x066E3446u, GS_TRI_KEYADD, 7 }, { 0xF42A9438u, GS_TRI_KEYCOPY, 7 }, { 0xA8CF10D2u, GS_TRI_COPY, 6 },
+};
+unsigned gsTriRowsRun = 0;
+
+static inline int32_t _asr32(uint32_t v, int n) {
+	return (int32_t) v >> n;
+}
+
+// One row's prologue and, when nothing of it shows, its end: 1 drawn (stopped
+// at its first texel, `half`), 2 clipped away and stepped over (`more` rows
+// or not), 0 it doesn't fit before the event.
+static inline __attribute__((always_inline)) int _triRowStart(struct GsNative* b, const uint32_t* iwram, uint32_t literals, int log2w, int32_t endCost, int32_t ne, int* half) {
+	uint32_t* r = b->r;
+	const int32_t p = b->p, br = b->branch;
+	const int32_t width = 1 << log2w;
+	int32_t cost;
+	uint32_t count = r[0];
+	uint32_t ip, fp = 0, x, r2, u, v, c0, c1;
+	if ((int32_t) r[3] < 0) {
+		cost = 2 * p + br;
+		goto clipped;
+	}
+	{
+		int32_t top = _asr32(r[6], 16 + log2w);
+		ip = top < 0 ? ~0u : top ? (uint32_t) width : (uint32_t) _asr32(r[6], 16);
+		x = (uint32_t) _asr32(r[5], 16);
+		count = (uint32_t) top;
+		cost = 9 * p;
+		int32_t out = _asr32(x, log2w);
+		if (out) {
+			cost += p; // the bmi
+			if (out < 0) {
+				cost += br + 2 * p;
+				if ((int32_t) r[6] < 0) {
+					cost += br;
+					goto clipped;
+				}
+				fp = -x;
+				x = 0;
+				cost += 2 * p;
+			} else {
+				cost += 2 * p;
+				if ((int32_t) r[6] >= (int32_t) (0x10000u << log2w)) {
+					cost += br;
+					goto clipped;
+				}
+				fp = x - (width - 1);
+				x = width - 1;
+				cost += 3 * p + br;
+			}
+			cost += p + gsnMulWait(fp) + b->ns + 3 * p;
+			fp *= r[9];
+			count = x - (uint32_t) _asr32(r[1], 29);
+			if (count == ip) {
+				cost += br;
+				goto clipped;
+			}
+		} else {
+			cost += br;
+		}
+		cost += 2 * p;
+		count = x - ip;
+		if (!count) {
+			cost += br;
+			goto clipped;
+		}
+		r2 = r[5] & 0xFF00;
+		if ((int32_t) count < 0) {
+			count = -count;
+			r2 = 0x10000 - r2;
+		}
+		u = r[7];
+		v = r[8];
+		c0 = (uint32_t) _asr32(r[9], 16);
+		c1 = (uint32_t) (int32_t) (int16_t) r[9];
+		cost += 4 * p + 2 * p + 2 * p + 4 * p + 6 * p + p;
+		if (c0) {
+			u += r2 * c0;
+			cost += 1 + gsnMulWait(c0) + b->ns;
+		}
+		if (c1) {
+			v += r2 * c1;
+			cost += 1 + gsnMulWait(c1) + b->ns;
+		}
+		cost += _blockWait(b, 0x03000000u, 3) + 1;
+		*half = count & 1;
+		if (*half) {
+			cost += br;
+		}
+		if (b->cycles + cost > ne) {
+			return 0;
+		}
+		b->cycles += cost;
+		r[0] = count;
+		r[12] = fp + ((u >> 16) << 16) + (v >> 16);
+		uint32_t canvas;
+		LOAD_32(canvas, literals & (GBA_SIZE_IWRAM - 4), iwram);
+		LOAD_32(r[8], (literals + 4) & (GBA_SIZE_IWRAM - 4), iwram);
+		LOAD_32(r[11], (literals + 8) & (GBA_SIZE_IWRAM - 4), iwram);
+		r[10] = (uint32_t) _asr32(r[3], 3);
+		r[2] = canvas + ((r[3] & 7) << 3) + (r[10] << (log2w + 3));
+		r[4] = x;
+		r[7] = (x & ~7u) | (x << 29);
+		b->n = false;
+		b->z = !(count & 1);
+		b->c = false;
+		b->v = false;
+		return 1;
+	}
+clipped:
+	if (b->cycles + cost + endCost > ne) {
+		return 0;
+	}
+	b->cycles += cost;
+	r[0] = count;
+	return 2;
+}
+
+// A row's end: the edges and the texture position moved on, the next row or
+// none. (`endCost` holds the taken branch too.)
+static inline bool _triRowEnd(struct GsNative* b, uint32_t* iwram, int32_t endCost) {
+	uint32_t* r = b->r;
+	uint32_t* sp = &iwram[(r[13] & (GBA_SIZE_IWRAM - 1)) >> 2];
+	uint32_t u = sp[0], v = sp[1];
+	r[5] += sp[2];
+	r[6] += sp[3];
+	r[2] = u;
+	r[4] = v;
+	r[10] = sp[4];
+	r[11] = sp[5];
+	r[12] = sp[6];
+	r[7] = sp[0] = u + r[10];
+	r[8] = sp[1] = v + r[11];
+	r[3] += 1;
+	gsnSubs(b, r[3], r[12]);
+	bool more = b->n != b->v;
+	b->cycles += more ? endCost : endCost - b->branch;
+	return more;
+}
+
 __attribute__((noinline)) bool gsTryGs2TriJump(struct ARMCore* cpu) {
 	struct GBA* gba = (struct GBA*) cpu->master;
 	uint32_t pc = cpu->gprs[ARM_PC] - WORD_SIZE_ARM;
@@ -1327,86 +1485,302 @@ __attribute__((noinline)) bool gsTryGs2TriJump(struct ARMCore* cpu) {
 	}
 #endif
 	uint32_t off = pc & (GBA_SIZE_IWRAM - 1);
-	if (!gsnIwram(pc) || (pc & 3) || off < 13 * 4 || off > GBA_SIZE_IWRAM - 30 * 4 || !gsnUsable(cpu, gba)) {
+	if (!gsnIwram(pc) || (pc & 3) || off < 90 * 4 || off > GBA_SIZE_IWRAM - 100 * 4 || !gsnUsable(cpu, gba)) {
 		return false;
 	}
-	const uint32_t* w = &((const uint32_t*) gba->memory.iwram)[off >> 2];
-	struct GsTri t;
+	uint32_t* iwram = (uint32_t*) gba->memory.iwram;
+	const uint32_t* w = &iwram[off >> 2];
 	// The pipeline holds what will run next: it has to be this same code.
-	if (cpu->prefetch[0] != w[0] || cpu->prefetch[1] != w[1] || !_triBody(w, &t)) {
+	if (cpu->prefetch[0] != w[0] || cpu->prefetch[1] != w[1]) {
 		return false;
 	}
-	// The first body, with its copy and the count after it, or the second.
-	int half = w[t.len] == 0xE2500002u;
-	const uint32_t* first = half ? w - t.len : w;
-	if (first[2 * t.len] != 0xE2500002u || first[2 * t.len + 1] != (0xCA000000u | (uint32_t) ((-2 * t.len - 3) & 0xFFFFFF)) ||
+	// Where in a row: its head, a texel or its end.
+	enum { AT_HEAD, AT_TEXEL, AT_END } at;
+	struct GsTri t;
+	const uint32_t* first;
+	int half = 0;
+	if (w[0] == 0xE1B0A1C3u) {
+		at = AT_HEAD;
+		first = w + GS_TRI_PRO;
+	} else if (w[0] == 0xE89D1D94u) {
+		at = AT_END;
+		int len;
+		for (len = 7; len <= 13; ++len) { // back over the count and two bodies
+			if (((w - 2 - 2 * len)[0] & 0xFFFFF01Fu) == 0xE00BA00Cu && (w - 2 - len)[0] == (w - 2 - 2 * len)[0]) {
+				break;
+			}
+		}
+		if (len > 13) {
+			return false;
+		}
+		first = w - 2 - 2 * len;
+	} else {
+		at = AT_TEXEL;
+		first = NULL;
+	}
+	if (!_triBody(first ? first : w, &t)) {
+		return false;
+	}
+	if (!first) {
+		// The first body, with its copy and the count after it, or the second.
+		half = w[t.len] == 0xE2500002u;
+		first = half ? w - t.len : w;
+	}
+	const uint32_t* end = first + 2 * t.len + 2;
+	if (end[-2] != 0xE2500002u || end[-1] != (0xCA000000u | (uint32_t) ((-2 * t.len - 3) & 0xFFFFFF)) ||
 	    memcmp(first, first + t.len, t.len * WORD_SIZE_ARM)) {
 		return false;
 	}
+	const uint32_t* head = first - GS_TRI_PRO;
+	uint32_t h = GS_SIG_SEED;
+	int i;
+	for (i = 0; i < GS_TRI_PRO; ++i) {
+		h = gsSigStep(h, head[i]);
+	}
+	for (i = 0; i < GS_TRI_END; ++i) {
+		h = gsSigStep(h, end[i]);
+	}
+	int log2w = 0;
+	for (i = 0; i < (int) (sizeof(gsTriRows) / sizeof(*gsTriRows)); ++i) {
+		if (gsTriRows[i].sig == h && gsTriRows[i].kind == t.kind) {
+			log2w = gsTriRows[i].log2w;
+		}
+	}
 	struct GsNative b;
 	gsnBegin(&b, cpu, gba);
-	// The texture, whole in EWRAM or in the cartridge.
-	uint32_t texAt = b.r[8];
-	uint32_t reach = b.r[11] | (t.shiftU < 32 ? 0xFFFFFFFFu >> t.shiftU : 0);
-	const uint8_t* tex;
-	if (reach >= 0x40000u) {
+	if (!log2w || !gsnIwram(b.r[13]) || (b.r[13] & 3) || (b.r[13] & (GBA_SIZE_IWRAM - 1)) > GBA_SIZE_IWRAM - 28) {
 		return false;
 	}
-	if ((texAt >> BASE_OFFSET) == GBA_REGION_EWRAM && (texAt & (GBA_SIZE_EWRAM - 1)) + reach < GBA_SIZE_EWRAM) {
-		tex = (const uint8_t*) gba->memory.wram + (texAt & (GBA_SIZE_EWRAM - 1));
-	} else if (gsnIwram(texAt) && (texAt & (GBA_SIZE_IWRAM - 1)) + reach < GBA_SIZE_IWRAM) {
-		tex = (const uint8_t*) gba->memory.iwram + (texAt & (GBA_SIZE_IWRAM - 1));
-	} else if ((texAt >> BASE_OFFSET) - GBA_REGION_ROM0 <= GBA_REGION_ROM2_EX - GBA_REGION_ROM0 &&
-	           ((texAt & (GBA_SIZE_ROM0 - 1)) + reach < gba->memory.romSize)) {
-		tex = (const uint8_t*) gba->memory.rom + (texAt & (GBA_SIZE_ROM0 - 1));
-	} else {
-		return false;
-	}
-	if (!gsnRam(b.r[2]) || (b.r[2] & 0xFFFFFFu) > 0xFF0000u) {
-		return false;
-	}
-	bool iw = gsnIwram(b.r[2]);
-	uint8_t* ram = iw ? (uint8_t*) gba->memory.iwram : (uint8_t*) gba->memory.wram;
-	const uint32_t loopAt = (uint32_t) ((const uint8_t*) first - (const uint8_t*) gba->memory.iwram);
-	const uint32_t code = iw ? loopAt : 0x80000000u;
+	const uint32_t headPc = pc - (uint32_t) ((const uint8_t*) w - (const uint8_t*) head);
+	const uint32_t code = (uint32_t) ((const uint8_t*) head - (const uint8_t*) iwram);
+	// add r7, pc, #literals
+	uint32_t imm = head[36] & 0xFF, rot = ((head[36] >> 8) & 15) * 2;
+	const uint32_t literals = headPc + 36 * 4 + 8 + (rot ? ROR(imm, rot) : imm);
+	const uint32_t codeSize = literals + 12 - headPc;
 	const int32_t start = b.cycles;
 	const int32_t ne = cpu->nextEvent;
-	switch (t.kind) {
-	case GS_TRI_COPY:
-		half = _triRun(&b, &t, GS_TRI_COPY, tex, ram, code, half, ne);
-		break;
-	case GS_TRI_MAX:
-		half = _triRun(&b, &t, GS_TRI_MAX, tex, ram, code, half, ne);
-		break;
-	case GS_TRI_ADD:
-		half = _triRun(&b, &t, GS_TRI_ADD, tex, ram, code, half, ne);
-		break;
-	case GS_TRI_KEYCOPY:
-		half = _triRun(&b, &t, GS_TRI_KEYCOPY, tex, ram, code, half, ne);
-		break;
-	case GS_TRI_KEYMAX:
-		half = _triRun(&b, &t, GS_TRI_KEYMAX, tex, ram, code, half, ne);
-		break;
-	default:
-		half = _triRun(&b, &t, GS_TRI_KEYADD, tex, ram, code, half, ne);
-		break;
+	const int32_t endCost = _blockWait(&b, b.r[13], 7) + 1 + _blockWait(&b, b.r[13], 2) + 7 * b.p + b.branch;
+	bool done = false;
+	while (true) {
+		if (at == AT_HEAD) {
+			int what = _triRowStart(&b, iwram, literals, log2w, endCost, ne, &half);
+			if (!what) {
+				break;
+			}
+			at = what == 1 ? AT_TEXEL : AT_END;
+		}
+		if (at == AT_TEXEL) {
+			// The texture, whole in RAM or in the cartridge; the canvas in RAM.
+			uint32_t texAt = b.r[8];
+			uint32_t reach = b.r[11] | (t.shiftU < 32 ? 0xFFFFFFFFu >> t.shiftU : 0);
+			const uint8_t* tex;
+			if (reach >= 0x40000u || !gsnRam(b.r[2]) || (b.r[2] & 0xFFFFFFu) > 0xFF0000u) {
+				break;
+			}
+			if ((texAt >> BASE_OFFSET) == GBA_REGION_EWRAM && (texAt & (GBA_SIZE_EWRAM - 1)) + reach < GBA_SIZE_EWRAM) {
+				tex = (const uint8_t*) gba->memory.wram + (texAt & (GBA_SIZE_EWRAM - 1));
+			} else if (gsnIwram(texAt) && (texAt & (GBA_SIZE_IWRAM - 1)) + reach < GBA_SIZE_IWRAM) {
+				tex = (const uint8_t*) gba->memory.iwram + (texAt & (GBA_SIZE_IWRAM - 1));
+			} else if ((texAt >> BASE_OFFSET) - GBA_REGION_ROM0 <= GBA_REGION_ROM2_EX - GBA_REGION_ROM0 &&
+			           ((texAt & (GBA_SIZE_ROM0 - 1)) + reach < gba->memory.romSize)) {
+				tex = (const uint8_t*) gba->memory.rom + (texAt & (GBA_SIZE_ROM0 - 1));
+			} else {
+				break;
+			}
+			bool iw = gsnIwram(b.r[2]);
+			uint8_t* ram = iw ? (uint8_t*) gba->memory.iwram : (uint8_t*) gba->memory.wram;
+			const uint32_t avoid = iw ? code : 0x80000000u;
+			switch (t.kind) {
+			case GS_TRI_COPY:
+				half = _triRun(&b, &t, GS_TRI_COPY, tex, ram, avoid, codeSize, half, ne);
+				break;
+			case GS_TRI_MAX:
+				half = _triRun(&b, &t, GS_TRI_MAX, tex, ram, avoid, codeSize, half, ne);
+				break;
+			case GS_TRI_ADD:
+				half = _triRun(&b, &t, GS_TRI_ADD, tex, ram, avoid, codeSize, half, ne);
+				break;
+			case GS_TRI_KEYCOPY:
+				half = _triRun(&b, &t, GS_TRI_KEYCOPY, tex, ram, avoid, codeSize, half, ne);
+				break;
+			case GS_TRI_KEYMAX:
+				half = _triRun(&b, &t, GS_TRI_KEYMAX, tex, ram, avoid, codeSize, half, ne);
+				break;
+			default:
+				half = _triRun(&b, &t, GS_TRI_KEYADD, tex, ram, avoid, codeSize, half, ne);
+				break;
+			}
+			if (half != 2) {
+				break;
+			}
+			at = AT_END;
+			if (b.cycles + endCost > ne) {
+				break;
+			}
+		} else if (b.cycles + endCost > ne) { // (entered at a row's end)
+			break;
+		}
+		++gsTriRowsRun;
+		if (!_triRowEnd(&b, iwram, endCost)) {
+			done = true;
+			break;
+		}
+		at = AT_HEAD;
 	}
 	if (b.cycles == start) {
 		return false;
 	}
-	uint32_t loop = pc - (uint32_t) ((const uint8_t*) w - (const uint8_t*) first);
-	gsnEnd(&b, cpu, half == 2 ? loop + (2 * t.len + 2) * WORD_SIZE_ARM : loop + half * t.len * WORD_SIZE_ARM);
+	++gsIwramWriteGen;
+	uint32_t next = headPc;
+	if (done) {
+		next += (uint32_t) ((const uint8_t*) (end + GS_TRI_END) - (const uint8_t*) head);
+	} else if (at == AT_TEXEL) {
+		next += (GS_TRI_PRO + half * t.len) * WORD_SIZE_ARM;
+	} else if (at == AT_END) {
+		next += (uint32_t) ((const uint8_t*) end - (const uint8_t*) head);
+	}
+	gsnEnd(&b, cpu, next);
 	++gsTriSpans;
 	return true;
 }
 
-// (gsTryGs2HalveJump, gsTryGs2Mix4Jump) A block transfer's cycles for `words` words in a region (gsnLoadMask's and
-// gsnStoreMask's), without the load's extra one.
-static inline int32_t _blockWait(const struct GsNative* b, uint32_t address, int words) {
-	int region = address >> BASE_OFFSET;
-	return b->p + b->ns + b->mem->waitstatesSeq32[region] - b->mem->waitstatesNonseq32[region] + words * (b->mem->waitstatesSeq32[region] + 1);
+/* Its plain triangles (one colour, Haures): the same rows without a texture.
+ * Whole rows from their head (asrs r4, r3, #3) while they end by the event.
+ */
+#define GS_FLAT_WORDS 38
+unsigned gsFlatRows = 0;
+__attribute__((noinline)) bool gsTryGs2FlatJump(struct ARMCore* cpu) {
+	struct GBA* gba = (struct GBA*) cpu->master;
+	uint32_t pc = cpu->gprs[ARM_PC] - WORD_SIZE_ARM;
+#ifdef GS_PERF_LOG
+	extern uint32_t gsNatMask;
+	if (!((gsNatMask >> 28) & 1)) {
+		return false;
+	}
+#endif
+	uint32_t off = pc & (GBA_SIZE_IWRAM - 1);
+	if (!gsnIwram(pc) || (pc & 3) || off > GBA_SIZE_IWRAM - GS_FLAT_WORDS * 4 || !gsnUsable(cpu, gba)) {
+		return false;
+	}
+	const uint32_t* w = &((const uint32_t*) gba->memory.iwram)[off >> 2];
+	if (cpu->prefetch[0] != w[0] || cpu->prefetch[1] != w[1]) {
+		return false;
+	}
+	uint32_t h = gsSig32(w, GS_FLAT_WORDS);
+	const int log2w = h == 0xA2E64D1Eu ? 7 : h == 0xA2E64D04u ? 6 : 0;
+	if (!log2w) {
+		return false;
+	}
+	struct GsNative b;
+	gsnBegin(&b, cpu, gba);
+	uint32_t* r = b.r;
+	const uint32_t base = r[14];
+	if (!gsnRam(base) || (base & 0xFFFFFFu) > 0xFC0000u) {
+		return false;
+	}
+	const bool iw = gsnIwram(base);
+	uint8_t* ram = iw ? (uint8_t*) gba->memory.iwram : (uint8_t*) gba->memory.wram;
+	const uint32_t ramMask = (iw ? GBA_SIZE_IWRAM : GBA_SIZE_EWRAM) - 1;
+	const int32_t p = b.p, br = b.branch, ne = cpu->nextEvent;
+	const int32_t texel = p + b.ns + 1 + (iw ? 0 : b.ew16) + 2 * p;
+	const int32_t width = 1 << log2w;
+	const uint32_t dx = r[12], dw = r[0], limit = r[7];
+	uint32_t y = r[3], xa = r[5], xb = r[6];
+	uint32_t n = r[10], x = r[9], r2 = r[2];
+	unsigned rows = 0;
+	bool more = true;
+	while (more) {
+		int32_t cost;
+		uint32_t sl = n, r9 = x, dst = r2, pos = 0;
+		unsigned draw = 0;
+		if ((int32_t) y < 0) {
+			cost = 2 * p + br;
+		} else {
+			int32_t a = _asr32(xa, 16), z = _asr32(xb, 16);
+			int32_t count = a - z;
+			int32_t left = a;
+			if (count > 0) {
+				left = z;
+			} else {
+				count = -count;
+			}
+			sl = count;
+			r9 = left;
+			if ((left >> log2w) > 0) {
+				cost = 8 * p + br;
+			} else {
+				if (left < 0) {
+					count += left;
+					left = 0;
+				}
+				sl = count;
+				r9 = left;
+				int32_t right = left + count;
+				if (right <= 0) {
+					cost = 12 * p + br;
+				} else {
+					if (right > width) {
+						count -= right - width;
+					}
+					sl = count;
+					if (count <= 0) {
+						cost = 16 * p + br;
+					} else {
+						draw = count;
+						pos = left;
+						dst = base + ((y & 7) << 3) + ((uint32_t) _asr32(y, 3) << (log2w + 3));
+						unsigned pairs = (draw + 1) >> 1;
+						cost = 25 * p + (draw & 1 ? br : 0) + draw * texel + pairs * 2 * p + (pairs - 1) * br;
+					}
+				}
+			}
+		}
+		uint32_t next = y + 1;
+		more = next != (uint32_t) _asr32(limit, 16);
+		cost += 5 * p + (more ? br : 0);
+		if (b.cycles + cost > ne) {
+			break;
+		}
+		if (draw) {
+			uint32_t o = dst & ramMask;
+			if ((dst >> BASE_OFFSET) != (base >> BASE_OFFSET) || o + (8u << log2w) > ramMask ||
+			    (iw && o + (8u << log2w) > off && o < off + GS_FLAT_WORDS * 4)) {
+				break;
+			}
+			uint8_t* line = &ram[o];
+			unsigned k;
+			for (k = 0; k < draw; ++k, ++pos) {
+				line[((pos & ~7u) << 3) | (pos & 7)] = r[1];
+			}
+			// The loop's own x, the pixel in a tile on top; two less a pass.
+			r9 = (pos & ~7u) | (pos << 29);
+			sl = draw & 1 ? (uint32_t) -1 : 0;
+		}
+		b.cycles += cost;
+		r2 = dst;
+		x = r9;
+		n = sl;
+		xa += dx;
+		xb += dw;
+		y = next;
+		++rows;
+	}
+	if (!rows) {
+		return false;
+	}
+	bool last = y == (uint32_t) _asr32(limit, 16);
+	r[2] = r2;
+	r[3] = y;
+	r[4] = gsnSubs(&b, y, (uint32_t) _asr32(limit, 16));
+	r[5] = xa;
+	r[6] = xb;
+	r[9] = x;
+	r[10] = n;
+	gsIwramWriteGen += iw;
+	gsnEnd(&b, cpu, last ? pc + GS_FLAT_WORDS * 4 : pc);
+	gsFlatRows += rows;
+	return true;
 }
-
 /* The Lost Age's effects fade their canvas's trails: 32 bytes at a time
  * copied to r1 (BG tiles in VRAM, or RAM) and halved in place (each word lsr #1, masked with ip), run
  * from the stack, two equal halves a pass. Entered at a half's ldm, wherever

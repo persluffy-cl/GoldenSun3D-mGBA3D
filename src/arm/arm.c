@@ -260,6 +260,7 @@ extern bool gsTryMixOutJump(struct ARMCore* cpu);
 extern bool gsTryGs2Mix8Jump(struct ARMCore* cpu);
 extern bool gsTryGs2OutJump(struct ARMCore* cpu);
 extern bool gsTryGs2TriJump(struct ARMCore* cpu);
+extern bool gsTryGs2FlatJump(struct ARMCore* cpu);
 extern bool gsTryGs2HalveJump(struct ARMCore* cpu);
 extern bool gsTryGs2Mix4Jump(struct ARMCore* cpu);
 extern bool gsTryGs2SynthJump(struct ARMCore* cpu);
@@ -819,8 +820,12 @@ void ARMRunLoop(struct ARMCore* cpu) {
 				if (UNLIKELY(gsOp == 0xE8954403u || gsOp == 0x10090C97u) && GS_HT_CALL(GS_HT_MIX, gsTryGs2Mix8Jump)) {
 					continue;
 				}
-				// The Lost Age's textured triangles, at any texel (gs_mixout.c).
-				if (UNLIKELY((gsOp & 0xFFFFF01Fu) == 0xE00BA00Cu) && GS_HT_CALL(GS_HT_BLEND, gsTryGs2TriJump)) {
+				// The Lost Age's plain triangles, at a row's head, and its textured ones,
+				// also at any texel and a row's end (gs_mixout.c).
+				if (UNLIKELY(gsOp == 0xE1B041C3u) && GS_HT_CALL(GS_HT_BLEND, gsTryGs2FlatJump)) {
+					continue;
+				}
+				if (UNLIKELY((gsOp & 0xFFFFF01Fu) == 0xE00BA00Cu || gsOp == 0xE1B0A1C3u || gsOp == 0xE89D1D94u) && GS_HT_CALL(GS_HT_BLEND, gsTryGs2TriJump)) {
 					continue;
 				}
 				// Its effects' canvas halving and its mixer's other loop, at a pass's head (gs_mixout.c).
@@ -991,7 +996,8 @@ void gsHooksSetGame(bool goldenSun, bool gs2) {
 		// Its battle effects' compositing (gs_blend.c), Golden Sun's own code; the canvas
 		// halving and the mixer's loop at 0x03000C78 (gs_mixout.c).
 		static const uint32_t gs2Battle[] = { 0xE203C038u, 0xE92D4FE0u, 0xE4D15001u, 0xE4515001u, 0xE5998000u, 0xE8900078u,
-			0xE89000F0u, 0xE7514002u, 0xE25330DFu, 0xE0142003u, 0xE89007F8u, 0xE8950283u };
+			0xE89000F0u, 0xE7514002u, 0xE25330DFu, 0xE0142003u, 0xE89007F8u, 0xE8950283u,
+			0xE1B0A1C3u, 0xE89D1D94u, 0xE1B041C3u };
 		for (i = 0; i < sizeof(gs2Battle) / sizeof(*gs2Battle); ++i) {
 			GS_ARM_OP_MARK(gs2Battle[i]);
 		}
