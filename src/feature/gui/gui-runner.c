@@ -998,6 +998,8 @@ static void gsDumpDetRun(void) {
 		extern unsigned gsGenGs2Entries, gsGenGs2Steps, gsGenGs2EnEntries, gsGenGs2EnSteps;
 		fprintf(f, "  gs2 gen native (session): entries=%u steps=%u english entries=%u steps=%u\n", gsGenGs2Entries,
 		        gsGenGs2Steps, gsGenGs2EnEntries, gsGenGs2EnSteps);
+		extern unsigned gsTriSpans, gsTriTexels;
+		extern unsigned gsHalveBlocks, gsMix4Passes; fprintf(f, "  gs2 triangles (session): entries=%u texels=%u halve=%u mix4=%u\n", gsTriSpans, gsTriTexels, gsHalveBlocks, gsMix4Passes);
 	}
 #endif
 	fclose(f);
@@ -1842,10 +1844,9 @@ void mGUIRun(struct mGUIRunner* runner, const char* path) {
 #else
 					gsLastFrameWasSlow = gsCoreMs > 18.0f;
 #endif
-#ifdef MGBA_PGO_GENERATE
+#if defined(MGBA_PGO_GENERATE) || defined(GS_PERF_LOG)
 					{
-						// PGO stage 1 only: the scripted training scene, whose
-						// profile is written at its last frame (main.c).
+						// The scripted scene of pgo_play.txt, if any (main.c).
 						extern void gsPgoFrame(struct mGUIRunner* runner);
 						gsPgoFrame(runner);
 					}

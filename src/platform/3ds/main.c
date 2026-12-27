@@ -2480,14 +2480,17 @@ static void _drawScreenshot(struct mGUIRunner* runner, const mColor* pixels, uns
 	_drawTex(runner->core, faded, false);
 }
 
-#ifdef MGBA_PGO_GENERATE
-// PGO training (stage 1 builds only): sdmc:/3ds/mgba/pgo_play.txt holds
+#if defined(MGBA_PGO_GENERATE) || defined(GS_PERF_LOG)
+#define GS_AUTOPLAY
+// PGO training (stage 1 builds): sdmc:/3ds/mgba/pgo_play.txt holds
 // "<mode> <slot> <frames> <rom path>". The game boots straight into that
 // state and plays itself for that many frames, then the profile is written
 // (added to pgo/'s) and pgo_done.txt says so: no keys, no menus, and no scene
 // lost for being shorter than a flush. Modes: w walks around without
 // random battles, m the same on a map, x a map with them and A in
-// battle, b presses A everywhere (battles, texts, menus).
+// battle, b presses A everywhere (battles, texts, menus). In measurement
+// builds, k: random battles on, the buttons from keys_<slot>.txt and the
+// check's logs as if the state had been loaded from the menu.
 static char gsPgoMode = 0;
 static int gsPgoSlot, gsPgoFrames, gsPgoAt, gsPgoBattle;
 
@@ -2512,7 +2515,7 @@ static bool _gsPgoRead(char* path, size_t len) {
 static uint16_t _gsPgoKeys(const struct GBA* gba) {
 	static const uint16_t dirs[] = { 0x10, 0x80, 0x20, 0x40 }; // right, down, left, up
 	uint16_t keys = 0;
-	if (gsPgoMode != 'b') {
+	if (gsPgoMode != 'b' && gsPgoMode != 'k') {
 		// Running: long legs in towns, short ones on a map (m, x), so the
 		// walk doesn't enter the town next to it.
 		keys = dirs[(gsPgoAt / (gsPgoMode == 'w' ? 100 : 32)) & 3] | 2;
@@ -2529,19 +2532,26 @@ static uint16_t _gsPgoKeys(const struct GBA* gba) {
 
 // Each frame's end (gui-runner.c).
 void gsPgoFrame(struct mGUIRunner* runner) {
-	extern void __gcov_reset(void);
 	if (!gsPgoMode) {
 		return;
 	}
 	if (gsPgoAt == 0) {
 		mCoreLoadState(runner->core, gsPgoSlot, SAVESTATE_RTC);
+#ifdef MGBA_PGO_GENERATE
+		extern void __gcov_reset(void);
 		__gcov_reset(); // booting isn't what to optimize for
+#else
+		extern void gsDeterminismStart(int slot);
+		gsDeterminismStart(gsPgoSlot);
+#endif
 	}
-	gsEncMode = gsPgoMode == 'x' ? 0 : 1;
+	gsEncMode = gsPgoMode == 'x' || gsPgoMode == 'k' ? 0 : 1;
 	if (++gsPgoAt <= gsPgoFrames) {
 		return;
 	}
+#ifdef MGBA_PGO_GENERATE
 	__gcov_dump();
+#endif
 	FILE* f = fopen("sdmc:/3ds/mgba/pgo_done.txt", "w");
 	if (f) {
 		fprintf(f, "frames=%d battle=%d\n", gsPgoAt - 1, gsPgoBattle);
@@ -2555,7 +2565,7 @@ void gsPgoFrame(struct mGUIRunner* runner) {
 
 static uint16_t _pollGameInput(struct mGUIRunner* runner) {
 	UNUSED(runner);
-#ifdef MGBA_PGO_GENERATE
+#ifdef GS_AUTOPLAY
 	if (gsPgoMode) {
 		return _gsPgoKeys(runner->core->platform(runner->core) == mPLATFORM_GBA ? runner->core->board : NULL);
 	}
@@ -3916,7 +3926,7 @@ int main(int argc, char* argv[]) {
 	// Booting a Golden Sun game: the series' menus pick which (backing out of
 	// them leads to the game list).
 	bool series = false;
-#ifdef MGBA_PGO_GENERATE
+#ifdef GS_AUTOPLAY
 	if (_gsPgoRead(initialPath, sizeof(initialPath))) {
 		useRomfs = false;
 	} else

@@ -1153,6 +1153,444 @@ __attribute__((noinline)) bool gsTryGs2OutJump(struct ARMCore* cpu) {
 	return true;
 }
 
+/* The Lost Age's textured triangles (summons, Psynergy): the routine its
+ * effects copy into IWRAM (at 0x030056xx-0x03005Dxx, seven variants) fills
+ * each line with a loop of two equal texel bodies, the second one a DMA copy
+ * of the first. The variants differ in how a texel lands: copied, the lighter
+ * of both, or added up to 63; the last three skip texels at or below a key.
+ * Found by its opcodes wherever it is, both bodies checked on every entry
+ * (the routine patches its own texture shifts). Entered at the start of any
+ * texel, it stops at one before the next event.
+ */
+enum { GS_TRI_COPY, GS_TRI_MAX, GS_TRI_ADD, GS_TRI_KEYCOPY, GS_TRI_KEYMAX, GS_TRI_KEYADD, GS_TRI_KINDS };
+// Words of a body, and the signature of all but its first two.
+static const uint8_t gsTriLen[GS_TRI_KINDS] = { 7, 9, 11, 10, 11, 13 };
+static const uint32_t gsTriSig[GS_TRI_KINDS] = { 0xF18BADB0u, 0xA1618C04u, 0x957B1476u, 0x8AC6654Au, 0xD8F6F2FEu, 0xC880FDA0u };
+unsigned gsTriSpans = 0;
+unsigned gsTriTexels = 0;
+
+struct GsTri {
+	int kind;
+	int len; // words of a body
+	uint32_t key;
+	int shiftV, shiftU; // of ip: into the masked part, into the low one (32: none)
+};
+
+// The body at `w`, or false.
+static inline bool _triBody(const uint32_t* w, struct GsTri* t) {
+	if ((w[0] & 0xFFFFF01Fu) != 0xE00BA00Cu || (w[1] & 0xFFFFF07Fu) != 0xE18AA02Cu) {
+		return false;
+	}
+	int v = (w[0] >> 7) & 31;
+	int type = (w[0] >> 5) & 3;
+	if (type > 1 || (!type && v) || (type && !v)) {
+		return false; // plain ip, or lsr #1-31
+	}
+	t->shiftV = v;
+	t->shiftU = (w[1] >> 7) & 31 ? (w[1] >> 7) & 31 : 32;
+	// The rest by its signature (gs_sig.h), the key's value left out.
+	t->key = 0;
+	uint32_t h = GS_SIG_SEED;
+	int i;
+	for (i = 2; i < 13; ++i) {
+		uint32_t word = w[i];
+		if (i == 4 && (word >> 8) == 0xE25AA0u) { // subs sl, sl, #key
+			t->key = word & 0xFF;
+			word &= ~0xFFu;
+		}
+		h = gsSigStep(h, word);
+		int k;
+		for (k = 0; i >= 6 && k < GS_TRI_KINDS; ++k) {
+			if (gsTriLen[k] == i + 1 && gsTriSig[k] == h) {
+				t->kind = k;
+				t->len = i + 1;
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+// Texels from the start of body `half`; returns the body it stopped at, or 2
+// once the loop ended.
+static inline __attribute__((always_inline)) int _triRun(struct GsNative* b, const struct GsTri* t, const int kind, const uint8_t* tex, uint8_t* ram, uint32_t code, int half, int32_t ne) {
+	const bool key = kind >= GS_TRI_KEYCOPY;
+	uint32_t* r = b->r;
+	const uint32_t r1 = r[1], base = r[2], step = r[9], mask = r[11];
+	uint32_t ip = r[12], pos = r[7], sl = r[10], lr = r[14], left = r[0];
+	const int shiftV = t->shiftV, shiftU = t->shiftU;
+	const int32_t p = b->p;
+	// The canvas, in IWRAM or EWRAM (by its line's address).
+	const bool iw = gsnIwram(base);
+	const uint32_t ramMask = iw ? GBA_SIZE_IWRAM - 1 : GBA_SIZE_EWRAM - 1;
+	const int32_t ew = iw ? 0 : b->ew16;
+	const int32_t store = p + b->ns + 1 + ew;
+	const int32_t load = p + b->ns + gsnLoad8Wait(b, r[8]);
+	const int32_t loadDst = p + b->ns + 2 + ew;
+	// What every texel costs; skipping, storing or not is added below.
+	const int32_t always = 5 * p + load + (key ? 2 * p : 0);
+	const int32_t most = always + b->branch + loadDst + 3 * p + store + 2 * p + b->branch;
+	int32_t cycles = b->cycles;
+	uint32_t before = pos, sum = pos;
+	int flags = 0; // 1: the last adds', 2: the last subs'
+	unsigned n = 0;
+	while (cycles + most <= ne) {
+		uint32_t at = (pos << 3) | (pos >> 29);
+		// (code: the loop itself, never drawn over natively; ~0 in EWRAM.)
+		if (UNLIKELY(at >= 0x8000u || ((base + at) & ramMask) - code < 32 * WORD_SIZE_ARM)) {
+			break;
+		}
+		uint8_t* dst = &ram[(base + at) & ramMask];
+		sl = tex[(mask & (ip >> shiftV)) | (shiftU < 32 ? ip >> shiftU : 0)];
+		ip += step;
+		cycles += always;
+		bool draw = true;
+		if (key) {
+			sl -= t->key;
+			draw = (int32_t) sl > 0;
+			if (!draw) {
+				cycles += b->branch;
+			}
+		}
+		if (draw) {
+			if (kind == GS_TRI_COPY || kind == GS_TRI_KEYCOPY) {
+				*dst = sl;
+				cycles += store + (key ? p : 0);
+			} else if (kind == GS_TRI_MAX || kind == GS_TRI_KEYMAX) {
+				lr = *dst;
+				cycles += loadDst + p;
+				if ((int32_t) lr < (int32_t) sl) {
+					*dst = sl;
+					cycles += store;
+				} else {
+					cycles += p;
+				}
+			} else {
+				lr = *dst + sl;
+				if ((int32_t) lr >= 63) {
+					lr = 63;
+				}
+				*dst = lr;
+				cycles += loadDst + 3 * p + store;
+			}
+		}
+		before = pos;
+		sum = pos + r1;
+		pos = sum < before ? sum : sum - 8; // subcc
+		flags = 1;
+		++n;
+		if (!half) {
+			half = 1;
+			continue;
+		}
+		half = 0;
+		uint32_t was = left;
+		left -= 2;
+		flags = 2;
+		cycles += 2 * p;
+		if ((int32_t) was <= 2) { // bgt: signed, as the flags say
+			half = 2;
+			break;
+		}
+		cycles += b->branch;
+	}
+	if (flags == 1) {
+		b->n = sum >> 31;
+		b->z = !sum;
+		b->c = sum < before;
+		b->v = ((~(before ^ r1)) & (before ^ sum)) >> 31;
+	} else if (flags == 2) {
+		uint32_t was = left + 2;
+		b->n = left >> 31;
+		b->z = !left;
+		b->c = was >= 2;
+		b->v = ((was ^ 2) & (was ^ left)) >> 31;
+	}
+	r[0] = left;
+	r[7] = pos;
+	r[10] = sl;
+	r[12] = ip;
+	r[14] = lr;
+	b->cycles = cycles;
+	gsIwramWriteGen += iw && n;
+	gsTriTexels += n;
+	return half;
+}
+
+__attribute__((noinline)) bool gsTryGs2TriJump(struct ARMCore* cpu) {
+	struct GBA* gba = (struct GBA*) cpu->master;
+	uint32_t pc = cpu->gprs[ARM_PC] - WORD_SIZE_ARM;
+#ifdef GS_PERF_LOG
+	extern uint32_t gsNatMask;
+	if (!((gsNatMask >> 28) & 1)) {
+		return false;
+	}
+#endif
+	uint32_t off = pc & (GBA_SIZE_IWRAM - 1);
+	if (!gsnIwram(pc) || (pc & 3) || off < 13 * 4 || off > GBA_SIZE_IWRAM - 30 * 4 || !gsnUsable(cpu, gba)) {
+		return false;
+	}
+	const uint32_t* w = &((const uint32_t*) gba->memory.iwram)[off >> 2];
+	struct GsTri t;
+	// The pipeline holds what will run next: it has to be this same code.
+	if (cpu->prefetch[0] != w[0] || cpu->prefetch[1] != w[1] || !_triBody(w, &t)) {
+		return false;
+	}
+	// The first body, with its copy and the count after it, or the second.
+	int half = w[t.len] == 0xE2500002u;
+	const uint32_t* first = half ? w - t.len : w;
+	if (first[2 * t.len] != 0xE2500002u || first[2 * t.len + 1] != (0xCA000000u | (uint32_t) ((-2 * t.len - 3) & 0xFFFFFF)) ||
+	    memcmp(first, first + t.len, t.len * WORD_SIZE_ARM)) {
+		return false;
+	}
+	struct GsNative b;
+	gsnBegin(&b, cpu, gba);
+	// The texture, whole in EWRAM or in the cartridge.
+	uint32_t texAt = b.r[8];
+	uint32_t reach = b.r[11] | (t.shiftU < 32 ? 0xFFFFFFFFu >> t.shiftU : 0);
+	const uint8_t* tex;
+	if (reach >= 0x40000u) {
+		return false;
+	}
+	if ((texAt >> BASE_OFFSET) == GBA_REGION_EWRAM && (texAt & (GBA_SIZE_EWRAM - 1)) + reach < GBA_SIZE_EWRAM) {
+		tex = (const uint8_t*) gba->memory.wram + (texAt & (GBA_SIZE_EWRAM - 1));
+	} else if (gsnIwram(texAt) && (texAt & (GBA_SIZE_IWRAM - 1)) + reach < GBA_SIZE_IWRAM) {
+		tex = (const uint8_t*) gba->memory.iwram + (texAt & (GBA_SIZE_IWRAM - 1));
+	} else if ((texAt >> BASE_OFFSET) - GBA_REGION_ROM0 <= GBA_REGION_ROM2_EX - GBA_REGION_ROM0 &&
+	           ((texAt & (GBA_SIZE_ROM0 - 1)) + reach < gba->memory.romSize)) {
+		tex = (const uint8_t*) gba->memory.rom + (texAt & (GBA_SIZE_ROM0 - 1));
+	} else {
+		return false;
+	}
+	if (!gsnRam(b.r[2]) || (b.r[2] & 0xFFFFFFu) > 0xFF0000u) {
+		return false;
+	}
+	bool iw = gsnIwram(b.r[2]);
+	uint8_t* ram = iw ? (uint8_t*) gba->memory.iwram : (uint8_t*) gba->memory.wram;
+	const uint32_t loopAt = (uint32_t) ((const uint8_t*) first - (const uint8_t*) gba->memory.iwram);
+	const uint32_t code = iw ? loopAt : 0x80000000u;
+	const int32_t start = b.cycles;
+	const int32_t ne = cpu->nextEvent;
+	switch (t.kind) {
+	case GS_TRI_COPY:
+		half = _triRun(&b, &t, GS_TRI_COPY, tex, ram, code, half, ne);
+		break;
+	case GS_TRI_MAX:
+		half = _triRun(&b, &t, GS_TRI_MAX, tex, ram, code, half, ne);
+		break;
+	case GS_TRI_ADD:
+		half = _triRun(&b, &t, GS_TRI_ADD, tex, ram, code, half, ne);
+		break;
+	case GS_TRI_KEYCOPY:
+		half = _triRun(&b, &t, GS_TRI_KEYCOPY, tex, ram, code, half, ne);
+		break;
+	case GS_TRI_KEYMAX:
+		half = _triRun(&b, &t, GS_TRI_KEYMAX, tex, ram, code, half, ne);
+		break;
+	default:
+		half = _triRun(&b, &t, GS_TRI_KEYADD, tex, ram, code, half, ne);
+		break;
+	}
+	if (b.cycles == start) {
+		return false;
+	}
+	uint32_t loop = pc - (uint32_t) ((const uint8_t*) w - (const uint8_t*) first);
+	gsnEnd(&b, cpu, half == 2 ? loop + (2 * t.len + 2) * WORD_SIZE_ARM : loop + half * t.len * WORD_SIZE_ARM);
+	++gsTriSpans;
+	return true;
+}
+
+// (gsTryGs2HalveJump, gsTryGs2Mix4Jump) A block transfer's cycles for `words` words in a region (gsnLoadMask's and
+// gsnStoreMask's), without the load's extra one.
+static inline int32_t _blockWait(const struct GsNative* b, uint32_t address, int words) {
+	int region = address >> BASE_OFFSET;
+	return b->p + b->ns + b->mem->waitstatesSeq32[region] - b->mem->waitstatesNonseq32[region] + words * (b->mem->waitstatesSeq32[region] + 1);
+}
+
+/* The Lost Age's effects fade their canvas's trails: 32 bytes at a time
+ * copied to r1 (BG tiles in VRAM, or RAM) and halved in place (each word lsr #1, masked with ip), run
+ * from the stack, two equal halves a pass. Entered at a half's ldm, wherever
+ * it is; both halves and the loop checked.
+ */
+#define GS_HALVE_WORDS 11
+static int32_t _vramStoreCost(struct GsNative* b, struct ARMCore* cpu, struct GBA* gba, int32_t start, int count);
+static void _vramStore(struct GsNative* b, struct GBA* gba, uint32_t address, int first, int count, int32_t cost);
+unsigned gsHalveBlocks = 0;
+__attribute__((noinline)) bool gsTryGs2HalveJump(struct ARMCore* cpu) {
+	struct GBA* gba = (struct GBA*) cpu->master;
+	uint32_t pc = cpu->gprs[ARM_PC] - WORD_SIZE_ARM;
+	uint32_t off = pc & (GBA_SIZE_IWRAM - 1);
+	if (!gsnIwram(pc) || (pc & 3) || off < GS_HALVE_WORDS * 4 || off > GBA_SIZE_IWRAM - 25 * 4 || !gsnUsable(cpu, gba)) {
+		return false;
+	}
+	const uint32_t* w = &((const uint32_t*) gba->memory.iwram)[off >> 2];
+	int half = w[GS_HALVE_WORDS] == 0xE1500002u; // cmp r0, r2
+	const uint32_t* first = half ? w - GS_HALVE_WORDS : w;
+	int i;
+	if (cpu->prefetch[0] != w[0] || cpu->prefetch[1] != w[1] || gsSig32(first, 2 * GS_HALVE_WORDS + 2) != 0x9D9F3844u) {
+		return false;
+	}
+	struct GsNative b;
+	gsnBegin(&b, cpu, gba);
+	uint32_t* r = b.r;
+	const bool vram = (r[1] >> BASE_OFFSET) == GBA_REGION_VRAM;
+	if (!gsnRam(r[0]) || (!vram && !gsnRam(r[1])) || ((r[0] | r[1]) & 3)) {
+		return false;
+	}
+	const uint32_t code = (uint32_t) ((const uint8_t*) first - (const uint8_t*) gba->memory.iwram);
+	const bool in0 = gsnIwram(r[0]), in1 = gsnIwram(r[1]);
+	const uint32_t mask0 = (in0 ? GBA_SIZE_IWRAM : GBA_SIZE_EWRAM) - 1, mask1 = (in1 ? GBA_SIZE_IWRAM : GBA_SIZE_EWRAM) - 1;
+	uint8_t* ram0 = in0 ? (uint8_t*) gba->memory.iwram : (uint8_t*) gba->memory.wram;
+	uint8_t* ram1 = in1 ? (uint8_t*) gba->memory.iwram : (uint8_t*) gba->memory.wram;
+	const int32_t load = _blockWait(&b, r[0], 8) + 1, store0 = _blockWait(&b, r[0], 8), store1 = vram ? 0 : _blockWait(&b, r[1], 8);
+	const uint32_t ip = r[12], region0 = r[0] >> BASE_OFFSET, region1 = r[1] >> BASE_OFFSET;
+	uint32_t at0 = r[0], at1 = r[1];
+	uint32_t* v = &r[3];
+	unsigned blocks = 0;
+	while (true) {
+		// (Its start decides how long the PPU holds a VRAM store.)
+		int32_t copy = vram ? _vramStoreCost(&b, cpu, gba, b.cycles + load, 8) : store1;
+		int32_t cost = load + copy + 8 * b.p + store0;
+		if (b.cycles + cost + 2 * b.p + b.branch > cpu->nextEvent) {
+			break;
+		}
+		uint32_t o0 = at0 & mask0, o1 = at1 & mask1;
+		if ((at0 >> BASE_OFFSET) != region0 || (at1 >> BASE_OFFSET) != region1 || o0 > mask0 - 31 ||
+		    (vram ? (at1 & 0x1FFFF) + 31 >= 0x10000 : o1 > mask1 - 31) ||
+		    (in0 && o0 + 32 > code && o0 < code + 24 * 4) || (in1 && o1 + 32 > code && o1 < code + 24 * 4)) {
+			break;
+		}
+		const uint32_t* from = (const uint32_t*) &ram0[o0];
+		uint32_t* to = (uint32_t*) &ram1[o1];
+		for (i = 0; i < 8; ++i) {
+			v[i] = from[i];
+		}
+		if (vram) {
+			int32_t now = b.cycles;
+			_vramStore(&b, gba, at1, 3, 8, 0);
+			b.cycles = now;
+		}
+		for (i = 0; i < 8; ++i) {
+			if (!vram) {
+				to[i] = v[i];
+			}
+			v[i] = ip & (v[i] >> 1);
+		}
+		uint32_t* back = (uint32_t*) &ram0[o0];
+		for (i = 0; i < 8; ++i) {
+			back[i] = v[i];
+		}
+		at0 += 32;
+		at1 += 32;
+		b.cycles += cost;
+		++blocks;
+		if (!half) {
+			half = 1;
+			continue;
+		}
+		half = 0;
+		gsnSubs(&b, at0, r[2]);
+		gsnBranch(&b, !b.z);
+		b.cycles += b.p;
+		if (b.z) {
+			half = 2;
+			break;
+		}
+	}
+	if (!blocks) {
+		return false;
+	}
+	r[0] = at0;
+	r[1] = at1;
+	++gsIwramWriteGen;
+	gsnEnd(&b, cpu, pc - (uint32_t) ((const uint8_t*) w - (const uint8_t*) first) + (half == 2 ? 24 * 4 : half * GS_HALVE_WORDS * 4));
+	gsHalveBlocks += blocks;
+	return true;
+}
+
+/* The Lost Age's mixer, voices at their own pitch (0x03000C78): four 8-bit
+ * samples a pass, one word from r3 (`sl` holds the one read ahead), each
+ * times fp added to a word of the mix at r5.
+ */
+#define GS2_MIX4_WORDS 16
+unsigned gsMix4Passes = 0;
+__attribute__((noinline)) bool gsTryGs2Mix4Jump(struct ARMCore* cpu) {
+	struct GBA* gba = (struct GBA*) cpu->master;
+	uint32_t pc = cpu->gprs[ARM_PC] - WORD_SIZE_ARM;
+	uint32_t off = pc & (GBA_SIZE_IWRAM - 1);
+	if (!gsHleMixOutEnabled || !gsnIwram(pc) || (pc & 3) || off > GBA_SIZE_IWRAM - GS2_MIX4_WORDS * 4 || cpu->prefetch[1] != 0xE1B06C0Au ||
+	    !gsnUsable(cpu, gba) || !_sigAt(gba, pc, GS_SIG(GS2_MIX4_WORDS, 0x1F575E08u))) {
+		return false;
+	}
+	struct GsNative b;
+	gsnBegin(&b, cpu, gba);
+	uint32_t* r = b.r;
+	const uint32_t mixRegion = r[5] >> BASE_OFFSET, region = r[3] >> BASE_OFFSET;
+	if (!gsnRam(r[5]) || ((r[3] | r[5]) & 3) || (!gsnRam(r[3]) && region - GBA_REGION_ROM0 > GBA_REGION_ROM2_EX - GBA_REGION_ROM0)) {
+		return false;
+	}
+	const bool in = gsnIwram(r[5]);
+	const uint32_t mixMask = (in ? GBA_SIZE_IWRAM : GBA_SIZE_EWRAM) - 1;
+	uint8_t* mix = in ? (uint8_t*) gba->memory.iwram : (uint8_t*) gba->memory.wram;
+	const uint8_t* from = gsnIwram(r[3]) ? (const uint8_t*) gba->memory.iwram : gsnRam(r[3]) ? (const uint8_t*) gba->memory.wram : (const uint8_t*) gba->memory.rom;
+	const uint32_t fromSize = gsnIwram(r[3]) ? GBA_SIZE_IWRAM : gsnRam(r[3]) ? GBA_SIZE_EWRAM : gba->memory.romSize;
+	const uint32_t fromMask = gsnIwram(r[3]) ? GBA_SIZE_IWRAM - 1 : gsnRam(r[3]) ? GBA_SIZE_EWRAM - 1 : GBA_SIZE_ROM0 - 1;
+	const int32_t fixed = 2 * _blockWait(&b, r[5], 4) + 1 + _blockWait(&b, r[3], 1) + 1 + 8 * b.p + b.p;
+	const int32_t mla = 2 + b.ns; // over a multiply skipped for a zero sample
+	const int32_t most = fixed + 4 * (b.p + mla) + b.branch;
+	const uint32_t volume = r[11];
+	uint32_t at = r[5], src = r[3], sample = r[10], left = r[14], s = r[6];
+	uint32_t m[4] = { 0 };
+	unsigned passes = 0;
+	while (b.cycles + most <= cpu->nextEvent) {
+		uint32_t o = at & mixMask, q = src & fromMask;
+		if ((at >> BASE_OFFSET) != mixRegion || (src >> BASE_OFFSET) != region || o > mixMask - 15 || q + 4 > fromSize ||
+		    (in && o + 16 > off && o < off + GS2_MIX4_WORDS * 4)) {
+			break;
+		}
+		uint32_t* to = (uint32_t*) &mix[o];
+		b.cycles += fixed + 4 * b.p;
+		int i;
+		for (i = 0; i < 4; ++i) {
+			m[i] = to[i];
+			s = (uint32_t) (int32_t) (int8_t) (sample >> (8 * i));
+			if (s) {
+				m[i] += volume * s;
+				b.cycles += mla;
+			}
+		}
+		// (The next word is read before the mix is written.)
+		sample = *(const uint32_t*) &from[q];
+		src += 4;
+		for (i = 0; i < 4; ++i) {
+			to[i] = m[i];
+		}
+		at += 16;
+		++passes;
+		left = gsnSubs(&b, left, 1);
+		if (b.z) {
+			break;
+		}
+		b.cycles += b.branch;
+	}
+	if (!passes) {
+		return false;
+	}
+	bool done = !left;
+	r[0] = m[0];
+	r[1] = m[1];
+	r[7] = m[2];
+	r[9] = m[3];
+	r[3] = src;
+	r[5] = at;
+	r[6] = s;
+	r[10] = sample;
+	r[14] = left;
+	gsIwramWriteGen += in;
+	gsnEnd(&b, cpu, done ? pc + GS2_MIX4_WORDS * 4 : pc);
+	gsMix4Passes += passes;
+	return true;
+}
 // Called before every ARM-mode step (arm.c), after gsTryBlendJump.
 __attribute__((noinline)) bool gsTryMixOutJump(struct ARMCore* cpu) {
 	uint32_t op = cpu->prefetch[0];

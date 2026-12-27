@@ -259,6 +259,9 @@ extern uint32_t gsBlendResumePc;
 extern bool gsTryMixOutJump(struct ARMCore* cpu);
 extern bool gsTryGs2Mix8Jump(struct ARMCore* cpu);
 extern bool gsTryGs2OutJump(struct ARMCore* cpu);
+extern bool gsTryGs2TriJump(struct ARMCore* cpu);
+extern bool gsTryGs2HalveJump(struct ARMCore* cpu);
+extern bool gsTryGs2Mix4Jump(struct ARMCore* cpu);
 extern bool gsTryGs2SynthJump(struct ARMCore* cpu);
 extern bool gsJitEnabled;
 extern bool gsJitRun(struct ARMCore* cpu);
@@ -724,6 +727,11 @@ void ARMRunLoop(struct ARMCore* cpu) {
 				if (LIKELY(!(GS_ARM_HOOK_AT((gsPc >> 2) & GS_ARM_HOOK_PC_MASK) |
 				             GS_ARM_OP_AT(GS_ARM_OP_HASH(gsOp0)) | (gsPc == gsBlendResumePc) |
 				             (gsPc == gsRunResumePc + WORD_SIZE_ARM) | (gsPc == gsGs2Fmt2ResumePc)))) {
+#ifdef GS_CODEPROF
+					if (gsCodeProfOn) {
+						gsCodeProfStep(cpu);
+					}
+#endif
 					GS_HT_STEP();
 					ARMStep(cpu);
 					continue;
@@ -809,6 +817,17 @@ void ARMRunLoop(struct ARMCore* cpu) {
 				}
 				// The Lost Age's 8-sample mixing loop, at a half's ldm or a sample's mulne (gs_mixout.c).
 				if (UNLIKELY(gsOp == 0xE8954403u || gsOp == 0x10090C97u) && GS_HT_CALL(GS_HT_MIX, gsTryGs2Mix8Jump)) {
+					continue;
+				}
+				// The Lost Age's textured triangles, at any texel (gs_mixout.c).
+				if (UNLIKELY((gsOp & 0xFFFFF01Fu) == 0xE00BA00Cu) && GS_HT_CALL(GS_HT_BLEND, gsTryGs2TriJump)) {
+					continue;
+				}
+				// Its effects' canvas halving and its mixer's other loop, at a pass's head (gs_mixout.c).
+				if (UNLIKELY(gsOp == 0xE89007F8u && cpu->prefetch[1] == 0xE8A107F8u) && GS_HT_CALL(GS_HT_FADE, gsTryGs2HalveJump)) {
+					continue;
+				}
+				if (UNLIKELY(gsOp == 0xE8950283u) && GS_HT_CALL(GS_HT_MIX, gsTryGs2Mix4Jump)) {
 					continue;
 				}
 				// The Lost Age's output pass, anywhere in it (gs_mixout.c).
@@ -969,6 +988,18 @@ void gsHooksSetGame(bool goldenSun, bool gs2) {
 		GS_ARM_OP_MARK(0xE3A0500Fu);
 		GS_ARM_OP_MARK(0xE0036005u);
 		GS_ARM_OP_MARK(0xE1B0C0ACu);
+		// Its battle effects' compositing (gs_blend.c), Golden Sun's own code; the canvas
+		// halving and the mixer's loop at 0x03000C78 (gs_mixout.c).
+		static const uint32_t gs2Battle[] = { 0xE203C038u, 0xE92D4FE0u, 0xE4D15001u, 0xE4515001u, 0xE5998000u, 0xE8900078u,
+			0xE89000F0u, 0xE7514002u, 0xE25330DFu, 0xE0142003u, 0xE89007F8u, 0xE8950283u };
+		for (i = 0; i < sizeof(gs2Battle) / sizeof(*gs2Battle); ++i) {
+			GS_ARM_OP_MARK(gs2Battle[i]);
+		}
+		// Its triangles' texel (and sl, fp, ip, the shift patched for the texture's width).
+		GS_ARM_OP_MARK(0xE00BA00Cu);
+		for (i = 1; i < 8; ++i) {
+			GS_ARM_OP_MARK(0xE00BA02Cu | (uint32_t) i << 7);
+		}
 		// The generated native's block starts (gs_gen/gs2_hooks.inc; the
 		// English ROM's own, gs2en_hooks.inc).
 		if (gsGs2English) {
