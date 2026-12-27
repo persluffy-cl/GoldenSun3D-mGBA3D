@@ -1844,18 +1844,10 @@ void mGUIRun(struct mGUIRunner* runner, const char* path) {
 #endif
 #ifdef MGBA_PGO_GENERATE
 					{
-						// PGO stage 1 only: the instrumented build can hang on the
-						// exit path before main()'s __gcov_dump() runs, so flush
-						// the profile during play instead. Dump then reset makes
-						// each flush add only its own interval to the .gcda files.
-						extern void __gcov_dump(void);
-						extern void __gcov_reset(void);
-						static int gsPgoFlushCounter = 0;
-						if (++gsPgoFlushCounter >= 3600) {
-							gsPgoFlushCounter = 0;
-							__gcov_dump();
-							__gcov_reset();
-						}
+						// PGO stage 1 only: the scripted training scene, whose
+						// profile is written at its last frame (main.c).
+						extern void gsPgoFrame(struct mGUIRunner* runner);
+						gsPgoFrame(runner);
 					}
 #endif
 

@@ -1725,8 +1725,8 @@ static bool _gsTitleScreen(struct GBA* gba) {
 				return false;
 			}
 		}
-		gsTitleSpansNow = gs2TitleSpans;
-		gsTitleSpanCount = GS2_TITLE_SPANS;
+		gsTitleSpansNow = gsUiEnglish ? gs2TitleSpansEn : gs2TitleSpans;
+		gsTitleSpanCount = gsUiEnglish ? GS2_TITLE_SPANS_EN : GS2_TITLE_SPANS;
 		return true;
 	}
 #ifdef GS_PERF_LOG
@@ -2184,7 +2184,7 @@ static void _drawFrame(struct mGUIRunner* runner, bool faded) {
 		if (gsTitleSpansNow == gsTitleSpans) {
 			_gsTitleMark(frame, spriteRows, spritesSplit, 209, 114);
 		} else {
-			_gsTitleMark(frame, spriteRows, spritesSplit, 214, 41);
+			_gsTitleMark(frame, spriteRows, spritesSplit, 214, gsUiEnglish ? 36 : 41);
 		}
 		if (spritesSplit) {
 			titleLifted = _gsTitleLift(frame, spriteRows);
@@ -2480,8 +2480,86 @@ static void _drawScreenshot(struct mGUIRunner* runner, const mColor* pixels, uns
 	_drawTex(runner->core, faded, false);
 }
 
+#ifdef MGBA_PGO_GENERATE
+// PGO training (stage 1 builds only): sdmc:/3ds/mgba/pgo_play.txt holds
+// "<mode> <slot> <frames> <rom path>". The game boots straight into that
+// state and plays itself for that many frames, then the profile is written
+// (added to pgo/'s) and pgo_done.txt says so: no keys, no menus, and no scene
+// lost for being shorter than a flush. Modes: w walks around without
+// random battles, m the same on a map, x a map with them and A in
+// battle, b presses A everywhere (battles, texts, menus).
+static char gsPgoMode = 0;
+static int gsPgoSlot, gsPgoFrames, gsPgoAt, gsPgoBattle;
+
+static bool _gsPgoRead(char* path, size_t len) {
+	FILE* f = fopen("sdmc:/3ds/mgba/pgo_play.txt", "r");
+	if (!f) {
+		return false;
+	}
+	char line[PATH_MAX + 64];
+	int at = 0;
+	bool ok = fgets(line, sizeof(line), f) && sscanf(line, "%c %d %d %n", &gsPgoMode, &gsPgoSlot, &gsPgoFrames, &at) == 3 && at;
+	fclose(f);
+	if (!ok) {
+		gsPgoMode = 0;
+		return false;
+	}
+	line[strcspn(line, "\r\n")] = '\0';
+	strlcpy(path, line + at, len);
+	return true;
+}
+
+static uint16_t _gsPgoKeys(const struct GBA* gba) {
+	static const uint16_t dirs[] = { 0x10, 0x80, 0x20, 0x40 }; // right, down, left, up
+	uint16_t keys = 0;
+	if (gsPgoMode != 'b') {
+		// Running: long legs in towns, short ones on a map (m, x), so the
+		// walk doesn't enter the town next to it.
+		keys = dirs[(gsPgoAt / (gsPgoMode == 'w' ? 100 : 32)) & 3] | 2;
+	}
+	// In battle (BG mode 1, as video.c's harness tells it) only A counts; on a
+	// map it would open the menu and stay there.
+	bool battle = gba && (gba->memory.io[0] & 7) == 1;
+	gsPgoBattle += battle;
+	if (gsPgoMode == 'b' || (gsPgoMode == 'x' && battle)) {
+		keys = gsPgoAt % 40 >= 32;
+	}
+	return keys;
+}
+
+// Each frame's end (gui-runner.c).
+void gsPgoFrame(struct mGUIRunner* runner) {
+	extern void __gcov_reset(void);
+	if (!gsPgoMode) {
+		return;
+	}
+	if (gsPgoAt == 0) {
+		mCoreLoadState(runner->core, gsPgoSlot, SAVESTATE_RTC);
+		__gcov_reset(); // booting isn't what to optimize for
+	}
+	gsEncMode = gsPgoMode == 'x' ? 0 : 1;
+	if (++gsPgoAt <= gsPgoFrames) {
+		return;
+	}
+	__gcov_dump();
+	FILE* f = fopen("sdmc:/3ds/mgba/pgo_done.txt", "w");
+	if (f) {
+		fprintf(f, "frames=%d battle=%d\n", gsPgoAt - 1, gsPgoBattle);
+		fclose(f);
+	}
+	while (true) {
+		svcSleepThread(100000000LL); // the script closes the emulator
+	}
+}
+#endif
+
 static uint16_t _pollGameInput(struct mGUIRunner* runner) {
 	UNUSED(runner);
+#ifdef MGBA_PGO_GENERATE
+	if (gsPgoMode) {
+		return _gsPgoKeys(runner->core->platform(runner->core) == mPLATFORM_GBA ? runner->core->board : NULL);
+	}
+#endif
 
 	hidScanInput();
 	uint32_t activeKeys = hidKeysHeld();
@@ -3838,6 +3916,11 @@ int main(int argc, char* argv[]) {
 	// Booting a Golden Sun game: the series' menus pick which (backing out of
 	// them leads to the game list).
 	bool series = false;
+#ifdef MGBA_PGO_GENERATE
+	if (_gsPgoRead(initialPath, sizeof(initialPath))) {
+		useRomfs = false;
+	} else
+#endif
 	if (initialPath[0] == '/' && !useRomfs) {
 		const char* name = strrchr(initialPath, '/') + 1;
 		char dirPath[PATH_MAX];
