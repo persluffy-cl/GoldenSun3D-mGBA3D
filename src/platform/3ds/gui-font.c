@@ -176,6 +176,19 @@ void GUIFontDrawIconSize(struct GUIFont* font, int x, int y, int w, int h, uint3
 	             metric.width, metric.height, 0);
 }
 
+// A Latin-1 text's width as gsFontPrintOutlined draws it.
+unsigned gsFontWidthLatin1(const struct GUIFont* font, const char* text) {
+	unsigned width = 0;
+	for (; *text; ++text) {
+		int index = fontGlyphIndexFromCodePoint(font->font, (unsigned char) *text);
+		charWidthInfo_s* info = index < 0 ? NULL : fontGetCharWidthInfo(font->font, index);
+		if (info) {
+			width += (unsigned) (info->charWidth * font->size);
+		}
+	}
+	return width;
+}
+
 // Golden Sun 3D: an outlined, right-aligned ASCII label (main.c's bottom-screen
 // switches). GUIFontPrint changes font sheet, and so flushes a batch, at
 // nearly every glyph; with the 8 outline copies that made ~150 draw calls

@@ -277,7 +277,441 @@ static bool _gsLeaderPosed(const int* fk, int nk, const bool* lone, int count) {
 	return true;
 }
 
+// How the walker's frames go: a pose's direction (0 front to 4 back), -1 when
+// shown on its own; and those shown from behind.
+static int8_t gsLeaderDir[GS_LEADER_FRAMES_MAX];
+static bool gsLeaderBack[GS_LEADER_FRAMES_MAX];
+
+// Skins (La Edad Perdida): a character drawn as somebody else, in battle and
+// walking; nothing else of him changes. In battle each character is a body
+// sprite and one per kind of weapon (records 0x1EA-0x20D of the field table's
+// list: 20 frames each, in pairs seen from the front and from behind, plain
+// run-length data in ROM; 1-0xDF a colour, over it as many clear pixels, 0 the
+// end). The enemies' sprites are the same kind of frames, compressed whole
+// (listed at 0x2E91C as asset, sprite; assets at 0x680000), and have the same
+// animations: still, idle, attack, Psynergy, ready, hurt. So the body's frames
+// are given an enemy's, animation by animation, and the weapons' an empty one.
+// Those who are only in the field are drawn twice as big there. It all goes in
+// the zeros at the end of the loaded ROM.
+#define GS_SKIN_RECORDS 0x300000
+#define GS_SKIN_FIRST 0x1EA
+#define GS_SKIN_LAST 0x20D
+#define GS_SKIN_TABLES 0x08310884
+#define GS_SKIN_FRAMES 20
+#define GS_SKIN_PAIRS 0x2E91C
+#define GS_SKIN_ASSETS 0x680000
+#define GS_SKIN_COLOURS 0x203A8
+#define GS_SKIN_SLOT 0x8800 // a character's: 20 pointers and the frames
+#define GS_SKIN_ROOM (GS_LEADER_CHARS * GS_SKIN_SLOT + 0x1000)
+static const struct { const char* name; uint16_t battle; uint8_t colours; uint8_t field; } gsSkins[] = {
+	{ "sin disfraz", 0, 0, 0 },
+	{ "Alex", 0, 0, 0x39 }, { "Link", 0, 0, 0xDC }, { "Saturos", 0x279, 0, 0 }, { "Menardi", 0x27A, 0, 0 },
+	{ "Karst", 0x238, 0, 0x17 }, { "Agatio", 0x23F, 0, 0x21 }, { "Briggs", 0x234, 0, 0 }, { "Moapa", 0x242, 0, 0 },
+	{ "Star Magician", 0x220, 0, 0 }, { "Azart", 0x280, 0, 0 }, { "Asesino", 0x218, 3, 0 }, { "Sentinel", 0x22A, 0, 0 },
+	{ "Valukar", 0x230, 0, 0 }, { "Armadura", 0x223, 0, 0 }, { "Sirena", 0x25E, 0, 0 }, { "Arpia", 0x24D, 0, 0 },
+	{ "Minotauro", 0x226, 0, 0 }, { "Hombre lobo", 0x227, 1, 0 }, { "Lagarto", 0x276, 0, 0 }, { "Gargola", 0x256, 0, 0 },
+	{ "Golem", 0x24E, 0, 0 }, { "Esqueleto", 0x26F, 0, 0 }, { "Momia", 0x228, 0, 0 }, { "Goblin", 0x225, 0, 0 },
+	{ "Fenix", 0x222, 0, 0 }, { "Dragon", 0x20E, 4, 0 }, { "Bestia roja", 0x215, 0, 0 }, { "Hombre bestia", 0, 0, 0x2A },
+	{ "Raton", 0, 0, 0x16 }, { "Sabio", 0, 0, 0x23 }, { "Guerrero rojo", 0, 0, 0xEF }, { "Guardia", 0, 0, 0xE7 },
+	{ "Dama azul", 0, 0, 0x1F }, { "Bailarina", 0, 0, 0x3F }, { "Cocinero", 0, 0, 0xD4 }, { "Marinero", 0, 0, 0xE0 },
+	{ "Minero", 0, 0, 0xD7 }, { "Anciano", 0, 0, 0x38 }, { "Enmascarado", 0, 0, 0x2E }, { "Turbante rojo", 0, 0, 0x1A },
+};
+#define GS_SKINS ((int) (sizeof(gsSkins) / sizeof(*gsSkins)))
+// Each one's body record; the weapons' follow it.
+static const uint16_t gsSkinBody[GS_LEADER_CHARS + 1] = { 0x1EA, 0x1EF, 0x1F4, 0x1F8, 0x1FC, 0x201, 0x205, 0x209, 0x20E };
+static struct mGUIRunner* gsSkinRunner;
+static bool gsSkinOk = false;
+static uint32_t gsSkinRoom;
+static uint8_t gsSkin[GS_LEADER_CHARS]; // the ones in use
+static uint8_t gsSkinBuilt[GS_LEADER_CHARS]; // what each slot holds
+static uint8_t gsSkinFieldBuilt = 0, gsSkinFieldPacking = 0;
+
+static uint32_t _gsRom32(const uint8_t* rom, uint32_t at) {
+	uint32_t v;
+	memcpy(&v, rom + at, 4);
+	return v;
+}
+
+// The game's two compressions; the size, or 0.
+static int _gsSkinUnpack(const uint8_t* in, const uint8_t* end, uint8_t* out, int max) {
+	int n = 0, i;
+	uint8_t type = *in++;
+	if (type == 1) {
+		while (in + 24 < end) {
+			int flags = *in++;
+			for (i = 0; i < 8; ++i, flags <<= 1) {
+				if (!(flags & 0x80)) {
+					if (n >= max) {
+						return 0;
+					}
+					out[n++] = *in++;
+					continue;
+				}
+				int back = (in[0] & 0xF0) << 4 | in[1], size = in[0] & 15;
+				in += 2;
+				if (!size) {
+					if (!back) {
+						return n;
+					}
+					size = *in++ + 16;
+				}
+				++size;
+				if (!back || back > n || n + size > max) {
+					return 0;
+				}
+				for (; size; --size, ++n) {
+					out[n] = out[n - back];
+				}
+			}
+		}
+		return 0;
+	}
+	if (type) {
+		return 0;
+	}
+	uint32_t buf = 0;
+	int have = 0;
+#define GS_BITS(N) ({ int b_ = (N); while (have < b_) { buf |= (uint32_t) (in < end ? *in : 0) << have; ++in; have += 8; } \
+	uint32_t v_ = buf & ((1u << b_) - 1); buf >>= b_; have -= b_; (int) v_; })
+	while (in < end) {
+		if (GS_BITS(1)) {
+			if (n >= max) {
+				return 0;
+			}
+			out[n++] = GS_BITS(8);
+			continue;
+		}
+		int size = 2;
+		while (size < 6 && GS_BITS(1)) {
+			++size;
+		}
+		if (size == 6) {
+			if (!GS_BITS(1)) {
+				size = 6 + GS_BITS(1);
+			} else if ((i = GS_BITS(2))) {
+				size = i + 7;
+			} else if ((i = GS_BITS(7))) {
+				size = i + 10;
+			} else {
+				return n;
+			}
+		}
+		int back;
+		if (GS_BITS(1)) {
+			back = GS_BITS(5);
+		} else {
+			int w = n - 0x21, bits = 12;
+			if (w >= 0 && w < 0x800) {
+				for (bits = 0; w >> bits; ++bits) {
+				}
+			}
+			back = GS_BITS(bits) + 0x20;
+		}
+		if (back >= n || n + size > max) {
+			return 0;
+		}
+		for (; size; --size, ++n) {
+			out[n] = out[n - 1 - back];
+		}
+	}
+#undef GS_BITS
+	return 0;
+}
+
+// A field sprite's frame at twice its size (64x64), `up` lines higher.
+static int _gsSkinDouble(const uint8_t* rom, uint32_t at, bool header, int up, uint8_t* out) {
+	static uint8_t px[32 * 32];
+	memset(px, 0, sizeof(px));
+	if (header) {
+		at += 2;
+	}
+	int p = 0, x, y, n = 0, clear = 0;
+	for (; p < 32 * 32 && rom[at]; ++at) {
+		if (rom[at] > 0xDF) {
+			p += rom[at] - 0xDF;
+		} else {
+			px[p++] = rom[at];
+		}
+	}
+	for (y = up; y < 64 + up; ++y) {
+		for (x = 0; x < 64; ++x) {
+			uint8_t c = y < 64 ? px[(y >> 1) * 32 + (x >> 1)] : 0;
+			if (!c) {
+				++clear;
+				continue;
+			}
+			for (; clear > 0; clear -= 32) {
+				out[n++] = 0xDF + (clear > 32 ? 32 : clear);
+			}
+			clear = 0;
+			out[n++] = c;
+		}
+	}
+	for (; clear > 0; clear -= 32) {
+		out[n++] = 0xDF + (clear > 32 ? 32 : clear);
+	}
+	out[n++] = 0;
+	return n;
+}
+
+static bool _gsSkinBuild(struct GBA* gba, int c, int skin) {
+	uint8_t* rom = (uint8_t*) gba->memory.rom;
+	const uint32_t romSize = gba->memory.romSize;
+	const uint32_t slot = gsSkinRoom + c * GS_SKIN_SLOT;
+	uint8_t* data = rom + slot + GS_SKIN_FRAMES * 4;
+	const int max = GS_SKIN_SLOT - GS_SKIN_FRAMES * 4;
+	const uint32_t base = 0x08000000 + slot + GS_SKIN_FRAMES * 4;
+	uint32_t table[GS_SKIN_FRAMES];
+	int f, i;
+	if (!gsSkins[skin].battle) {
+		const uint32_t rec = GS_SKIN_RECORDS + gsSkins[skin].field * 0x14;
+		const uint32_t frames = _gsRom32(rom, rec + 12) & 0x01FFFFFF;
+		if (rom[rec] != 32 || rom[rec + 1] != 32 || frames + 20 > romSize) {
+			return false;
+		}
+		uint32_t at[4];
+		int n = 0;
+		for (i = 0; i < 4; ++i) {
+			// Front, back, and both a little higher (idle).
+			uint32_t src = _gsRom32(rom, frames + (i & 1 ? rom[rec + 4] - 1 : 0) * 4) & 0x01FFFFFF;
+			if (src + 0x500 > romSize) {
+				return false;
+			}
+			at[i] = base + n;
+			n += _gsSkinDouble(rom, src, rom[rec + 10] == 3, i & 2 ? 1 : 0, data + n);
+		}
+		for (f = 0; f < GS_SKIN_FRAMES; ++f) {
+			table[f] = at[(f & 1) | (f == 2 || f == 3 || f >= 16 ? 2 : 0)];
+		}
+	} else {
+		int asset = -1;
+		for (i = 0; i < 0x100 && asset < 0; ++i) {
+			uint32_t pair = _gsRom32(rom, GS_SKIN_PAIRS + i * 4);
+			if (!(pair >> 16)) {
+				break;
+			}
+			if (pair >> 16 == gsSkins[skin].battle) {
+				asset = pair & 0xFFFF;
+			}
+		}
+		if (asset < 0) {
+			return false;
+		}
+		uint32_t src = _gsRom32(rom, GS_SKIN_ASSETS + asset * 4) & 0x01FFFFFF;
+		int size = src < romSize ? _gsSkinUnpack(rom + src, rom + romSize, data, max) : 0;
+		int count = 0, first = size;
+		while (count < 32 && count * 4 + 4 <= size) {
+			int at = _gsRom32(data, count * 4);
+			if (at <= 0 || at >= size) {
+				break;
+			}
+			if (at < first) {
+				first = at;
+			}
+			++count;
+		}
+		if (count < 2) {
+			return false;
+		}
+		if (gsSkins[skin].colours) {
+			const uint8_t* to = rom + GS_SKIN_COLOURS + (gsSkins[skin].colours - 1) * 0x100;
+			for (i = first; i < size; ++i) {
+				if (data[i] <= 0xDF) {
+					data[i] = to[data[i]];
+				}
+			}
+		}
+		int map[GS_SKIN_FRAMES];
+		for (f = 0; f < GS_SKIN_FRAMES; ++f) {
+			map[f] = -1;
+		}
+		const uint32_t mine = _gsRom32(rom, GS_SKIN_RECORDS + gsSkinBody[c] * 0x14 + 16) & 0x01FFFFFF;
+		const uint32_t theirs = _gsRom32(rom, GS_SKIN_RECORDS + gsSkins[skin].battle * 0x14 + 16) & 0x01FFFFFF;
+		int a, j, d;
+		for (a = 0; a < 6; ++a) {
+			int fi[16], fk[16];
+			bool single;
+			int ni = _gsLeaderScript(rom, romSize, _gsRom32(rom, mine + a * 4), fi, &single);
+			int nk = _gsLeaderScript(rom, romSize, _gsRom32(rom, theirs + a * 4), fk, &single);
+			for (j = 0; nk && j < ni; ++j) {
+				for (d = 0; d < 2; ++d) {
+					int to = fk[j < nk ? j : nk - 1] + d;
+					if (fi[j] + d < GS_SKIN_FRAMES && map[fi[j] + d] < 0 && to < count) {
+						map[fi[j] + d] = to;
+					}
+				}
+			}
+		}
+		for (f = 0; f < GS_SKIN_FRAMES; ++f) {
+			table[f] = base + _gsRom32(data, (map[f] < 0 ? f & 1 : map[f]) * 4);
+		}
+	}
+	memcpy(rom + slot, table, sizeof(table));
+	return true;
+}
+
+// The frames list for the walker's state.
+static uint32_t _gsSkinField(struct GBA* gba, int id) {
+	uint8_t* rom = (uint8_t*) gba->memory.rom;
+	const uint32_t at = gsSkinRoom + GS_LEADER_CHARS * GS_SKIN_SLOT + 0x200;
+	if (gsSkinFieldBuilt != id) {
+		const uint32_t rec = GS_SKIN_RECORDS + id * 0x14;
+		const int dirs = rom[rec + 4]; // front, side, back; or five
+		const uint8_t* frames = rom + (_gsRom32(rom, rec + 12) & 0x01FFFFFF);
+		static const uint8_t of3[5] = { 0, 0, 1, 1, 2 };
+		const uint32_t list = _gsRom32(rom, rec + 16) & 0x01FFFFFF;
+		const uint32_t mine = _gsRom32(rom, GS_SKIN_RECORDS + gsL.base * 0x14 + 16) & 0x01FFFFFF;
+		int map[GS_LEADER_FRAMES_MAX], a, j, d, f;
+		for (f = 0; f < gsL.frames; ++f) {
+			d = gsLeaderDir[f] >= 0 ? gsLeaderDir[f] : gsLeaderBack[f] ? 4 : 0;
+			map[f] = dirs == 5 ? d : of3[d];
+		}
+		// Walking and running, with its walk.
+		int fk[16];
+		bool single;
+		int nk = _gsLeaderScript(rom, gba->memory.romSize, _gsRom32(rom, list + 2 * 4), fk, &single);
+		for (a = 2; a <= 5 && nk && !single; a += 3) {
+			int fi[16];
+			bool lone;
+			int ni = _gsLeaderScript(rom, gba->memory.romSize, _gsRom32(rom, mine + a * 4), fi, &lone);
+			for (j = 0; j < ni && !lone; ++j) {
+				for (d = 0; d < 5; ++d) {
+					if (fi[j] + d < gsL.frames) {
+						map[fi[j] + d] = fk[j % nk] + (dirs == 5 ? d : of3[d]);
+					}
+				}
+			}
+		}
+		for (f = 0; f < gsL.frames; ++f) {
+			memcpy(rom + at + f * 4, frames + map[f] * 4, 4);
+		}
+		gsSkinFieldBuilt = id;
+		gsSkinFieldPacking = rom[rec + 10];
+	}
+	return 0x08000000 + at;
+}
+
+// The battle sprites' records, for the next battle, and the sprites up now.
+static void _gsSkinBattle(struct GBA* gba) {
+	if (!gsSkinOk) {
+		return;
+	}
+	uint8_t* rom = (uint8_t*) gba->memory.rom;
+	uint32_t want[GS_SKIN_LAST - GS_SKIN_FIRST + 1];
+	int c, i;
+	for (c = 0; c < GS_LEADER_CHARS; ++c) {
+		if (gsSkin[c] && gsSkinBuilt[c] != gsSkin[c]) {
+			if (_gsSkinBuild(gba, c, gsSkin[c])) {
+				gsSkinBuilt[c] = gsSkin[c];
+			} else {
+				gsSkin[c] = gsSkinBuilt[c] = 0;
+			}
+		}
+		for (i = gsSkinBody[c]; i < gsSkinBody[c + 1]; ++i) {
+			uint32_t at = GS_SKIN_TABLES + (i - GS_SKIN_FIRST) * GS_SKIN_FRAMES * 4;
+			if (gsSkin[c]) {
+				at = 0x08000000 + gsSkinRoom + (i == gsSkinBody[c] ? c : GS_LEADER_CHARS) * GS_SKIN_SLOT;
+			}
+			want[i - GS_SKIN_FIRST] = at;
+			memcpy(rom + GS_SKIN_RECORDS + i * 0x14 + 12, &at, 4);
+		}
+	}
+	if ((gba->memory.io[0] & 7) != 1) {
+		return;
+	}
+	uint32_t base;
+	memcpy(&base, (const uint8_t*) gba->memory.iwram + gsL.states, 4);
+	if ((base >> 24) != 2 || (base & 0xFFFFFF) + 64 * 0x18 > 0x40000) {
+		return;
+	}
+	uint8_t* d = (uint8_t*) gba->memory.wram + (base & 0x3FFFF);
+	for (i = 0; i < 64; ++i, d += 0x18) {
+		int id = (d[0] | (d[1] << 8)) & 0xFFF;
+		uint32_t frames;
+		memcpy(&frames, d + 8, 4);
+		if (id >= GS_SKIN_FIRST && id <= GS_SKIN_LAST && (frames >> 24) == 8 && frames != want[id - GS_SKIN_FIRST]) {
+			memcpy(d + 8, &want[id - GS_SKIN_FIRST], 4);
+		}
+	}
+}
+
+static void _gsSkinPath(struct GBA* gba, char* path, size_t len) {
+	snprintf(path, len, "sdmc:/3ds/mgba/skins_%.4s.txt", (const char*) gba->memory.rom + 0xAC);
+}
+
+static void _gsSkinSave(struct GBA* gba) {
+	char path[64];
+	_gsSkinPath(gba, path, sizeof(path));
+	int c;
+	FILE* f = fopen(path, "w");
+	for (c = 0; f && c < GS_LEADER_CHARS; ++c) {
+		fprintf(f, "%s\n", gsSkins[gsSkin[c]].name);
+	}
+	if (f) {
+		fclose(f);
+	}
+}
+
+// (`end`: where the leader's tables start.)
+static void _gsSkinSetup(struct GBA* gba, uint32_t end) {
+	gsSkinOk = false;
+	if (!gsL.gs2 || end < GS_SKIN_ROOM + 4) {
+		return;
+	}
+	uint8_t* rom = (uint8_t*) gba->memory.rom;
+	gsSkinRoom = (end - GS_SKIN_ROOM) & ~3u;
+	uint8_t* tag = rom + gsSkinRoom + GS_SKIN_ROOM - 0x10;
+	const bool ours = !memcmp(tag, "GSKN", 4);
+	uint32_t i;
+	for (i = 0; !ours && i < GS_SKIN_ROOM; ++i) {
+		if (rom[gsSkinRoom + i]) {
+			return; // not free
+		}
+	}
+	for (i = GS_SKIN_FIRST; i <= GS_SKIN_LAST; ++i) {
+		const uint8_t* rec = rom + GS_SKIN_RECORDS + i * 0x14;
+		uint32_t at = _gsRom32(rec, 12);
+		if (rec[0] != 64 || rec[1] != 64 || rec[10] ||
+		    (at != GS_SKIN_TABLES + (i - GS_SKIN_FIRST) * GS_SKIN_FRAMES * 4 && !(ours && at - 0x08000000 - gsSkinRoom < GS_SKIN_ROOM))) {
+			return;
+		}
+	}
+	// The weapons' empty frame.
+	const uint32_t none = gsSkinRoom + GS_LEADER_CHARS * GS_SKIN_SLOT;
+	const uint32_t noneAt = 0x08000000 + none + 0x100;
+	memset(rom + none + 0x100, 0xFF, 128);
+	rom[none + 0x100 + 128] = 0;
+	for (i = 0; i < GS_SKIN_FRAMES; ++i) {
+		memcpy(rom + none + i * 4, &noneAt, 4);
+	}
+	memcpy(tag, "GSKN", 4);
+	memset(gsSkin, 0, sizeof(gsSkin));
+	memset(gsSkinBuilt, 0, sizeof(gsSkinBuilt));
+	gsSkinFieldBuilt = 0;
+	int extras = 0;
+	mCoreConfigGetIntValue(&gsSkinRunner->config, "gsExtras", &extras);
+	char path[64], line[48];
+	_gsSkinPath(gba, path, sizeof(path));
+	FILE* f = extras == 1 ? fopen(path, "r") : NULL;
+	int c, k;
+	for (c = 0; f && c < GS_LEADER_CHARS && fgets(line, sizeof(line), f); ++c) {
+		line[strcspn(line, "\r\n")] = '\0';
+		for (k = 1; k < GS_SKINS; ++k) {
+			if (!strcmp(line, gsSkins[k].name)) {
+				gsSkin[c] = k;
+			}
+		}
+	}
+	if (f) {
+		fclose(f);
+	}
+	gsSkinOk = true;
+	_gsSkinBattle(gba);
+}
+
 static void _gsLeaderSetup(struct mGUIRunner* runner) {
+	gsSkinRunner = runner;
+	gsSkinOk = false;
 	gsLeaderOk = false;
 	struct GBA* gba = runner->core->board;
 	const struct GBACartridge* cart = (const struct GBACartridge*) gba->memory.rom;
@@ -339,11 +773,12 @@ static void _gsLeaderSetup(struct mGUIRunner* runner) {
 	// numbers comes from the walker's own animations instead. Each frame of
 	// a 5-direction pose has its direction; the stairs are animations 23-26
 	// (25 going down into one, its back shown; the rest arrivals).
-	static int8_t dirOf[GS_LEADER_FRAMES_MAX];
-	static bool stairs[GS_LEADER_FRAMES_MAX], back[GS_LEADER_FRAMES_MAX];
-	memset(dirOf, -1, sizeof(dirOf));
+	int8_t* const dirOf = gsLeaderDir;
+	bool* const back = gsLeaderBack;
+	static bool stairs[GS_LEADER_FRAMES_MAX];
+	memset(dirOf, -1, sizeof(gsLeaderDir));
 	memset(stairs, 0, sizeof(stairs));
-	memset(back, 0, sizeof(back));
+	memset(back, 0, sizeof(gsLeaderBack));
 	for (a = 0; a < gsL.anims; ++a) {
 		uint32_t si;
 		memcpy(&si, baseList + a * 4, 4);
@@ -506,6 +941,7 @@ static void _gsLeaderSetup(struct mGUIRunner* runner) {
 	}
 	memcpy(tag, "GSLD", 4);
 	gsLeaderOk = true;
+	_gsSkinSetup(gba, room);
 #ifdef GS_PERF_LOG
 	gsLeaderForce = -1;
 	FILE* lf = fopen("sdmc:/3ds/mgba/leader.on", "r");
@@ -527,6 +963,7 @@ static void _gsLeaderUpdate(struct mGUIRunner* runner) {
 	}
 	struct GBA* gba = runner->core->board;
 	if ((gba->memory.io[0] & 7) == 1) {
+		_gsSkinBattle(gba);
 		return; // battles reuse that memory
 	}
 	const uint8_t* ew = (const uint8_t*) gba->memory.wram;
@@ -592,6 +1029,14 @@ static void _gsLeaderUpdate(struct mGUIRunner* runner) {
 			memcpy(d + 16, &script, 4);
 		}
 		uint32_t want = id == gsL.base ? gsLeaderTable[lead] : gsLeaderOwn[id];
+		if (id == gsL.base && !menu && gsSkinOk && gsSkin[lead] && gsSkins[gsSkin[lead]].field) {
+			want = _gsSkinField(gba, gsSkins[gsSkin[lead]].field);
+			if (frames != want) {
+				memcpy(d + 8, &want, 4);
+			}
+			d[7] = gsSkinFieldPacking;
+			continue;
+		}
 		if (frames != want) {
 			memcpy(d + 8, &want, 4);
 		}
@@ -678,13 +1123,16 @@ static bool _gsEncOnlyContains(int x, int y) {
 	    y >= GS_ENC_BTN_Y && y < GS_ENC_BTN_Y + GS_ENC_BTN_H;
 }
 
-// Configure > Music, enemies, backdrop (config gsExtras: 0 hide, 1 show): the
-// three lists further down.
+// Configure > Music, enemies, team... (config gsExtras: 0 hide, 1 show): the
+// lists further down.
 static bool gsExtrasOn = false;
 static bool gsBgmContains(int x, int y);
+static bool gsWindowUp = false; // the game's, on the bottom screen
+static bool gsTeamOpen = false; // the team panel covers the bottom screen
+static bool gsTeamTouch = false; // the touch that closed it isn't over
 // For gs-minimap.c: a touch on either label isn't a minimap zoom.
 bool gsEncButtonContains(int x, int y) {
-	return gsBgmContains(x, y) || _gsEncOnlyContains(x, y) || _gsRewButtonContains(x, y);
+	return gsTeamOpen || gsTeamTouch || gsBgmContains(x, y) || _gsEncOnlyContains(x, y) || _gsRewButtonContains(x, y);
 }
 
 static void _gsXferSetup(const char* code, size_t romSize) {
@@ -2030,10 +2478,11 @@ static bool _gsBgmStart(struct GBA* gba, uint32_t header) {
 
 // The touch the three lists below share: a tap, repeated while held.
 static bool gsPickFire = false;
+static bool gsPickFirst = false; // not a repeat
 static int gsPickX = 0, gsPickY = 0;
 static void _gsPickUpdate(void) {
 	static int held = 0;
-	gsPickFire = false;
+	gsPickFire = gsPickFirst = false;
 	if (!(hidKeysHeld() & KEY_TOUCH)) {
 		held = 0;
 		return;
@@ -2043,6 +2492,7 @@ static void _gsPickUpdate(void) {
 	gsPickX = touch.px;
 	gsPickY = touch.py;
 	++held;
+	gsPickFirst = held == 1;
 	gsPickFire = held == 1 || (held > 30 && held % 6 == 0);
 }
 
@@ -2343,14 +2793,15 @@ static void _gsFoeUpdate(struct mGUIRunner* runner) {
 	}
 }
 
+static bool gsTeamContains(int x, int y);
 static bool gsBgmContains(int x, int y) {
-	return gsFoeContains(x, y) || gsBdContains(x, y) ||
+	return gsTeamContains(x, y) || gsFoeContains(x, y) || gsBdContains(x, y) ||
 	    (gsBgmShown >= 0 && x >= GS_BGM_X && y >= gsBgmLists[gsBgmShown].y && y < gsBgmLists[gsBgmShown].y + 26);
 }
 
 static void _gsBgmUpdate(struct mGUIRunner* runner) {
 	gsBgmShown = -1;
-	if (runner->core->platform(runner->core) != mPLATFORM_GBA || !gsUiGame.on || !gsEncCounter || !gsExtrasOn) {
+	if (runner->core->platform(runner->core) != mPLATFORM_GBA || !gsUiGame.on || !gsEncCounter || !gsExtrasOn || gsTeamOpen || gsWindowUp) {
 		return;
 	}
 	struct GBA* gba = runner->core->board;
@@ -2413,7 +2864,12 @@ static void _gsEncUpdate(struct mGUIRunner* runner) {
 	uint8_t* ew = (uint8_t*) gba->memory.wram;
 	uint16_t mapId = ew[gsUiGame.mapId] | (ew[gsUiGame.mapId + 1] << 8);
 	const bool battle = (gba->memory.io[0] & 7) == 1;
-	const bool labels = screenMode >= SM_PA_TOP && gsEncLabelsShown;
+	// Not over the field's windows (menus, texts) when those go to the bottom
+	// screen: BG0 has nothing but them there.
+	const uint16_t dispcnt = gba->memory.io[0];
+	gsWindowUp = !battle && gsUiFieldStyle &&
+	    ((ew[gsUiGame.menu] && gsUiFieldStyle >= 2) || ((dispcnt & 0x107) == 0x100 && _bg0Covered(gba, 0, 20, 20) > 20));
+	const bool labels = screenMode >= SM_PA_TOP && gsEncLabelsShown && !gsTeamOpen && !gsWindowUp;
 	gsEncButton = labels && !battle && mapId >= 2;
 	gsRewShown = gsEncButton || (labels && battle && gsFrameReq.layout != 3);
 	gsRewY = battle ? GS_REW_BATTLE_Y : GS_REW_BTN_Y;
@@ -2453,11 +2909,373 @@ static void _gsEncUpdate(struct mGUIRunner* runner) {
 	gsEncTracking = true;
 }
 
+// The team: who fights, picked in a panel on the bottom screen by touching the
+// characters in the order wanted (La Edad Perdida's first four fight, the
+// rest wait as its later chapters have it; Golden Sun takes four). The game
+// keeps a bit per character that joined (EWRAM 0x02000040, the first of its
+// event flags) and their order (gsL.party); the characters' records (0x14C
+// bytes: name, level at +F, max HP at +34) are there from the start, before
+// the story brings them in. What the story had goes to a file, so it can be
+// put back: whoever joined or left meanwhile stays joined or gone.
+#define GS_TEAM_FLAGS 0x40
+#define GS_TEAM_RECORD 0x14C
+#define GS_TEAM_X 210
+#define GS_TEAM_Y 80
+static bool gsTeamShown = false;
+static uint8_t gsTeamPick[GS_LEADER_CHARS];
+static int gsTeamCount = 0;
+static uint8_t gsTeamSkin[GS_LEADER_CHARS]; // the panel's, until Done
+static uint8_t gsTeamValid = 0;
+static bool gsTeamChanged = false; // the file is there
+static uint8_t gsTeamWas[1 + GS_LEADER_CHARS], gsTeamSet; // before (flags, order); the flags put
+
+static uint8_t* _gsTeamRecord(struct GBA* gba, int c) {
+	return (uint8_t*) gba->memory.wram + (gsL.gs2 ? 0x520 : 0x500) + c * GS_TEAM_RECORD;
+}
+
+static void _gsTeamPath(struct GBA* gba, char* path, size_t len) {
+	snprintf(path, len, "sdmc:/3ds/mgba/team_%.4s.txt", (const char*) gba->memory.rom + 0xAC);
+}
+
+static void _gsTeamRead(struct GBA* gba) {
+	const uint8_t* ew = (const uint8_t*) gba->memory.wram;
+	int c, i;
+	gsTeamValid = 0;
+	memcpy(gsTeamSkin, gsSkin, sizeof(gsTeamSkin));
+	for (c = 0; c < GS_LEADER_CHARS; ++c) {
+		const uint8_t* r = _gsTeamRecord(gba, c);
+		if (r[0] >= 0x20 && r[0xF] >= 1 && r[0xF] <= 99 && (r[0x34] | r[0x35])) {
+			gsTeamValid |= 1 << c;
+		}
+	}
+	// The order's list isn't cleared behind the last one.
+	uint8_t left = ew[GS_TEAM_FLAGS] & gsTeamValid;
+	gsTeamCount = 0;
+	for (i = 0; i < GS_LEADER_CHARS && left; ++i) {
+		c = ew[gsL.party + i];
+		if (c < GS_LEADER_CHARS && (left >> c) & 1) {
+			gsTeamPick[gsTeamCount++] = c;
+			left &= ~(1 << c);
+		}
+	}
+	char path[64];
+	_gsTeamPath(gba, path, sizeof(path));
+	FILE* f = fopen(path, "r");
+	gsTeamChanged = false;
+	if (f) {
+		unsigned set, was, o[GS_LEADER_CHARS];
+		gsTeamChanged = fscanf(f, "%x %x %x %x %x %x %x %x %x %x", &set, &was, &o[0], &o[1], &o[2], &o[3], &o[4], &o[5], &o[6], &o[7]) == 10;
+		fclose(f);
+		if (gsTeamChanged) {
+			gsTeamSet = set;
+			gsTeamWas[0] = was;
+			for (i = 0; i < GS_LEADER_CHARS; ++i) {
+				gsTeamWas[1 + i] = o[i];
+			}
+		}
+	}
+}
+
+static void _gsTeamPut(struct GBA* gba, uint8_t flags, const uint8_t* order, int n) {
+	uint8_t* ew = (uint8_t*) gba->memory.wram;
+	ew[GS_TEAM_FLAGS] = flags;
+	int i;
+	for (i = 0; i < GS_LEADER_CHARS; ++i) {
+		ew[gsL.party + i] = i < n ? order[i] : 0;
+	}
+}
+
+static void _gsTeamApply(struct GBA* gba) {
+	const uint8_t* ew = (const uint8_t*) gba->memory.wram;
+	uint8_t flags = 0;
+	int i;
+	for (i = 0; i < gsTeamCount; ++i) {
+		flags |= 1 << gsTeamPick[i];
+	}
+	uint8_t now = ew[GS_TEAM_FLAGS];
+	if (flags == now && !memcmp(ew + gsL.party, gsTeamPick, gsTeamCount)) {
+		return;
+	}
+	if (gsTeamChanged) {
+		// The story's own changes since then.
+		gsTeamWas[0] = (gsTeamWas[0] | (now & ~gsTeamSet)) & ~(gsTeamSet & ~now);
+	} else {
+		gsTeamWas[0] = now;
+		memcpy(gsTeamWas + 1, ew + gsL.party, GS_LEADER_CHARS);
+	}
+	char path[64];
+	_gsTeamPath(gba, path, sizeof(path));
+	FILE* f = fopen(path, "w");
+	if (!f) {
+		return; // no way back: no change
+	}
+	int put = fprintf(f, "%x %x", flags, gsTeamWas[0]);
+	for (i = 0; i < GS_LEADER_CHARS && put > 0; ++i) {
+		put = fprintf(f, " %x", gsTeamWas[1 + i]);
+	}
+	if (fclose(f) || put <= 0) {
+		return;
+	}
+	gsTeamSet = flags;
+	gsTeamChanged = true;
+	_gsTeamPut(gba, flags, gsTeamPick, gsTeamCount);
+}
+
+static void _gsTeamRestore(struct GBA* gba) {
+	uint8_t now = ((const uint8_t*) gba->memory.wram)[GS_TEAM_FLAGS];
+	uint8_t flags = ((gsTeamWas[0] | (now & ~gsTeamSet)) & ~(gsTeamSet & ~now)) & gsTeamValid;
+	if (!gsTeamChanged || !flags) {
+		return;
+	}
+	uint8_t order[GS_LEADER_CHARS], left = flags;
+	int i, n = 0;
+	for (i = 0; i < 2 * GS_LEADER_CHARS; ++i) {
+		int c = i < GS_LEADER_CHARS ? gsTeamWas[1 + i] : i - GS_LEADER_CHARS;
+		if (c < GS_LEADER_CHARS && (left >> c) & 1) {
+			order[n++] = c;
+			left &= ~(1 << c);
+		}
+	}
+	_gsTeamPut(gba, flags, order, n);
+	char path[64];
+	_gsTeamPath(gba, path, sizeof(path));
+	remove(path);
+	gsTeamChanged = false;
+}
+
+static void _gsTeamSkins(struct GBA* gba, const uint8_t* skins) {
+	static const uint8_t none[GS_LEADER_CHARS];
+	skins = skins ? skins : none;
+	if (gsSkinOk && memcmp(gsSkin, skins, sizeof(gsSkin))) {
+		memcpy(gsSkin, skins, sizeof(gsSkin));
+		_gsSkinSave(gba);
+		_gsSkinBattle(gba);
+	}
+}
+
+static bool _gsTeamAnySkin(void) {
+	int c;
+	for (c = 0; c < GS_LEADER_CHARS; ++c) {
+		if (gsSkin[c]) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static void _gsTeamToggle(int c) {
+	int i;
+	for (i = 0; i < gsTeamCount && gsTeamPick[i] != c; ++i) {
+	}
+	if (i == gsTeamCount) {
+		if (((gsTeamValid >> c) & 1) && gsTeamCount < (gsL.gs2 ? GS_LEADER_CHARS : 4)) {
+			gsTeamPick[gsTeamCount++] = c;
+		}
+	} else {
+		--gsTeamCount;
+		memmove(&gsTeamPick[i], &gsTeamPick[i + 1], gsTeamCount - i);
+	}
+}
+
+static bool gsTeamContains(int x, int y) {
+	return gsTeamShown && x >= GS_TEAM_X && y >= GS_TEAM_Y && y < GS_TEAM_Y + 26;
+}
+
+#define GS_TEAM_CELL_W 154
+#define GS_TEAM_CELL_H 42
+#define GS_TEAM_TOP 28
+#define GS_TEAM_BUTTONS 204
+
+static void _gsTeamUpdate(struct mGUIRunner* runner) {
+	gsTeamShown = false;
+	if (!(hidKeysHeld() & KEY_TOUCH)) {
+		gsTeamTouch = false;
+	}
+	if (runner->core->platform(runner->core) != mPLATFORM_GBA || !gsUiGame.on || !gsEncCounter || !gsExtrasOn || !gsLeaderOk) {
+		gsTeamOpen = false;
+		return;
+	}
+	struct GBA* gba = runner->core->board;
+	const uint8_t* ew = (const uint8_t*) gba->memory.wram;
+#ifdef GS_PERF_LOG
+	extern void gsTeamScript(struct GBA*);
+	gsTeamScript(gba);
+#endif
+	if (!gsTeamOpen) {
+		gsTeamShown = gsEncButton && !ew[gsUiGame.menu];
+		if (gsPickFirst && gsTeamContains(gsPickX, gsPickY)) {
+			_gsTeamRead(gba);
+			gsTeamOpen = gsTeamCount;
+			gsTeamShown = false;
+		}
+		return;
+	}
+	if ((gba->memory.io[0] & 7) == 1 || ew[gsUiGame.menu] || (ew[gsUiGame.mapId] | (ew[gsUiGame.mapId + 1] << 8)) < 2) {
+		gsTeamOpen = false; // a battle, a menu or the title came up
+		return;
+	}
+	if (!gsPickFire) {
+		return;
+	}
+	const int row = (gsPickY - GS_TEAM_TOP) / (GS_TEAM_CELL_H + 2);
+	const bool cell = gsPickY >= GS_TEAM_TOP && row < 4;
+	const int c = row * 2 + gsPickX / 160;
+	if (cell && gsSkinOk && ((gsTeamValid >> c) & 1) && (gsPickY - GS_TEAM_TOP) % (GS_TEAM_CELL_H + 2) >= 21) {
+		// The cell's lower half: another skin, back or on.
+		gsTeamSkin[c] = (gsTeamSkin[c] + (gsPickX % 160 < 80 ? GS_SKINS - 1 : 1)) % GS_SKINS;
+		return;
+	}
+	if (!gsPickFirst) {
+		return;
+	}
+	if (gsPickY >= GS_TEAM_BUTTONS) {
+		int button = gsPickX / 107;
+		if (button == 0 && (gsTeamChanged || _gsTeamAnySkin())) {
+			_gsTeamRestore(gba);
+			_gsTeamSkins(gba, NULL);
+		} else if (button == 2 && gsTeamCount) {
+			_gsTeamApply(gba);
+			_gsTeamSkins(gba, gsTeamSkin);
+		} else if (button != 1) {
+			return;
+		}
+		gsTeamOpen = false;
+		gsTeamTouch = true;
+	} else if (cell) {
+		_gsTeamToggle(c);
+	}
+}
+
+#ifdef GS_PERF_LOG
+static int gsPgoAt;
+// Scripted (sdmc:/3ds/mgba/pgo_team.txt, "<characters> <frame to restore> <skins...>"):
+// the panel opens at frame 60, the characters go in at 120, Done at 300.
+void gsTeamScript(struct GBA* gba) {
+	static char want[16];
+	static uint8_t skins[GS_LEADER_CHARS];
+	static int back = 0, at = -1;
+	if (at < 0) {
+		FILE* f = fopen("sdmc:/3ds/mgba/pgo_team.txt", "r");
+		if (f) {
+			fscanf(f, "%15s %d", want, &back);
+			int c, skin;
+			for (c = 0; c < GS_LEADER_CHARS && fscanf(f, "%d", &skin) == 1; ++c) {
+				skins[c] = skin >= 0 && skin < GS_SKINS ? skin : 0;
+			}
+			fclose(f);
+		}
+		at = 0;
+	}
+	if (!want[0]) {
+		return;
+	}
+	if ((gba->memory.io[0] & 7) == 1 && gsPgoAt > 60) {
+		_gsTeamSkins(gba, skins); // a battle's state
+	}
+	if (!gsEncTracking) {
+		return;
+	}
+	++at;
+	if (at == 60 || (back && at == back)) {
+		_gsTeamRead(gba);
+		gsTeamOpen = true;
+	} else if (at == 120) {
+		gsTeamCount = 0;
+		const char* c;
+		for (c = want; *c; ++c) {
+			_gsTeamToggle((*c - '0') & 7);
+		}
+		memcpy(gsTeamSkin, skins, sizeof(gsTeamSkin));
+	} else if (at == 300) {
+		_gsTeamApply(gba);
+		_gsTeamSkins(gba, gsTeamSkin);
+		gsTeamOpen = false;
+	} else if (back && at == back + 120) {
+		_gsTeamRestore(gba);
+		_gsTeamSkins(gba, NULL);
+		gsTeamOpen = false;
+	}
+}
+#endif
+
+static void _gsTeamRect(u32 color, int x, int y, int w, int h) {
+	static C3D_Tex white;
+	static bool ready = false;
+	if (!ready) {
+		if (!C3D_TexInit(&white, 8, 8, GPU_RGBA5551)) {
+			return;
+		}
+		memset(white.data, 0xFF, white.size);
+		C3D_TexFlush(&white);
+		ready = true;
+	}
+	ctrActivateTexture(&white);
+	ctrAddRectEx(color, x, y, w, h, 2, 2, 4, 4, 0);
+}
+
+static void _gsTeamDraw(struct mGUIRunner* runner) {
+	unsigned gsFontWidthLatin1(const struct GUIFont* font, const char* text);
+	struct GUIFont* font = runner->params.font;
+	struct GBA* gba = runner->core->board;
+	C3D_FrameDrawOn(bottomScreen);
+	ctrSetViewportSize(320, 240, true);
+	_gsTeamRect(0xF0281810, 0, 0, 320, 240);
+	int c, i;
+	uint8_t at[GS_LEADER_CHARS] = { 0 };
+	for (i = 0; i < gsTeamCount; ++i) {
+		at[gsTeamPick[i]] = i + 1;
+	}
+	for (c = 0; c < GS_LEADER_CHARS; ++c) {
+		if ((gsTeamValid >> c) & 1) {
+			// Fighting, waiting, out.
+			u32 color = !at[c] ? 0xFF403830 : at[c] <= 4 ? 0xFF307830 : 0xFF905020;
+			_gsTeamRect(color, 4 + (c & 1) * 158, GS_TEAM_TOP + (c >> 1) * (GS_TEAM_CELL_H + 2), GS_TEAM_CELL_W, GS_TEAM_CELL_H);
+		}
+	}
+	const bool can[3] = { gsTeamChanged || _gsTeamAnySkin(), true, gsTeamCount > 0 };
+	for (i = 0; i < 3; ++i) {
+		_gsTeamRect(can[i] ? 0xFF806040 : 0xFF403830, 4 + i * 106, GS_TEAM_BUTTONS + 2, 100, 32);
+	}
+	for (c = 0; c < GS_LEADER_CHARS; ++c) {
+		if (!((gsTeamValid >> c) & 1)) {
+			continue;
+		}
+		const uint8_t* r = _gsTeamRecord(gba, c);
+		int x = 4 + (c & 1) * 158, y = GS_TEAM_TOP + (c >> 1) * (GS_TEAM_CELL_H + 2) + (gsSkinOk ? 18 : 28);
+		char text[16];
+		u32 color = at[c] ? 0xFFFFFFFF : 0xFFA0A0A0;
+		if (at[c]) {
+			snprintf(text, sizeof(text), "%d", at[c]);
+			gsFontPrintOutlined(font, x + 20, y, 0xFF000000, 0xFF30D0FF, text);
+		}
+		memcpy(text, r, 15);
+		text[15] = '\0';
+		gsFontPrintOutlined(font, x + 28 + gsFontWidthLatin1(font, text), y, 0xFF000000, color, text);
+		snprintf(text, sizeof(text), "Nv%d", r[0xF]);
+		gsFontPrintOutlined(font, x + GS_TEAM_CELL_W - 6, y, 0xFF000000, color, text);
+		if (gsSkinOk) {
+			char skin[32];
+			snprintf(skin, sizeof(skin), "< %s >", gsSkins[gsTeamSkin[c]].name);
+			gsFontPrintOutlined(font, x + (GS_TEAM_CELL_W + gsFontWidthLatin1(font, skin)) / 2, y + 20, 0xFF000000,
+			                    gsTeamSkin[c] ? 0xFFFF90FF : 0xFFA0A0A0, skin);
+		}
+	}
+	static const char* const buttons[3] = { "Original", "Cancelar", "Listo" };
+	for (i = 0; i < 3; ++i) {
+		gsFontPrintOutlined(font, 54 + i * 106 + gsFontWidthLatin1(font, buttons[i]) / 2, GS_TEAM_BUTTONS + 25, 0xFF000000,
+		                    can[i] ? 0xFFFFFFFF : 0xFF808080, buttons[i]);
+	}
+	const char* title = gsL.gs2 ? "Toca en orden: 4 pelean" : "Toca en orden (hasta 4)";
+	gsFontPrintOutlined(font, 160 + gsFontWidthLatin1(font, title) / 2, 20, 0xFF000000, 0xFFFFFFFF, title);
+	ctrFlushBatch();
+}
+
 static void _prepareForFrame(struct mGUIRunner* runner) {
 	_gsLeaderUpdate(runner);
 	_gsXferUpdate(runner);
 	_gsEncUpdate(runner);
 	_gsPickUpdate();
+	_gsTeamUpdate(runner);
 	_gsFoeUpdate(runner);
 	_gsBackdropUpdate(runner);
 	_gsBgmUpdate(runner);
@@ -2942,6 +3760,12 @@ static void _drawFrame(struct mGUIRunner* runner, bool faded) {
 		}
 		ctrFlushBatch();
 	}
+	if (gsTeamShown && !faded) {
+		C3D_FrameDrawOn(bottomScreen);
+		ctrSetViewportSize(320, 240, true);
+		gsFontPrintOutlined(runner->params.font, 314, GS_TEAM_Y + 20, 0xFF000000, 0xFFFFFFFF, "Equipo...");
+		ctrFlushBatch();
+	}
 	if (gsFoeShown && !faded) {
 		C3D_FrameDrawOn(bottomScreen);
 		ctrSetViewportSize(320, 240, true);
@@ -2992,6 +3816,9 @@ static void _drawFrame(struct mGUIRunner* runner, bool faded) {
 		};
 		gsFontPrintOutlined(runner->params.font, GS_ENC_BTN_X + GS_ENC_BTN_W - 6, gsRewY + 22, 0xFF000000, gsRewardMode ? 0xFF30D0FF : 0xFFFFFFFF, rewLabels[gsUiEnglish][gsRewardMode]);
 		ctrFlushBatch();
+	}
+	if (gsTeamOpen && !faded) {
+		_gsTeamDraw(runner);
 	}
 }
 
@@ -4355,7 +5182,7 @@ int main(int argc, char* argv[]) {
 				.nStates = 2
 			},
 			{
-				.title = "Music, enemies, backdrop",
+				.title = "Music, enemies, team...",
 				.data = GUI_V_S("gsExtras"),
 				.submenu = 0,
 				.state = 0,
