@@ -385,6 +385,20 @@ bool mCoreSaveStateNamed(struct mCore* core, struct VFile* vf, int flags) {
 	size_t stateSize = core->stateSize(core);
 
 	core->saveExtraState(core, &extdata);
+#ifdef __3DS__
+	{
+		// Golden Sun 3D: the characters' own records (platform/3ds/main.c).
+		extern size_t gsStateExtraSave(const void** data);
+		const void* data;
+		size_t size = gsStateExtraSave(&data);
+		void* copy = size ? malloc(size) : NULL;
+		if (copy) {
+			memcpy(copy, data, size);
+			struct mStateExtdataItem item = { .size = size, .data = copy, .clean = free };
+			mStateExtdataPut(&extdata, EXTDATA_GS_FORMS, &item);
+		}
+	}
+#endif
 	if (flags & SAVESTATE_METADATA) {
 		uint64_t* creationUsec = malloc(sizeof(*creationUsec));
 		if (creationUsec) {
@@ -546,6 +560,14 @@ bool mCoreLoadStateNamed(struct mCore* core, struct VFile* vf, int flags) {
 	mappedMemoryFree(state, core->stateSize(core));
 
 	core->loadExtraState(core, &extdata);
+#ifdef __3DS__
+	if (success) {
+		extern void gsStateExtraLoad(const void* data, size_t size);
+		struct mStateExtdataItem forms;
+		bool have = mStateExtdataGet(&extdata, EXTDATA_GS_FORMS, &forms);
+		gsStateExtraLoad(have ? forms.data : NULL, have ? forms.size : 0);
+	}
+#endif
 
 	unsigned width, height;
 	core->currentVideoSize(core, &width, &height);

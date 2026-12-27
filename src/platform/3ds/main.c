@@ -302,19 +302,30 @@ static bool gsLeaderBack[GS_LEADER_FRAMES_MAX];
 #define GS_SKIN_ASSETS 0x680000
 #define GS_SKIN_COLOURS 0x203A8
 #define GS_SKIN_SLOT 0x8800 // a character's: 20 pointers and the frames
-#define GS_SKIN_ROOM (GS_LEADER_CHARS * GS_SKIN_SLOT + 0x1000)
-static const struct { const char* name; uint16_t battle; uint8_t colours; uint8_t field; } gsSkins[] = {
-	{ "sin disfraz", 0, 0, 0 },
-	{ "Alex", 0, 0, 0x39 }, { "Link", 0, 0, 0xDC }, { "Saturos", 0x279, 0, 0 }, { "Menardi", 0x27A, 0, 0 },
-	{ "Karst", 0x238, 0, 0x17 }, { "Agatio", 0x23F, 0, 0x21 }, { "Briggs", 0x234, 0, 0 }, { "Moapa", 0x242, 0, 0 },
-	{ "Star Magician", 0x220, 0, 0 }, { "Azart", 0x280, 0, 0 }, { "Asesino", 0x218, 3, 0 }, { "Sentinel", 0x22A, 0, 0 },
-	{ "Valukar", 0x230, 0, 0 }, { "Armadura", 0x223, 0, 0 }, { "Sirena", 0x25E, 0, 0 }, { "Arpia", 0x24D, 0, 0 },
-	{ "Minotauro", 0x226, 0, 0 }, { "Hombre lobo", 0x227, 1, 0 }, { "Lagarto", 0x276, 0, 0 }, { "Gargola", 0x256, 0, 0 },
-	{ "Golem", 0x24E, 0, 0 }, { "Esqueleto", 0x26F, 0, 0 }, { "Momia", 0x228, 0, 0 }, { "Goblin", 0x225, 0, 0 },
-	{ "Fenix", 0x222, 0, 0 }, { "Dragon", 0x20E, 4, 0 }, { "Bestia roja", 0x215, 0, 0 }, { "Hombre bestia", 0, 0, 0x2A },
-	{ "Raton", 0, 0, 0x16 }, { "Sabio", 0, 0, 0x23 }, { "Guerrero rojo", 0, 0, 0xEF }, { "Guardia", 0, 0, 0xE7 },
-	{ "Dama azul", 0, 0, 0x1F }, { "Bailarina", 0, 0, 0x3F }, { "Cocinero", 0, 0, 0xD4 }, { "Marinero", 0, 0, 0xE0 },
-	{ "Minero", 0, 0, 0xD7 }, { "Anciano", 0, 0, 0x38 }, { "Enmascarado", 0, 0, 0x2E }, { "Turbante rojo", 0, 0, 0x1A },
+#define GS_SKIN_FACES (GS_LEADER_CHARS * GS_SKIN_SLOT + 0x1000)
+#define GS_SKIN_ROOM (GS_SKIN_FACES + 0xC000)
+// The faces (dialogs, menus, the battle's commands): asset 0x1D6, a list of
+// 16-bit offsets (0-6 and 8 the characters'; 7 is Alex), each to 16 colours and the 32x32
+// pixels as places in a list where the last colour used goes first.
+#define GS_FACES 0x1D6
+#define GS_FACES_SIZE 0x8A00
+#define GS_FACE_MAX 0x400
+#define GS_FACE_OF(C) ((C) < 7 ? (C) : 8)
+// (foe: the enemy whose name, level and attacks it has; 1 a set of ours.
+// face: the dialogs' one; without one it is cut from the drawing, at its head.)
+static const struct { const char* name; uint16_t battle; uint8_t colours; uint8_t field; uint16_t foe; uint8_t face, headX, headY; } gsSkins[] = {
+	{ "sin disfraz", 0, 0, 0, 0 }, { "Alex", 0, 0, 0x39, 1, 23 }, { "Link", 0, 0, 0xDC, 0 }, { "Saturos", 0x279, 0, 0, 0x162, 21 },
+	{ "Menardi", 0x27A, 0, 0, 0x164, 22 }, { "Karst", 0x238, 0, 0x17, 0x73, 67 }, { "Agatio", 0x23F, 0, 0x21, 0x70, 68 }, { "Briggs", 0x234, 0, 0, 0x50, 58 },
+	{ "Moapa", 0x242, 0, 0, 0x6A, 54 }, { "Caballero", 0x241, 0, 0, 0x6C }, { "Star Magician", 0x220, 0, 0, 0xA4, 0, 13, 2 }, { "Azart", 0x280, 0, 0, 0x156 },
+	{ "Asesino", 0x218, 3, 0, 0x98 }, { "Sentinel", 0x22A, 0, 0, 0 }, { "Valukar", 0x230, 0, 0, 0xD1, 0, 27, 2 }, { "Armadura", 0x223, 0, 0, 0xD4 },
+	{ "Espectro", 0x221, 0, 0, 0xD7 }, { "Sirena", 0x25E, 0, 0, 0x119 }, { "Arpia", 0x24D, 0, 0, 0x116, 0, 26, 6 }, { "Minotauro", 0x226, 0, 0, 0xC5 },
+	{ "Hombre lobo", 0x227, 1, 0, 0x93 }, { "Lagarto", 0x276, 0, 0, 0x14A }, { "Gargola", 0x256, 0, 0, 0x134, 0, 14, 6 }, { "Golem", 0x24E, 0, 0, 0x13A },
+	{ "Esqueleto", 0x26F, 0, 0, 0xF8 }, { "Momia", 0x228, 0, 0, 0x8D }, { "Goblin", 0x225, 0, 0, 0x7B }, { "Quimera", 0x253, 0, 0, 0x143, 0, 30, 4 },
+	{ "Cerbero", 0x25C, 0, 0, 0x13E, 0, 28, 14 }, { "Fenix", 0x222, 0, 0, 0xBC, 0, 30, 22 }, { "Dragon azul", 0x20E, 0, 0, 0xBF, 0, 32, 4 }, { "Bestia roja", 0x215, 0, 0, 0, 0, 30, 12 },
+	{ "Hombre bestia", 0, 0, 0x2A, 0, 55 }, { "Raton", 0, 0, 0x16, 0 }, { "Sabio", 0, 0, 0x23, 0 }, { "Guerrero rojo", 0, 0, 0xEF, 0 },
+	{ "Guardia", 0, 0, 0xE7, 0 }, { "Dama azul", 0, 0, 0x1F, 0 }, { "Bailarina", 0, 0, 0x3F, 0 }, { "Cocinero", 0, 0, 0xD4, 0 },
+	{ "Marinero", 0, 0, 0xE0, 0 }, { "Minero", 0, 0, 0xD7, 0 }, { "Anciano", 0, 0, 0x38, 0 }, { "Enmascarado", 0, 0, 0x2E, 0 },
+	{ "Turbante rojo", 0, 0, 0x1A, 0, 53 },
 };
 #define GS_SKINS ((int) (sizeof(gsSkins) / sizeof(*gsSkins)))
 // Each one's body record; the weapons' follow it.
@@ -322,7 +333,9 @@ static const uint16_t gsSkinBody[GS_LEADER_CHARS + 1] = { 0x1EA, 0x1EF, 0x1F4, 0
 static struct mGUIRunner* gsSkinRunner;
 static bool gsSkinOk = false;
 static uint32_t gsSkinRoom;
+static bool gsSkinFresh = false; // a ROM just loaded
 static uint8_t gsSkin[GS_LEADER_CHARS]; // the ones in use
+static int gsSkinMode = 1; // 0 only drawn, 1 with its attacks, 2 its level and stats too
 static uint8_t gsSkinBuilt[GS_LEADER_CHARS]; // what each slot holds
 static uint8_t gsSkinFieldBuilt = 0, gsSkinFieldPacking = 0;
 
@@ -330,6 +343,15 @@ static uint32_t _gsRom32(const uint8_t* rom, uint32_t at) {
 	uint32_t v;
 	memcpy(&v, rom + at, 4);
 	return v;
+}
+
+static uint32_t _gsFormIn16(const uint8_t* at) {
+	return at[0] | (at[1] << 8);
+}
+
+static void _gsFormOut16(uint8_t* at, uint32_t v) {
+	at[0] = v;
+	at[1] = v >> 8;
 }
 
 // The game's two compressions; the size, or 0.
@@ -591,6 +613,151 @@ static uint32_t _gsSkinField(struct GBA* gba, int id) {
 	return 0x08000000 + at;
 }
 
+// A face cut from a skin's drawing, in the game's format; its size, or 0.
+static int _gsSkinFace(struct GBA* gba, int c, int skin, uint8_t* out) {
+	const uint8_t* rom = (const uint8_t*) gba->memory.rom;
+	static const uint8_t start[8] = { 0x1F, 0, 0xDF, 1, 0xFF, 3, 0xE0, 3 };
+	const uint8_t* colours = rom + (memcmp(rom + 0x17B14, start, 8) ? 0x17B3C : 0x17B10);
+	if (memcmp(colours + 4, start, 8)) {
+		return 0;
+	}
+	static uint8_t px[64 * 64];
+	memset(px, 0, sizeof(px));
+	uint32_t at = _gsRom32(rom, gsSkinRoom + c * GS_SKIN_SLOT) & 0x01FFFFFF;
+	int p = 0, i, j, x, y;
+	for (; p < 64 * 64 && at < gba->memory.romSize && rom[at]; ++at) {
+		if (rom[at] > 0xDF) {
+			p += rom[at] - 0xDF;
+		} else {
+			px[p++] = rom[at];
+		}
+	}
+	int left = gsSkins[skin].headX, top = gsSkins[skin].headY;
+	if (!top) {
+		// The highest 20 lines' middle.
+		int sum = 0, n = 0, first = -1;
+		for (i = 0; i < 64 * 64 && (first < 0 || i < (first + 20) * 64); ++i) {
+			if (px[i]) {
+				first = first < 0 ? i / 64 : first;
+				sum += i % 64;
+				++n;
+			}
+		}
+		if (!n) {
+			return 0;
+		}
+		left = sum / n - 16;
+		top = first - 1;
+	}
+	left = left < 0 ? 0 : left > 32 ? 32 : left;
+	top = top < 0 ? 0 : top > 32 ? 32 : top;
+	// Its 14 most used colours (0 is clear in a sprite, 1 the background).
+	uint16_t uses[0xE0] = { 0 };
+	uint8_t pick[16] = { 0 }, to[0xE0] = { 1 };
+	for (y = 0; y < 32; ++y) {
+		for (x = 0; x < 32; ++x) {
+			++uses[px[(top + y) * 64 + left + x]];
+		}
+	}
+	int n = 2;
+	for (; n < 16; ++n) {
+		int best = 0;
+		for (i = 1; i < 0xE0; ++i) {
+			if (uses[i] && !to[i] && (!best || uses[i] > uses[best])) {
+				best = i;
+			}
+		}
+		if (!best) {
+			break;
+		}
+		pick[n] = best;
+		to[best] = n;
+	}
+	for (i = 1; i < 0xE0; ++i) {
+		int c1 = _gsFormIn16(colours + i * 2), far = 1 << 30;
+		for (j = 2; uses[i] && !to[i] && j < n; ++j) {
+			int c2 = _gsFormIn16(colours + pick[j] * 2);
+			int r = (c1 & 31) - (c2 & 31), g = ((c1 >> 5) & 31) - ((c2 >> 5) & 31), b = ((c1 >> 10) & 31) - ((c2 >> 10) & 31);
+			if (r * r + 2 * g * g + b * b < far) {
+				far = r * r + 2 * g * g + b * b;
+				uses[0] = j;
+			}
+		}
+		if (uses[i] && !to[i]) {
+			to[i] = uses[0];
+		}
+	}
+	memset(out, 0, 32);
+	_gsFormOut16(out + 2, 0x3D08); // a dark blue
+	for (i = 2; i < n; ++i) {
+		memcpy(out + i * 2, colours + pick[i] * 2, 2);
+	}
+	static const struct { uint8_t bits; uint16_t code; } codes[17] = { // first bit lowest
+		{ 1, 0 }, { 3, 1 }, { 4, 5 }, { 4, 13 }, { 4, 3 }, { 4, 11 }, { 4, 7 }, { 6, 15 }, { 6, 47 }, { 6, 31 }, { 8, 63 }, { 8, 191 },
+		{ 8, 127 }, { 10, 255 }, { 10, 767 }, { 10, 511 }, { 10, 1023 }
+	};
+	uint8_t list[16];
+	for (i = 0; i < 16; ++i) {
+		list[i] = i;
+	}
+	uint32_t buf = 0;
+	int have = 0, size = 32;
+	for (i = 0; i <= 32 * 32; ++i) {
+		int k = 16;
+		if (i < 32 * 32) {
+			const uint8_t v = to[px[(top + i / 32) * 64 + left + i % 32]];
+			for (k = 0; list[k] != v; ++k) {
+			}
+			memmove(list + 1, list, k);
+			list[0] = v;
+		}
+		buf |= (uint32_t) codes[k].code << have;
+		for (have += codes[k].bits; have >= 8; have -= 8, buf >>= 8) {
+			if (size >= GS_FACE_MAX - 4) {
+				return 0;
+			}
+			out[size++] = buf;
+		}
+	}
+	out[size++] = buf;
+	return size;
+}
+
+// The characters' faces: the list's copy with theirs changed, from the first
+// skin on.
+static void _gsSkinFaces(struct GBA* gba) {
+	uint8_t* rom = (uint8_t*) gba->memory.rom;
+	uint8_t* copy = rom + gsSkinRoom + GS_SKIN_FACES;
+	uint8_t* own = copy + GS_FACES_SIZE + GS_LEADER_CHARS * GS_FACE_MAX; // the characters' offsets as they were
+	uint32_t at = 0x08000000 + gsSkinRoom + GS_SKIN_FACES, was = _gsRom32(rom, GS_SKIN_ASSETS + GS_FACES * 4);
+	int c;
+	for (c = 0; c < GS_LEADER_CHARS && !gsSkin[c]; ++c) {
+	}
+	if (was != at) {
+		if (c == GS_LEADER_CHARS) {
+			return;
+		}
+		const uint8_t* list = rom + (was & 0x01FFFFFF);
+		if ((was & 0x01FFFFFF) + GS_FACES_SIZE > gba->memory.romSize || list[0] != 0xC0 || list[1] || _gsFormIn16(list + 90 * 2) != 0x8570) {
+			return; // another list
+		}
+		memcpy(copy, list, GS_FACES_SIZE);
+		for (c = 0; c < GS_LEADER_CHARS; ++c) {
+			memcpy(own + c * 2, list + GS_FACE_OF(c) * 2, 2);
+		}
+		memcpy(rom + GS_SKIN_ASSETS + GS_FACES * 4, &at, 4);
+	}
+	for (c = 0; c < GS_LEADER_CHARS; ++c) {
+		uint32_t to = _gsFormIn16(own + c * 2);
+		if (gsSkins[gsSkin[c]].face) {
+			to = _gsFormIn16(copy + gsSkins[gsSkin[c]].face * 2);
+		} else if (gsSkin[c] && _gsSkinFace(gba, c, gsSkin[c], copy + GS_FACES_SIZE + c * GS_FACE_MAX)) {
+			to = GS_FACES_SIZE + c * GS_FACE_MAX;
+		}
+		_gsFormOut16(copy + GS_FACE_OF(c) * 2, to);
+	}
+}
+
 // The battle sprites' records, for the next battle, and the sprites up now.
 static void _gsSkinBattle(struct GBA* gba) {
 	if (!gsSkinOk) {
@@ -599,6 +766,7 @@ static void _gsSkinBattle(struct GBA* gba) {
 	uint8_t* rom = (uint8_t*) gba->memory.rom;
 	uint32_t want[GS_SKIN_LAST - GS_SKIN_FIRST + 1];
 	int c, i;
+	static uint8_t faces[GS_LEADER_CHARS]; // whose are in
 	for (c = 0; c < GS_LEADER_CHARS; ++c) {
 		if (gsSkin[c] && gsSkinBuilt[c] != gsSkin[c]) {
 			if (_gsSkinBuild(gba, c, gsSkin[c])) {
@@ -615,6 +783,12 @@ static void _gsSkinBattle(struct GBA* gba) {
 			want[i - GS_SKIN_FIRST] = at;
 			memcpy(rom + GS_SKIN_RECORDS + i * 0x14 + 12, &at, 4);
 		}
+	}
+	const uint32_t list = _gsRom32(rom, GS_SKIN_ASSETS + GS_FACES * 4);
+	if (memcmp(faces, gsSkin, sizeof(faces)) || (gsSkinFresh && list != 0x08000000 + gsSkinRoom + GS_SKIN_FACES)) {
+		memcpy(faces, gsSkin, sizeof(faces));
+		_gsSkinFaces(gba);
+		gsSkinFresh = false;
 	}
 	if ((gba->memory.io[0] & 7) != 1) {
 		return;
@@ -648,6 +822,7 @@ static void _gsSkinSave(struct GBA* gba) {
 		fprintf(f, "%s\n", gsSkins[gsSkin[c]].name);
 	}
 	if (f) {
+		fprintf(f, "%d\n", gsSkinMode);
 		fclose(f);
 	}
 }
@@ -703,9 +878,12 @@ static void _gsSkinSetup(struct GBA* gba, uint32_t end) {
 		}
 	}
 	if (f) {
+		if (fscanf(f, "%d", &k) == 1 && k >= 0 && k <= 2) {
+			gsSkinMode = k;
+		}
 		fclose(f);
 	}
-	gsSkinOk = true;
+	gsSkinOk = gsSkinFresh = true;
 	_gsSkinBattle(gba);
 }
 
@@ -1634,6 +1812,8 @@ static void _setup(struct mGUIRunner* runner) {
 	runner->core->setAudioBufferSize(runner->core, AUDIO_SAMPLES);
 }
 
+static void _gsFormSetup(struct GBA* gba);
+
 static void _gameLoaded(struct mGUIRunner* runner) {
 	switch (runner->core->platform(runner->core)) {
 #ifdef M_CORE_GBA
@@ -1805,6 +1985,7 @@ static void _gameLoaded(struct mGUIRunner* runner) {
 		gsLeaderSprite = leader == 1 || leader == 2;
 		gsLeaderIsaacSpecial = leader == 2;
 		_gsLeaderSetup(runner);
+		_gsFormSetup(runner->core->board);
 	}
 	{
 		extern bool gsAutoFrameskip;
@@ -2920,10 +3101,12 @@ static void _gsEncUpdate(struct mGUIRunner* runner) {
 #define GS_TEAM_FLAGS 0x40
 #define GS_TEAM_RECORD 0x14C
 #define GS_TEAM_X 210
-#define GS_TEAM_Y 80
+#define GS_TEAM_Y (gsTeamBattle ? 108 : 80)
 static bool gsTeamShown = false;
 static uint8_t gsTeamPick[GS_LEADER_CHARS];
 static int gsTeamCount = 0;
+static bool gsTeamBattle = false; // opened in a battle: only skins
+static int gsTeamMode = 1;
 static uint8_t gsTeamSkin[GS_LEADER_CHARS]; // the panel's, until Done
 static uint8_t gsTeamValid = 0;
 static bool gsTeamChanged = false; // the file is there
@@ -2931,6 +3114,341 @@ static uint8_t gsTeamWas[1 + GS_LEADER_CHARS], gsTeamSet; // before (flags, orde
 
 static uint8_t* _gsTeamRecord(struct GBA* gba, int c) {
 	return (uint8_t*) gba->memory.wram + (gsL.gs2 ? 0x520 : 0x500) + c * GS_TEAM_RECORD;
+}
+
+// What a skin brings besides the drawing, only while a battle lasts: the
+// enemy's name and attacks (mode 1), its level and stats too (mode 2). The
+// characters' records hold it from the first enemy alive until the last one
+// falls (or the field is back), so that the experience, the levels and what
+// they teach, and every save, are the character's own. The record as it was
+// goes in the save states made meanwhile. Seen in the game: a new class
+// builds the Psynergy list again; the stats come from the base ones, by the
+// class's tenths, and at most 1999 HP; +14 is the HP left, in 1/0x4000.
+#define GS_FORM_MOVES 8
+struct GSFormHero {
+	uint8_t on, skin, mode, moves;
+	uint16_t move[GS_FORM_MOVES];
+	uint16_t hp, pp, maxHp, maxPp; // as put
+	uint8_t was[0x58]; // the record up to the Psynergy list
+	uint32_t list[32];
+};
+static struct GSForms {
+	char tag[4];
+	struct GSFormHero hero[GS_LEADER_CHARS];
+} gsForms;
+static uint32_t gsFormFoes, gsFormAbilities, gsFormClasses; // ROM offsets; 0: no forms in this game
+
+static void _gsFormSetup(struct GBA* gba) {
+	static const uint32_t at[2][3] = { { 0xB9E7C, 0xB7C14, 0xC15F4 }, { 0xC2E88, 0xC0C20, 0xCA600 } };
+	const uint8_t* rom = (const uint8_t*) gba->memory.rom;
+	int i;
+	gsFormFoes = 0;
+	for (i = 0; i < 2 && gsSkinOk; ++i) {
+		// Saturos's 3000 HP and first attack, Attack's row and the first
+		// class's tenths tell them.
+		const uint8_t* foe = rom + at[i][0] + 0x4C * (0x162 - 8);
+		static const uint8_t attack[4] = { 1, 0x83, 4, 0 }, squire[6] = { 11, 8, 11, 10, 11, 10 };
+		if (_gsFormIn16(foe + 0x10) == 3000 && _gsFormIn16(foe + 0x2E) == 0x200 && !memcmp(rom + at[i][1] + 12, attack, 4) &&
+		    !memcmp(rom + at[i][2] + 84 + 8, squire, 6)) {
+			gsFormFoes = at[i][0];
+			gsFormAbilities = at[i][1];
+			gsFormClasses = at[i][2];
+			break;
+		}
+	}
+}
+
+// The attacks a character can use: not Attack and Defend, which have their
+// own commands, nor what only makes sense on the enemies' side.
+static int _gsFormMoves(struct GBA* gba, int skin, uint16_t* move) {
+	static const uint16_t water[GS_FORM_MOVES] = { 0x1D, 0x19, 0x20, 0x22, 0x26, 0x29, 0x5E, 0x60 }; // Alex
+	static const uint16_t never[] = { 0x1F2, 0x2D5, 0x2D6, 0x2D8, 0x2D9, 0x2DA };
+	int i, j, n = 0;
+	for (i = 0; i < GS_FORM_MOVES; ++i) {
+		unsigned id = gsSkins[skin].foe == 1 ? water[i] :
+		    _gsFormIn16((const uint8_t*) gba->memory.rom + gsFormFoes + 0x4C * (gsSkins[skin].foe - 8) + 0x2E + i * 2);
+		bool ok = id > 2 && id <= 0x2DE;
+		for (j = 0; j < n; ++j) {
+			ok = ok && move[j] != id;
+		}
+		for (j = 0; j < (int) (sizeof(never) / sizeof(*never)); ++j) {
+			ok = ok && never[j] != id;
+		}
+		if (ok) {
+			move[n++] = id;
+		}
+	}
+	return n;
+}
+
+static void _gsFormList(uint8_t* r, const struct GSFormHero* h) {
+	uint32_t list[32] = { 0 };
+	int i;
+	for (i = 0; i < h->moves; ++i) {
+		list[i] = 0x8000 | h->move[i];
+	}
+	memcpy(r + 0x58, list, sizeof(list));
+}
+
+#ifdef GS_PERF_LOG
+static int gsPgoAt;
+static void _gsFormLog(struct GBA* gba, int c, const char* what) {
+	const uint8_t* r = _gsTeamRecord(gba, c);
+	FILE* f = fopen("sdmc:/3ds/mgba/forms.log", "a");
+	int i;
+	if (!f) {
+		return;
+	}
+	fprintf(f, "%d %-7s %-14.14s Lv%d base", c, what, r, r[0xF]);
+	for (i = 0x10; i < 0x1E; i += 2) {
+		fprintf(f, " %u", (unsigned) _gsFormIn16(r + i));
+	}
+	fprintf(f, " %u now", r[0x1E]);
+	for (i = 0x34; i < 0x42; i += 2) {
+		fprintf(f, " %u", (unsigned) _gsFormIn16(r + i));
+	}
+	fprintf(f, " %u class %u exp %u list", r[0x42], r[0x129], (unsigned) (_gsFormIn16(r + 0x124) | (_gsFormIn16(r + 0x126) << 16)));
+	for (i = 0; i < 32; ++i) {
+		if (_gsFormIn16(r + 0x58 + i * 4)) {
+			fprintf(f, " %x", (unsigned) (_gsFormIn16(r + 0x58 + i * 4) & 0x3FFF));
+		}
+	}
+	fputs("\n", f);
+	fclose(f);
+}
+#else
+#define _gsFormLog(gba, c, what)
+#endif
+
+static void _gsFormApply(struct GBA* gba, int c, int skin, int mode) {
+	struct GSFormHero* h = &gsForms.hero[c];
+	uint8_t* r = _gsTeamRecord(gba, c);
+	const uint8_t* rom = (const uint8_t*) gba->memory.rom;
+	int i;
+	_gsFormLog(gba, c, "own");
+	h->moves = _gsFormMoves(gba, skin, h->move);
+	h->on = 1;
+	h->skin = skin;
+	h->mode = mode;
+	memcpy(h->was, r, sizeof(h->was));
+	memcpy(h->list, r + 0x58, sizeof(h->list));
+	memset(r, 0, 15);
+	strncpy((char*) r, gsSkins[skin].name, 14);
+	if (h->moves) { // (some have only Attack: the character keeps his)
+		_gsFormList(r, h);
+	}
+	if (mode == 2 && gsSkins[skin].foe > 1) {
+		const uint8_t* foe = rom + gsFormFoes + 0x4C * (gsSkins[skin].foe - 8);
+		const uint8_t* tenths = rom + gsFormClasses + 84 * r[0x129] + 8;
+		r[0xF] = foe[0xF];
+		uint32_t v[6]; // HP, PP, attack, defense, agility, luck
+		for (i = 0; i < 6; ++i) {
+			v[i] = i < 5 ? _gsFormIn16(foe + (i < 2 ? 0x10 + i * 2 : 0x10 + i * 2)) : foe[0x1A];
+			if (i < 2 && v[i] > 1999) {
+				v[i] = 1999;
+			}
+			if (i == 1 && v[i] < _gsFormIn16(r + 0x36)) {
+				continue; // (some have none: the character's own then)
+			}
+			uint32_t base = tenths[i] ? (v[i] * 10 + tenths[i] - 1) / tenths[i] : v[i];
+			if (i < 2) {
+				_gsFormOut16(r + 0x10 + i * 2, base);
+				uint32_t max = _gsFormIn16(r + 0x34 + i * 2), now = _gsFormIn16(r + 0x38 + i * 2);
+				_gsFormOut16(r + 0x34 + i * 2, v[i]);
+				uint32_t left = max ? (now * v[i] + max / 2) / max : 0;
+				_gsFormOut16(r + 0x38 + i * 2, now && !left ? 1 : left);
+				_gsFormOut16(r + 0x14 + i * 2, v[i] ? left * 0x4000 / v[i] : 0);
+			} else if (i < 5) {
+				_gsFormOut16(r + 0x18 + (i - 2) * 2, base);
+				_gsFormOut16(r + 0x3C + (i - 2) * 2, v[i]);
+			} else {
+				r[0x1E] = base > 99 ? 99 : base;
+				r[0x42] = v[i];
+			}
+		}
+		// The elements' power and resistance, as the character of that level.
+		for (i = 0; i < 8; ++i) {
+			uint32_t power = 60 + foe[0xF] * 2;
+			if (_gsFormIn16(r + 0x24 + i * 2) < power) {
+				_gsFormOut16(r + 0x24 + i * 2, power);
+			}
+			if (_gsFormIn16(r + 0x48 + i * 2) < power) {
+				_gsFormOut16(r + 0x48 + i * 2, power);
+			}
+		}
+	}
+	h->maxHp = _gsFormIn16(r + 0x34);
+	h->maxPp = _gsFormIn16(r + 0x36);
+	h->hp = _gsFormIn16(r + 0x38);
+	h->pp = _gsFormIn16(r + 0x3A);
+	_gsFormLog(gba, c, "put");
+}
+
+static void _gsFormUndo(struct GBA* gba, int c) {
+	struct GSFormHero* h = &gsForms.hero[c];
+	uint8_t* r = _gsTeamRecord(gba, c);
+	int i;
+	_gsFormLog(gba, c, "end");
+	memcpy(r, h->was, 15);
+	if (h->moves) {
+		memcpy(r + 0x58, h->list, sizeof(h->list));
+	}
+	if (h->mode == 2 && gsSkins[h->skin].foe > 1) {
+		uint32_t max[2] = { _gsFormIn16(r + 0x34), _gsFormIn16(r + 0x36) }, now[2] = { _gsFormIn16(r + 0x38), _gsFormIn16(r + 0x3A) };
+		memcpy(r + 0xF, h->was + 0xF, 0x58 - 0xF);
+		for (i = 0; i < 2; ++i) {
+			uint32_t mine = _gsFormIn16(h->was + 0x34 + i * 2), left = _gsFormIn16(h->was + 0x38 + i * 2);
+			// Untouched since then (the game may have put the maximum again): as it was.
+			const uint32_t putMax = i ? h->maxPp : h->maxHp, put = i ? h->pp : h->hp;
+			if (max[i] && now[i] * putMax != put * max[i] && !(now[i] == max[i] && put == putMax)) {
+				left = (now[i] * mine + max[i] / 2) / max[i];
+				left = now[i] && !left ? 1 : left > mine ? mine : left;
+			}
+			_gsFormOut16(r + 0x38 + i * 2, left);
+			_gsFormOut16(r + 0x14 + i * 2, mine ? left * 0x4000 / mine : 0);
+		}
+	}
+	h->on = 0;
+	_gsFormLog(gba, c, "back");
+}
+
+// The game built his list again (another class): that is what he gets back,
+// without what the class teaches over his own level; the attacks return.
+static void _gsFormRebuilt(struct GBA* gba, int c) {
+	struct GSFormHero* h = &gsForms.hero[c];
+	uint8_t* r = _gsTeamRecord(gba, c);
+	const uint8_t* teach = (const uint8_t*) gba->memory.rom + gsFormClasses + 84 * r[0x129] + 0x10;
+	uint32_t list[32];
+	int i, j, n = 0;
+	memcpy(list, r + 0x58, sizeof(list));
+	for (i = 0; i < 32 && i < h->moves && (list[i] & 0x3FFF) == h->move[i]; ++i) {
+	}
+	if (!h->moves || (i == h->moves && !list[i])) {
+		return;
+	}
+	_gsFormLog(gba, c, "rebuilt");
+	memset(h->list, 0, sizeof(h->list));
+	for (i = 0; i < 32; ++i) {
+		bool early = false;
+		for (j = 0; j < 16; ++j) {
+			early |= (list[i] & 0x3FFF) == _gsFormIn16(teach + j * 4) && _gsFormIn16(teach + j * 4 + 2) > h->was[0xF];
+		}
+		if (list[i] && !early) {
+			h->list[n++] = list[i];
+		}
+	}
+	_gsFormList(r, h);
+}
+
+static bool _gsFormFoesUp(struct GBA* gba) {
+	uint32_t units;
+	memcpy(&units, (const uint8_t*) gba->memory.iwram + 0xD8, 4);
+	if ((units >> 24) != 2 || (units & 0xFFFFFF) + 6 * GS_TEAM_RECORD > 0x40000) {
+		return false;
+	}
+	const uint8_t* u = (const uint8_t*) gba->memory.wram + (units & 0x3FFFF);
+	int i;
+	for (i = 0; i < 6; ++i, u += GS_TEAM_RECORD) {
+		if (u[0] && _gsFormIn16(u + 0x34) && _gsFormIn16(u + 0x38)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static void _gsFormUpdate(struct mGUIRunner* runner) {
+	static int field = 0, commands = 0;
+	static bool won = false; // since the last field: the enemies' records are no longer to be trusted
+	int c;
+	bool any = false;
+	if (runner->core->platform(runner->core) != mPLATFORM_GBA || !gsL.gs2 || !gsLeaderOk || !gsFormFoes) {
+		return;
+	}
+	struct GBA* gba = runner->core->board;
+	const bool battle = (gba->memory.io[0] & 7) == 1;
+	field = battle ? 0 : field + 1;
+	commands = battle && ((const uint8_t*) gba->memory.wram)[gsUiGame.phase] == 2 ? commands + 1 : 0;
+	won = won && field < 20;
+	for (c = 0; c < GS_LEADER_CHARS; ++c) {
+		any |= gsForms.hero[c].on || (gsSkin[c] && gsSkinMode && gsSkins[gsSkin[c]].foe);
+	}
+	if (!any || (!battle && field < 20)) {
+		return; // (an animation may leave the battle's mode for a moment)
+	}
+	// The game uses the enemies' memory again once they are down: after that
+	// only a turn's commands say there is a fight (the enemy list's).
+	const bool up = battle && _gsFormFoesUp(gba);
+	const bool fight = up && (!won || commands > 30);
+	won = battle && !fight && (won || !up);
+#ifdef GS_PERF_LOG
+	static bool wasUp = false;
+	if (up != wasUp) {
+		wasUp = up;
+		FILE* f = fopen("sdmc:/3ds/mgba/forms.log", "a");
+		uint32_t units;
+		memcpy(&units, (const uint8_t*) gba->memory.iwram + 0xD8, 4);
+		if (f) {
+			fprintf(f, "%d: foes %s at %08lX, mode %d phase %d:", gsPgoAt, up ? "up" : "down", (unsigned long) units, gba->memory.io[0] & 7,
+			        ((const uint8_t*) gba->memory.wram)[gsUiGame.phase]);
+			for (c = 0; c < 6 && (units >> 24) == 2 && (units & 0xFFFFFF) < 0x3E000; ++c) {
+				const uint8_t* u = (const uint8_t*) gba->memory.wram + (units & 0x3FFFF) + c * GS_TEAM_RECORD;
+				fprintf(f, " %.10s %u/%u", u[0] >= 32 ? (const char*) u : "-", (unsigned) _gsFormIn16(u + 0x38), (unsigned) _gsFormIn16(u + 0x34));
+			}
+			fputs("\n", f);
+			fclose(f);
+		}
+	}
+	if (field == 20 || field == 600) {
+		for (c = 0; c < GS_LEADER_CHARS; ++c) {
+			if (gsSkin[c]) {
+				_gsFormLog(gba, c, "field");
+			}
+		}
+	}
+#endif
+	const uint8_t joined = ((const uint8_t*) gba->memory.wram)[GS_TEAM_FLAGS];
+	for (c = 0; c < GS_LEADER_CHARS; ++c) {
+		struct GSFormHero* h = &gsForms.hero[c];
+		if (h->on && strncmp((const char*) _gsTeamRecord(gba, c), gsSkins[h->skin].name, 14)) {
+			h->on = 0; // a reset, a save loaded, another game: not the record it was put in
+		}
+		const int skin = fight && gsSkinOk && gsSkinMode && ((joined >> c) & 1) && gsSkins[gsSkin[c]].foe ? gsSkin[c] : 0;
+		if (h->on && (h->skin != skin || h->mode != gsSkinMode)) {
+			_gsFormUndo(gba, c);
+		}
+		if (skin && !h->on) {
+			_gsFormApply(gba, c, skin, gsSkinMode);
+		} else if (h->on) {
+			_gsFormRebuilt(gba, c);
+		}
+	}
+}
+
+// Save states (src/core/serialize.c): what to put in one, and what came.
+size_t gsStateExtraSave(const void** data) {
+	int c;
+	for (c = 0; c < GS_LEADER_CHARS; ++c) {
+		if (gsForms.hero[c].on) {
+			memcpy(gsForms.tag, "GSF1", 4);
+			*data = &gsForms;
+			return sizeof(gsForms);
+		}
+	}
+	return 0;
+}
+
+void gsStateExtraLoad(const void* data, size_t size) {
+	memset(&gsForms, 0, sizeof(gsForms));
+	if (data && size == sizeof(gsForms) && !memcmp(data, "GSF1", 4)) {
+		memcpy(&gsForms, data, size);
+		int c;
+		for (c = 0; c < GS_LEADER_CHARS; ++c) {
+			struct GSFormHero* h = &gsForms.hero[c];
+			if (h->skin >= GS_SKINS || h->moves > GS_FORM_MOVES) {
+				h->on = 0;
+			}
+		}
+	}
 }
 
 static void _gsTeamPath(struct GBA* gba, char* path, size_t len) {
@@ -2942,6 +3460,7 @@ static void _gsTeamRead(struct GBA* gba) {
 	int c, i;
 	gsTeamValid = 0;
 	memcpy(gsTeamSkin, gsSkin, sizeof(gsTeamSkin));
+	gsTeamMode = gsSkinMode;
 	for (c = 0; c < GS_LEADER_CHARS; ++c) {
 		const uint8_t* r = _gsTeamRecord(gba, c);
 		if (r[0] >= 0x20 && r[0xF] >= 1 && r[0xF] <= 99 && (r[0x34] | r[0x35])) {
@@ -3046,7 +3565,8 @@ static void _gsTeamRestore(struct GBA* gba) {
 static void _gsTeamSkins(struct GBA* gba, const uint8_t* skins) {
 	static const uint8_t none[GS_LEADER_CHARS];
 	skins = skins ? skins : none;
-	if (gsSkinOk && memcmp(gsSkin, skins, sizeof(gsSkin))) {
+	if (gsSkinOk && (memcmp(gsSkin, skins, sizeof(gsSkin)) || gsSkinMode != gsTeamMode)) {
+		gsSkinMode = gsTeamMode;
 		memcpy(gsSkin, skins, sizeof(gsSkin));
 		_gsSkinSave(gba);
 		_gsSkinBattle(gba);
@@ -3100,9 +3620,28 @@ static void _gsTeamUpdate(struct mGUIRunner* runner) {
 #ifdef GS_PERF_LOG
 	extern void gsTeamScript(struct GBA*);
 	gsTeamScript(gba);
+	{
+		// pgo_state.txt, "<frame>": a save state made in slot 9 then.
+		static int at = -1;
+		if (at < 0) {
+			FILE* f = fopen("sdmc:/3ds/mgba/pgo_state.txt", "r");
+			at = 0;
+			if (f) {
+				fscanf(f, "%d", &at);
+				fclose(f);
+			}
+		}
+		if (at && gsPgoAt == at) {
+			mCoreSaveState(runner->core, 9, SAVESTATE_SCREENSHOT | SAVESTATE_SAVEDATA | SAVESTATE_CHEATS | SAVESTATE_RTC | SAVESTATE_METADATA);
+		}
+	}
 #endif
+	const bool battle = (gba->memory.io[0] & 7) == 1;
+	// In a battle, while it takes commands and none of its lists is up.
+	const bool commands = battle && gsSkinOk && ew[gsUiGame.phase] == 2 && gsFrameReq.layout != 3 && !gsFoeWalk;
 	if (!gsTeamOpen) {
-		gsTeamShown = gsEncButton && !ew[gsUiGame.menu];
+		gsTeamBattle = battle;
+		gsTeamShown = battle ? commands && gsRewShown : gsEncButton && !ew[gsUiGame.menu];
 		if (gsPickFirst && gsTeamContains(gsPickX, gsPickY)) {
 			_gsTeamRead(gba);
 			gsTeamOpen = gsTeamCount;
@@ -3110,7 +3649,7 @@ static void _gsTeamUpdate(struct mGUIRunner* runner) {
 		}
 		return;
 	}
-	if ((gba->memory.io[0] & 7) == 1 || ew[gsUiGame.menu] || (ew[gsUiGame.mapId] | (ew[gsUiGame.mapId + 1] << 8)) < 2) {
+	if (battle != gsTeamBattle || (battle && !commands) || ew[gsUiGame.menu] || (ew[gsUiGame.mapId] | (ew[gsUiGame.mapId + 1] << 8)) < 2) {
 		gsTeamOpen = false; // a battle, a menu or the title came up
 		return;
 	}
@@ -3128,31 +3667,73 @@ static void _gsTeamUpdate(struct mGUIRunner* runner) {
 	if (!gsPickFirst) {
 		return;
 	}
-	if (gsPickY >= GS_TEAM_BUTTONS) {
+	if (gsPickY < GS_TEAM_TOP && gsFormFoes) {
+		gsTeamMode = (gsTeamMode + 1) % 3;
+	} else if (gsPickY >= GS_TEAM_BUTTONS) {
 		int button = gsPickX / 107;
-		if (button == 0 && (gsTeamChanged || _gsTeamAnySkin())) {
-			_gsTeamRestore(gba);
+		if (button == 0 && ((gsTeamChanged && !battle) || _gsTeamAnySkin())) {
+			if (!battle) {
+				_gsTeamRestore(gba);
+			}
 			_gsTeamSkins(gba, NULL);
 		} else if (button == 2 && gsTeamCount) {
-			_gsTeamApply(gba);
+			if (!battle) {
+				_gsTeamApply(gba);
+			}
 			_gsTeamSkins(gba, gsTeamSkin);
 		} else if (button != 1) {
 			return;
 		}
 		gsTeamOpen = false;
 		gsTeamTouch = true;
-	} else if (cell) {
+	} else if (cell && !battle) {
 		_gsTeamToggle(c);
 	}
 }
 
 #ifdef GS_PERF_LOG
-static int gsPgoAt;
 // Scripted (sdmc:/3ds/mgba/pgo_team.txt, "<characters> <frame to restore> <skins...>"):
 // the panel opens at frame 60, the characters go in at 120, Done at 300.
+// pgo_moves.txt, "<ability in hex> x3": the only one of characters 4, 5 and 6 in
+// a battle's state; forms.log says when the phase (2 commands, 1 actions) changes.
+static void gsMovesScript(struct GBA* gba) {
+	static int state = -1, was = -1;
+	static unsigned move[3];
+	int i;
+	if (state < 0) {
+		FILE* f = fopen("sdmc:/3ds/mgba/pgo_moves.txt", "r");
+		state = f && fscanf(f, "%x %x %x", &move[0], &move[1], &move[2]) == 3;
+		if (f) {
+			fclose(f);
+		}
+	}
+	if (!state || (gba->memory.io[0] & 7) != 1) {
+		return;
+	}
+	if (state == 1 && gsPgoAt > 60) {
+		state = 2;
+		for (i = 0; i < 3; ++i) {
+			uint8_t* r = _gsTeamRecord(gba, 4 + i);
+			memset(r + 0x58, 0, 32 * 4);
+			_gsFormOut16(r + 0x58, 0x8000 | move[i]);
+		}
+	}
+	const int phase = ((const uint8_t*) gba->memory.wram)[gsUiGame.phase];
+	if (phase != was) {
+		was = phase;
+		FILE* f = fopen("sdmc:/3ds/mgba/forms.log", "a");
+		if (f) {
+			fprintf(f, "%d: phase %d\n", gsPgoAt, phase);
+			fclose(f);
+		}
+	}
+}
+
 void gsTeamScript(struct GBA* gba) {
+	gsMovesScript(gba);
 	static char want[16];
 	static uint8_t skins[GS_LEADER_CHARS];
+	static int scriptMode = 0;
 	static int back = 0, at = -1;
 	if (at < 0) {
 		FILE* f = fopen("sdmc:/3ds/mgba/pgo_team.txt", "r");
@@ -3162,6 +3743,10 @@ void gsTeamScript(struct GBA* gba) {
 			for (c = 0; c < GS_LEADER_CHARS && fscanf(f, "%d", &skin) == 1; ++c) {
 				skins[c] = skin >= 0 && skin < GS_SKINS ? skin : 0;
 			}
+			if (fscanf(f, "%d", &gsTeamMode) != 1) {
+				gsTeamMode = 0;
+			}
+			scriptMode = gsTeamMode;
 			fclose(f);
 		}
 		at = 0;
@@ -3170,13 +3755,24 @@ void gsTeamScript(struct GBA* gba) {
 		return;
 	}
 	if ((gba->memory.io[0] & 7) == 1 && gsPgoAt > 60) {
-		_gsTeamSkins(gba, skins); // a battle's state
+		gsTeamMode = scriptMode;
+		if (gsPgoAt < 400) {
+			_gsTeamSkins(gba, skins); // a battle's state
+		} else if (back < 0 && gsPgoAt == 400) {
+			_gsTeamRead(gba); // the panel in a battle, to look at it
+			gsTeamOpen = gsTeamBattle = true;
+		} else if (back < 0 && gsPgoAt == 700) {
+			gsTeamSkin[4] = 23; // and used
+			gsTeamMode = 2;
+			_gsTeamSkins(gba, gsTeamSkin);
+			gsTeamOpen = false;
+		}
 	}
 	if (!gsEncTracking) {
 		return;
 	}
 	++at;
-	if (at == 60 || (back && at == back)) {
+	if (at == 60 || (back > 0 && at == back)) {
 		_gsTeamRead(gba);
 		gsTeamOpen = true;
 	} else if (at == 120) {
@@ -3186,11 +3782,12 @@ void gsTeamScript(struct GBA* gba) {
 			_gsTeamToggle((*c - '0') & 7);
 		}
 		memcpy(gsTeamSkin, skins, sizeof(gsTeamSkin));
+		gsTeamMode = scriptMode;
 	} else if (at == 300) {
 		_gsTeamApply(gba);
 		_gsTeamSkins(gba, gsTeamSkin);
 		gsTeamOpen = false;
-	} else if (back && at == back + 120) {
+	} else if (back > 0 && at == back + 120) {
 		_gsTeamRestore(gba);
 		_gsTeamSkins(gba, NULL);
 		gsTeamOpen = false;
@@ -3220,6 +3817,9 @@ static void _gsTeamDraw(struct mGUIRunner* runner) {
 	C3D_FrameDrawOn(bottomScreen);
 	ctrSetViewportSize(320, 240, true);
 	_gsTeamRect(0xF0281810, 0, 0, 320, 240);
+	if (gsFormFoes) {
+		_gsTeamRect(0xFF704060, 4, 2, 312, 23);
+	}
 	int c, i;
 	uint8_t at[GS_LEADER_CHARS] = { 0 };
 	for (i = 0; i < gsTeamCount; ++i) {
@@ -3232,7 +3832,7 @@ static void _gsTeamDraw(struct mGUIRunner* runner) {
 			_gsTeamRect(color, 4 + (c & 1) * 158, GS_TEAM_TOP + (c >> 1) * (GS_TEAM_CELL_H + 2), GS_TEAM_CELL_W, GS_TEAM_CELL_H);
 		}
 	}
-	const bool can[3] = { gsTeamChanged || _gsTeamAnySkin(), true, gsTeamCount > 0 };
+	const bool can[3] = { (gsTeamChanged && !gsTeamBattle) || _gsTeamAnySkin(), true, gsTeamCount > 0 };
 	for (i = 0; i < 3; ++i) {
 		_gsTeamRect(can[i] ? 0xFF806040 : 0xFF403830, 4 + i * 106, GS_TEAM_BUTTONS + 2, 100, 32);
 	}
@@ -3240,7 +3840,7 @@ static void _gsTeamDraw(struct mGUIRunner* runner) {
 		if (!((gsTeamValid >> c) & 1)) {
 			continue;
 		}
-		const uint8_t* r = _gsTeamRecord(gba, c);
+		const uint8_t* r = gsForms.hero[c].on ? gsForms.hero[c].was : _gsTeamRecord(gba, c);
 		int x = 4 + (c & 1) * 158, y = GS_TEAM_TOP + (c >> 1) * (GS_TEAM_CELL_H + 2) + (gsSkinOk ? 18 : 28);
 		char text[16];
 		u32 color = at[c] ? 0xFFFFFFFF : 0xFFA0A0A0;
@@ -3265,7 +3865,8 @@ static void _gsTeamDraw(struct mGUIRunner* runner) {
 		gsFontPrintOutlined(font, 54 + i * 106 + gsFontWidthLatin1(font, buttons[i]) / 2, GS_TEAM_BUTTONS + 25, 0xFF000000,
 		                    can[i] ? 0xFFFFFFFF : 0xFF808080, buttons[i]);
 	}
-	const char* title = gsL.gs2 ? "Toca en orden: 4 pelean" : "Toca en orden (hasta 4)";
+	static const char* const modes[3] = { "< Modo: solo dibujo >", "< Modo: equilibrado >", "< Modo: completo >" };
+	const char* title = gsFormFoes ? modes[gsTeamMode] : gsL.gs2 ? "Toca en orden: 4 pelean" : "Toca en orden (hasta 4)";
 	gsFontPrintOutlined(font, 160 + gsFontWidthLatin1(font, title) / 2, 20, 0xFF000000, 0xFFFFFFFF, title);
 	ctrFlushBatch();
 }
@@ -3276,6 +3877,7 @@ static void _prepareForFrame(struct mGUIRunner* runner) {
 	_gsEncUpdate(runner);
 	_gsPickUpdate();
 	_gsTeamUpdate(runner);
+	_gsFormUpdate(runner);
 	_gsFoeUpdate(runner);
 	_gsBackdropUpdate(runner);
 	_gsBgmUpdate(runner);
