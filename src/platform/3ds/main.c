@@ -674,8 +674,13 @@ static bool _gsEncOnlyContains(int x, int y) {
 }
 
 // For gs-minimap.c: a touch on either label isn't a minimap zoom.
+#ifdef GS_PERF_LOG
+static bool gsBgmContains(int x, int y);
+#else
+#define gsBgmContains(X, Y) false
+#endif
 bool gsEncButtonContains(int x, int y) {
-	return _gsEncOnlyContains(x, y) || _gsRewButtonContains(x, y);
+	return gsBgmContains(x, y) || _gsEncOnlyContains(x, y) || _gsRewButtonContains(x, y);
 }
 
 static void _gsXferSetup(const char* code, size_t romSize) {
@@ -1900,6 +1905,162 @@ static bool _gsTitleLift(mColor* frame, uint16_t* spriteRows) {
 	return true;
 }
 
+#ifdef GS_PERF_LOG
+// Battle and world map music chosen by touch, to measure each theme (measurement
+// builds; The Lost Age, whose ROM also carries Golden Sun's). Its sound driver is m4a:
+// the song table and the music player's structures are at the addresses
+// GSRecomp's notes give, the same in the Spanish and English ROMs. A theme is
+// started as the driver's own MPlayStart does, between frames, only while the
+// player isn't being worked on (its ident word); whatever
+// theme of a list the game starts gives way to the one chosen in that list.
+#define GS_BGM_TABLE 0x1C4530
+#define GS_BGM_PLAYER 0x6A90
+struct GsBgmSong {
+	uint16_t song;
+	const char* name;
+};
+static const struct GsBgmSong gsBgmBattle[] = {
+	{ 0, "la del juego" }, { 49, "Jenna / Nadia" }, { 50, "Felix" }, { 51, "Sin adeptos" }, { 52, "Jefe" }, { 53, "Dragones" },
+	{ 54, "Doom Dragon" }, { 55, "Vs. (cable)" }, { 56, "Barco" }, { 57, "Agatio y Karst" }, { 76, "Colosso" }, { 750, "Isaac / Hans" },
+	{ 751, "Saturos" }, { 752, "Jefe (GS1)" }, { 753, "Saturos y Menardi" }, { 754, "Dragon Fusion" },
+};
+static const struct GsBgmSong gsBgmMap[] = {
+	{ 0, "la del juego" }, { 42, "Mapa (GS2)" }, { 43, "Mapa (GS2, 2)" }, { 41, "Barco (GS2)" }, { 742, "Mapa (GS1)" }, { 741, "Mar de Karagol (GS1)" },
+};
+static const struct {
+	const struct GsBgmSong* songs;
+	int count;
+	int y; // its label's touch area, 26 high
+} gsBgmLists[2] = {
+	{ gsBgmBattle, sizeof(gsBgmBattle) / sizeof(*gsBgmBattle), 54 },
+	{ gsBgmMap, sizeof(gsBgmMap) / sizeof(*gsBgmMap), 2 },
+};
+#define GS_BGM_X 100
+static int gsBgmChoice[2] = { 0, 0 };
+static int gsBgmShown = -1; // the list on screen
+
+static uint32_t _gsBgmHeader(const struct GBA* gba, int song) {
+	const uint8_t* rom = (const uint8_t*) gba->memory.rom;
+	uint32_t at = GS_BGM_TABLE + song * 8, header, player;
+	if (at + 8 > gba->memory.romSize) {
+		return 0;
+	}
+	memcpy(&header, rom + at, 4);
+	memcpy(&player, rom + at + 4, 4);
+	uint32_t off = header - GBA_BASE_ROM0;
+	if ((player & 0xFFFF) != 1 || off + 8 + 10 * 4 > gba->memory.romSize || !rom[off] || rom[off] > 10) {
+		return 0;
+	}
+	return header;
+}
+
+static bool _gsBgmStart(struct GBA* gba, uint32_t header) {
+	uint8_t* ew = (uint8_t*) gba->memory.wram;
+	uint8_t* info = ew + GS_BGM_PLAYER;
+	const uint8_t* song = (const uint8_t*) gba->memory.rom + (header - GBA_BASE_ROM0);
+	uint32_t ident, tracks, tone;
+	memcpy(&ident, info + 0x34, 4);
+	memcpy(&tracks, info + 0x2C, 4);
+	memcpy(&tone, song + 4, 4);
+	if (ident != 0x68736D53 || (tracks >> 24) != 2 || info[8] > 10 || (tracks & 0x3FFFF) + info[8] * 0x50 > GBA_SIZE_EWRAM) {
+		return false;
+	}
+	static const uint16_t d = 150, u = 256;
+	memset(info + 4, 0, 4);
+	memcpy(info, &header, 4);
+	memcpy(info + 0x30, &tone, 4);
+	info[9] = song[2];
+	memset(info + 0x0C, 0, 4);
+	memcpy(info + 0x1C, &d, 2);
+	memcpy(info + 0x20, &d, 2);
+	memcpy(info + 0x1E, &u, 2);
+	memset(info + 0x22, 0, 4);
+	int i;
+	for (i = 0; i < info[8]; ++i) {
+		uint8_t* track = ew + (tracks & 0x3FFFF) + i * 0x50;
+		// Its notes off: each channel's status and its link to the track.
+		uint32_t chan;
+		memcpy(&chan, track + 0x20, 4);
+		int guard;
+		for (guard = 0; chan && guard < 16; ++guard) {
+			uint8_t* c = (chan >> 24) == 2 ? ew + (chan & 0x3FFFF) : (chan >> 24) == 3 ? (uint8_t*) gba->memory.iwram + (chan & 0x7FFF) : NULL;
+			if (!c || (chan & 0x3FFFF) > 0x3FF00) {
+				break;
+			}
+			int psg = c[1] & 7;
+			if (c[0] && psg) { // the driver's CgbOscOff
+				static const uint16_t off[5][2] = { { 0, 0 }, { 0x62, 0x64 }, { 0x68, 0x6C }, { 0x70, 0 }, { 0x78, 0x7C } };
+				if (psg <= 4) {
+					GBAIOWrite(gba, off[psg][0], psg == 3 ? 0 : 0x0800);
+					if (off[psg][1]) {
+						GBAIOWrite(gba, off[psg][1], 0x8000);
+					}
+				}
+			}
+			c[0] = 0;
+			memset(c + 0x2C, 0, 4);
+			memcpy(&chan, c + 0x34, 4);
+		}
+		memset(track + 0x20, 0, 4);
+		track[0] = 0;
+		if (i < song[0]) {
+			track[0] = 0xC0;
+			memcpy(track + 0x40, song + 8 + i * 4, 4);
+		}
+	}
+	return true;
+}
+
+static bool gsBgmContains(int x, int y) {
+	return gsBgmShown >= 0 && x >= GS_BGM_X && y >= gsBgmLists[gsBgmShown].y && y < gsBgmLists[gsBgmShown].y + 26;
+}
+
+static void _gsBgmUpdate(struct mGUIRunner* runner) {
+	gsBgmShown = -1;
+	if (runner->core->platform(runner->core) != mPLATFORM_GBA || !gsUiGame.on || !gsEncCounter) {
+		return;
+	}
+	struct GBA* gba = runner->core->board;
+	const struct GBACartridge* cart = (const struct GBACartridge*) gba->memory.rom;
+	if (!cart || !gsRomIsGs2((const char*) &cart->id, gba->memory.romSize)) {
+		return;
+	}
+	// The list of what plays now (neither: the victory, a town, a silence).
+	uint32_t now;
+	memcpy(&now, (const uint8_t*) gba->memory.wram + GS_BGM_PLAYER, 4);
+	int l, i;
+	for (l = 0; l < 2 && gsBgmShown < 0; ++l) {
+		for (i = 1; i < gsBgmLists[l].count; ++i) {
+			if (now && now == _gsBgmHeader(gba, gsBgmLists[l].songs[i].song)) {
+				gsBgmShown = l;
+				break;
+			}
+		}
+	}
+	static bool touching = false;
+	bool touched = (hidKeysHeld() & KEY_TOUCH) && !touching;
+	touching = hidKeysHeld() & KEY_TOUCH;
+	if (gsBgmShown < 0) {
+		return;
+	}
+	l = gsBgmShown;
+	if (touched) {
+		touchPosition touch;
+		hidTouchRead(&touch);
+		if (gsBgmContains(touch.px, touch.py)) {
+			// The left half goes back, the right one on.
+			gsBgmChoice[l] = (gsBgmChoice[l] + (touch.px < (GS_BGM_X + 320) / 2 ? gsBgmLists[l].count - 1 : 1)) % gsBgmLists[l].count;
+		}
+	}
+	if (gsBgmChoice[l]) {
+		uint32_t want = _gsBgmHeader(gba, gsBgmLists[l].songs[gsBgmChoice[l]].song);
+		if (want && now != want) {
+			_gsBgmStart(gba, want);
+		}
+	}
+}
+#endif
+
 // Every frame: the random battles label (shown in the field and on the world
 // map: past the start menu, map 1, and not in battle, mode 1), its touch,
 // and with battles off the counter kept at 0.
@@ -1952,6 +2113,9 @@ static void _prepareForFrame(struct mGUIRunner* runner) {
 	_gsLeaderUpdate(runner);
 	_gsXferUpdate(runner);
 	_gsEncUpdate(runner);
+#ifdef GS_PERF_LOG
+	_gsBgmUpdate(runner);
+#endif
 	gsTopFrozen = false;
 	activeOutputTexture ^= 1;
 	if (gsUiGame.on && (gsUiFieldStyle || gsUiBattleStyle)) {
@@ -2433,6 +2597,17 @@ static void _drawFrame(struct mGUIRunner* runner, bool faded) {
 		}
 		ctrFlushBatch();
 	}
+#ifdef GS_PERF_LOG
+	if (gsBgmShown >= 0 && !faded) {
+		C3D_FrameDrawOn(bottomScreen);
+		ctrSetViewportSize(320, 240, true);
+		int choice = gsBgmChoice[gsBgmShown];
+		char line[64];
+		snprintf(line, sizeof(line), "< Musica: %s >", gsBgmLists[gsBgmShown].songs[choice].name);
+		gsFontPrintOutlined(runner->params.font, 314, gsBgmLists[gsBgmShown].y + 20, 0xFF000000, choice ? 0xFF30D0FF : 0xFFFFFFFF, line);
+		ctrFlushBatch();
+	}
+#endif
 	// The random battles switch (gsEncButton): green ON, yellow 50%, orange
 	// 25%, red OFF, outlined so it reads over the minimap.
 	if (gsEncButton && !faded) {
@@ -2572,6 +2747,14 @@ void gsPgoFrame(struct mGUIRunner* runner) {
 #else
 		extern void gsDeterminismStart(int slot);
 		gsDeterminismStart(gsPgoSlot);
+		FILE* song = fopen("sdmc:/3ds/mgba/pgo_song.txt", "r");
+		if (song) {
+			int battle = 0, map = 0;
+			fscanf(song, "%d %d", &battle, &map);
+			gsBgmChoice[0] = battle > 0 && battle < gsBgmLists[0].count ? battle : 0;
+			gsBgmChoice[1] = map > 0 && map < gsBgmLists[1].count ? map : 0;
+			fclose(song);
+		}
 #endif
 	}
 	gsEncMode = gsPgoMode == 'x' || gsPgoMode == 'k' ? 0 : 1;
