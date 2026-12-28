@@ -1471,7 +1471,7 @@ void gsUiDraw(C3D_RenderTarget* target);
 // 20, all the way out; the picture (gsDepthIn) from 0 to 10 in. The sprites
 // never go behind the picture.
 enum { GS_DEPTH_OUT, GS_DEPTH_IN, GS_DEPTH_HALF };
-#define GS_DEPTH_SPRITES 12
+#define GS_DEPTH_SPRITES 6
 #define GS_DEPTH_PICTURE 8
 static int gsDepthOut = GS_DEPTH_SPRITES - 10, gsDepthIn = GS_DEPTH_PICTURE; // tenths; the first below 0 is in
 static void _gsDepthSetup(const struct mCoreConfig* config) {
@@ -2733,7 +2733,7 @@ static void _gsPickUpdate(void) {
 
 // The backdrop of the battles, changed while they go on: its
 // picture (an asset of the ROM: 128 colours, then 256x120 pixels as steps
-// between neighbours) goes to BG3's tiles and to the palette, in VRAM and in
+// between neighbours) goes to BG1's tiles and to the palette, in VRAM and in
 // the battle's own copy, and its number where the battle keeps it, for when an
 // animation brings it back. Only while the screen is as the battle left it.
 // Golden Sun's backdrops are among The Lost Age's, under other numbers.
@@ -2888,7 +2888,7 @@ static void _gsBackdropUpdate(struct mGUIRunner* runner) {
 	}
 	uint32_t context;
 	memcpy(&context, (const uint8_t*) gba->memory.iwram + game->context, 4);
-	if ((context >> 24) != 2 || (context & 3) || (context &= 0x3FFFF) > GBA_SIZE_EWRAM - 0x800 || io[0x0E >> 1] != 0xA80A ||
+	if ((context >> 24) != 2 || (context & 3) || (context &= 0x3FFFF) > GBA_SIZE_EWRAM - 0x800 || (io[0x0A >> 1] & ~3) != 0x1F80 ||
 	    memcmp(&gba->video.palette[GS_BD_COLOUR], (const uint8_t*) gba->memory.wram + context + game->palette, 256)) {
 		return;
 	}
