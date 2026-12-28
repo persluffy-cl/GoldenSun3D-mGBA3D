@@ -925,6 +925,8 @@ static void gsDumpDetRun(void) {
 		fprintf(f, "  native dbg: fade calls=%u codeMiss=%u unusable=%u noStep=%u (r0=%08X r1=%08X) mixClip=%u\n", gsFadeDbg[0], gsFadeDbg[1],
 			gsFadeDbg[2], gsFadeDbg[3], (unsigned) gsFadeDbgAddr[0], (unsigned) gsFadeDbgAddr[1], gsMixClipPasses);
 #ifdef GS_PERF_LOG
+		extern void gsNativeCounters(FILE* f);
+		gsNativeCounters(f);
 		extern unsigned gsPsgRuns[5];
 		fprintf(f, "  psg (session): runs=%u playing ch1=%u ch2=%u ch3=%u ch4=%u\n", gsPsgRuns[0], gsPsgRuns[1], gsPsgRuns[2],
 			gsPsgRuns[3], gsPsgRuns[4]);

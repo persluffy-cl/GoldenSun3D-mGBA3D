@@ -1327,6 +1327,184 @@ static bool _genRun(struct ARMCore* cpu, struct GBA* gba) {
 	return true;
 }
 
+// A draw routine's prologue whole, from its push to its first row or to its
+// end if nothing of the picture shows: the arguments fetched, the picture
+// clipped to the canvas (its size patched in by the game), the first row's
+// unaligned pixels counted. Four forms (plain, flipped across, down, both),
+// each also with the adding blends' constant. Hundreds of sparks a frame are
+// little more than this. Returns 0 (not known, or it could reach the next
+// event: the generic steps), 1 at the row op, 2 at the routine's end.
+#define GS_PRO_REST 32 // words after the form's own
+enum { GS_PRO_PLAIN, GS_PRO_ACROSS, GS_PRO_DOWN, GS_PRO_BOTH };
+static const uint8_t gsProHead[4] = { 1, 3, 4, 3 };
+static const uint32_t gsProSig[2][4] = {
+	{ 0xE20B768Du, 0x5E82A409u, 0xB4871269u, 0xDDAAE48Fu },
+	{ 0x85A2E35Bu, 0xF8D5FD97u, 0x7E6C21BDu, 0x7BFDBD11u },
+};
+unsigned gsBlendPrologues = 0;
+
+static int _prologueRun(struct ARMCore* cpu, struct GBA* gba) {
+	const uint32_t pc = cpu->gprs[ARM_PC] - WORD_SIZE_ARM;
+	const uint32_t off = pc & (GBA_SIZE_IWRAM - 1);
+	const uint32_t sp = cpu->gprs[ARM_SP];
+	const uint32_t spOff = sp & (GBA_SIZE_IWRAM - 1);
+	if (!gsnIwram(pc) || (pc & 3) || off > GBA_SIZE_IWRAM - 48 * 4 || !gsnIwram(sp) || (sp & 3) || spOff < 32 || spOff > GBA_SIZE_IWRAM - 8 ||
+	    (spOff > off && spOff - 32 < off + 48 * 4) || !gsnUsable(cpu, gba)) {
+		return 0;
+	}
+	uint32_t* iwram = (uint32_t*) gba->memory.iwram;
+	const uint32_t* w = &iwram[off >> 2];
+	const bool adds = w[3] == 0xE3A0A040u;
+	const uint32_t own = w[adds ? 6 : 3];
+	const int form = own == 0xE3A06000u ? GS_PRO_PLAIN : own == 0xE0816004u ? GS_PRO_ACROSS : own == 0xE2456001u ? GS_PRO_DOWN : GS_PRO_BOTH;
+	const int q = 3 + 3 * adds + gsProHead[form];
+	const uint32_t* e = &w[q];
+	uint32_t h = GS_SIG_SEED;
+	int i;
+	for (i = 0; i < q + 5; ++i) {
+		h = gsSigStep(h, w[i]);
+	}
+	h = gsSigStep(gsSigStep(gsSigStep(h, e[5] & ~0xFFFu), e[6] & ~0xFFFu), e[7]);
+	h = gsSigStep(h, e[8] & 0xFF000000u);
+	for (i = 9; i < 15; ++i) {
+		h = gsSigStep(h, e[i]);
+	}
+	h = gsSigStep(gsSigStep(gsSigStep(gsSigStep(h, e[15] & ~0xFFFu), e[16]), e[17] & ~0xFFFu), e[18]);
+	h = gsSigStep(h, e[19] & 0xFF000000u);
+	for (i = 20; i < GS_PRO_REST; ++i) {
+		h = gsSigStep(h, e[i]);
+	}
+	if (h != gsProSig[adds][form] || ((e[5] ^ e[6]) & 0xFFF) || ((e[15] ^ e[17]) & 0xFFF) || ((e[8] - e[19] - 11) & 0xFFFFFF)) {
+		return 0;
+	}
+	const int32_t tall = ROR(e[5] & 0xFF, ((e[5] >> 8) & 15) * 2), wide = ROR(e[15] & 0xFF, ((e[15] >> 8) & 15) * 2);
+	struct GsNative b;
+	gsnBegin(&b, cpu, gba);
+	// (In IWRAM an instruction is a cycle, a taken branch two more; the stack too.)
+	if (b.p != 1 || b.ns || b.branch != 2 || b.cycles + 64 > cpu->nextEvent) {
+		return 0;
+	}
+	uint32_t* r = b.r;
+	uint32_t* args = &iwram[spOff >> 2];
+	uint32_t* saved = args - 8;
+	for (i = 0; i < 7; ++i) {
+		saved[i] = r[5 + i];
+	}
+	saved[7] = r[14];
+	++gsIwramWriteGen;
+	r[13] = sp - 32;
+	int32_t cycles = b.cycles + 9 + 1 + 4;
+	uint32_t w0 = args[0], h0 = args[1];
+	uint32_t from = r[1], x = r[2], y = r[3], skip, ip;
+	if (adds) {
+		r[10] = 0x40404040u;
+		cycles += 3;
+	}
+	switch (form) {
+	case GS_PRO_PLAIN:
+		skip = 0;
+		cycles += 1;
+		break;
+	case GS_PRO_ACROSS:
+		from += w0 - 1;
+		skip = w0 << 1;
+		cycles += 3;
+		break;
+	case GS_PRO_DOWN:
+		from += (h0 - 1) * w0;
+		skip = -w0 << 1;
+		cycles += 5 + gsnMulWait(w0);
+		break;
+	default:
+		from += w0 * h0 - 1;
+		skip = 0;
+		cycles += 4 + gsnMulWait(h0);
+		break;
+	}
+	// Above the canvas, and below it.
+	cycles += 5; // (rsbs and its three, and the compare's add)
+	if ((int32_t) -y >= 0) {
+		h0 += y;
+		from += (form >= GS_PRO_DOWN ? y : -y) * w0;
+		y = 0;
+		cycles += 1 + gsnMulWait(w0);
+	}
+	cycles += 4;
+	ip = y + h0;
+	if ((int32_t) ip > tall) {
+		h0 = tall - y;
+	}
+	int what = 1;
+	uint32_t lead = r[7];
+	if ((int32_t) h0 <= 0) {
+		cycles += 2;
+		gsnSubs(&b, h0, 0);
+		what = 2;
+		goto out;
+	}
+	// To its left, and to its right.
+	cycles += 5;
+	if ((int32_t) -x >= 0) {
+		w0 += x;
+		if (form & 1) {
+			skip += x;
+			from += x;
+		} else {
+			skip -= x;
+			from -= x;
+		}
+		x = 0;
+	}
+	cycles += 6;
+	ip = x + w0;
+	if ((int32_t) ip > wide) {
+		skip = form & 1 ? skip - (ip - wide) : skip + (ip - wide);
+		w0 = wide - x;
+	}
+	ip -= wide;
+	if ((int32_t) w0 <= 0) {
+		cycles += 2;
+		gsnSubs(&b, w0, 0);
+		what = 2;
+		goto out;
+	}
+	cycles += 2 + 6;
+	lead = x & 7;
+	if (lead) {
+		cycles += 4;
+		lead = 8 - lead;
+		uint32_t rest = gsnSubs(&b, w0, lead);
+		if (b.n != b.v) {
+			lead += rest;
+			rest = 0;
+		}
+		w0 = rest;
+	} else {
+		cycles += 2;
+		b.n = false;
+		b.z = true;
+		b.c = true;
+		b.v = false;
+	}
+	ip = x >> 3;
+	r[0] += (x & 7) + (ip << 6);
+	y <<= 3;
+	x = y + (h0 << 3);
+out:
+	r[1] = from;
+	r[2] = x;
+	r[3] = y;
+	r[4] = w0;
+	r[5] = h0;
+	r[6] = skip;
+	r[7] = lead;
+	r[12] = ip;
+	b.cycles = cycles;
+	gsnEnd(&b, cpu, what == 1 ? pc + (q + GS_PRO_REST) * 4 : pc + (q + 8 + 2) * 4 + ((int32_t) (e[8] << 8) >> 6));
+	++gsBlendPrologues;
+	return what;
+}
+
 static bool _codeMatches(struct GBA* gba, uint32_t base, const struct GsBlendSig* code) {
 	int words = code->words;
 	if ((base >> BASE_OFFSET) != GBA_REGION_IWRAM || (base & 3) ||
@@ -1471,7 +1649,7 @@ static void _logVariant(struct GBA* gba, uint32_t base) {
 // Called before ARM-mode steps (arm.c) at the entries below and at
 // gsBlendResumePc. Returns true when it ran at least one instruction; the
 // CPU is then where the interpreter would be.
-__attribute__((noinline)) bool gsTryBlendJump(struct ARMCore* cpu) {
+static bool _blendJump(struct ARMCore* cpu) {
 	uint32_t op = cpu->prefetch[0];
 	bool resume = (uint32_t) cpu->gprs[ARM_PC] == gsBlendResumePc;
 	bool push = op == GS_BLEND_PUSH && cpu->prefetch[1] == GS_BLEND_PUSH_NEXT;
@@ -1481,6 +1659,16 @@ __attribute__((noinline)) bool gsTryBlendJump(struct ARMCore* cpu) {
 	}
 	if (!gsHleBlendEnabled) {
 		return false;
+	}
+	if (!resume && push) {
+		// Its usual ways in one go, and on to the rows.
+		int what = _prologueRun(cpu, (struct GBA*) cpu->master);
+		if (what) {
+			if (what == 1) {
+				_blendJump(cpu);
+			}
+			return true;
+		}
 	}
 	if ((resume && gsBlendResumeGeneric) || (!resume && push)) {
 		// A draw routine's prologue.
@@ -1630,6 +1818,10 @@ __attribute__((noinline)) bool gsTryBlendJump(struct ARMCore* cpu) {
 	gsBlendSteps += steps;
 	++gsBlendEntries;
 	return true;
+}
+
+__attribute__((noinline)) bool gsTryBlendJump(struct ARMCore* cpu) {
+	return _blendJump(cpu);
 }
 
 /* Palette fade loops the battle code copies onto the stack (0x03007Bxx-

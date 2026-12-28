@@ -332,6 +332,15 @@ static void _gsTrAdd(uint32_t code) {
 	++gsHpDropped;
 }
 
+// What the natives have done since the start (train.log, perf_det.log).
+void gsNativeCounters(FILE* f) {
+	extern unsigned gsTriSpans, gsTriTexels, gsTriRowsRun, gsTriSetups, gsFlatRows, gsTilesDone, gsDeltaPixels, gsHalveBlocks, gsDarkenPasses;
+	extern unsigned gsFxEntries, gsBlendEntries, gsBlendUnits, gsBlendSteps, gsBlendGenericSteps, gsRunSteps, gsGs2Fmt2Runs, gsBlendPrologues;
+	fprintf(f, "natives: triRuns=%u triRows=%u texels=%u triSetups=%u flatRows=%u tiles=%u delta=%u halve=%u darken=%u fx=%u prologues=%u blendRuns=%u blendUnits=%u blendSteps=%u blendGeneric=%u runs=%u decomp=%u\n",
+	        gsTriSpans, gsTriRowsRun, gsTriTexels, gsTriSetups, gsFlatRows, gsTilesDone, gsDeltaPixels, gsHalveBlocks, gsDarkenPasses,
+	        gsFxEntries, gsBlendPrologues, gsBlendEntries, gsBlendUnits, gsBlendSteps, gsBlendGenericSteps, gsRunSteps, gsGs2Fmt2Runs);
+}
+
 static void _gsTrWrite(void) {
 	FILE* f = fopen("sdmc:/3ds/mgba/train.log", "w");
 	if (!f) {
@@ -349,7 +358,9 @@ static void _gsTrWrite(void) {
 	for (i = 0; i < 12; ++i) {
 		fprintf(f, " %lu", (unsigned long) gsTrHist[i]);
 	}
-	fprintf(f, "\n# slow frames' samples:\n");
+	fprintf(f, "\n");
+	gsNativeCounters(f);
+	fprintf(f, "# slow frames' samples:\n");
 	double total = gsHpTotal ? gsHpTotal : 1;
 	fprintf(f, "frontend %.2f%%\ncpu      %.2f%%\n", 100.0 * gsHpFrontCount / total, 100.0 * gsHpCpuCount / total);
 	for (i = 0; i < GS_HP_EVENTS && gsHpEvName[i]; ++i) {
