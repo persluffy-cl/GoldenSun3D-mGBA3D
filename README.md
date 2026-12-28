@@ -30,6 +30,7 @@ Necesitas una 3DS con [custom firmware (Luma3DS)](https://3ds.hacks.guide/) y FB
 
 **Para cualquier juego de GBA (mGBA 3D):**
 - **3D estereoscópico:** los fondos y los sprites se separan en capas a distinta profundidad. Funciona con el deslizador 3D de la consola.
+- **Profundidad regulable:** el 3D puede salir de la pantalla, hundirse hacia adentro o mitad y mitad, y eliges cuánto se mueven los sprites y el fondo.
 - Optimizaciones del emulador para la 3DS: el código del juego se emula más rápido, con perfil PGO y mejor distribución del código en memoria.
 
 **Golden Sun 3D (Golden Sun 1 y La Edad Perdida, ROM española o inglesa de USA/Europa):**
@@ -53,8 +54,14 @@ Necesitas una 3DS con [custom firmware (Luma3DS)](https://3ds.hacks.guide/) y FB
   - **"Recompensas"**: **x1 → x1.5 → x2 → x3 → x4**. Multiplica la experiencia y las monedas de cada batalla; el juego muestra los totales ya multiplicados. También en *Configure* → *Battle rewards*.
   - Para un ritmo tipo "modo historia", por ejemplo: **Batallas 25% + Recompensas x4** (cuatro veces menos batallas, el mismo nivel de personajes).
   - Si prefieres no ver los letreros: *Configure* → *Switches on bottom screen* → **Hide**. Los ajustes siguen funcionando y se cambian desde *Configure*.
+- **Música, enemigos, escenario y equipo, desde la pantalla inferior.** Vienen ocultos: se activan en *Configure* → *Music, enemies, team...* → **Show**. En cada letrero, tocar la mitad derecha avanza y la izquierda retrocede. Funcionan en español y en inglés.
+  - **"Música":** cambia el tema que suena, en batalla y también en mapas, pueblos y mazmorras. En La Edad Perdida están además los temas de Golden Sun 1.
+  - **"Escenario":** cambia el fondo de la batalla, incluso en medio de la pelea y sin perderla.
+  - **"Enemigos":** elige contra qué jefe será la próxima batalla aleatoria (Saturos y Menardi, Dragón Fusión, Deadbeard, Dullahan, Doom Dragon…). Se elige en el campo. Vuelve a *"los del juego"* para seguir la partida normal.
+  - **"Equipo..."**: quiénes pelean y en qué orden. En La Edad Perdida cada personaje puede además **disfrazarse** de otro o de un enemigo (Alex, Saturos, Menardi, Karst, Agatio, un golem…), con tres modos: solo el dibujo, con sus ataques, o también con su nivel y estadísticas. Los disfraces se pueden cambiar en plena batalla.
+  - Consejo: guarda la partida antes de probar jefes o equipos raros.
 - **Audio lento para Old 3DS:** cuando el juego no llega a velocidad completa, el audio puede ir con pausas, ralentizado o estirado.
-- Natives (código nativo escrito para las partes más pesadas del juego) que hacen correr **GS1 a velocidad completa en New 3DS**.
+- Natives (código nativo escrito para las partes más pesadas del juego) que hacen correr **GS1 a velocidad completa en New 3DS**, y La Edad Perdida casi siempre, también en las invocaciones.
 
 ### ¿Qué es Golden Sun Reloaded?
 
@@ -106,6 +113,10 @@ En los menús: **A** elige, **B** vuelve.
 | Random battles | On / 50% / 25% / Off | Batallas aleatorias; también con el letrero táctil "Batallas" de la pantalla inferior. |
 | Battle rewards | x1 / x1.5 / x2 / x3 / x4 | Experiencia y monedas por batalla; también con el letrero táctil "Recompensas". |
 | Switches on bottom screen | Show / Hide | Muestra u oculta los letreros "Batallas" y "Recompensas" (ocultos, los ajustes siguen activos). |
+| 3D depth | Out of the screen / Into the screen / Half and half | Hacia dónde va el 3D: hacia afuera, hacia adentro o las dos cosas (por defecto). |
+| Half and half: sprites | 100% in … At the screen … 100% out | En *Half and half*, dónde quedan los sprites (por defecto, 40% hacia adentro). |
+| Half and half: background | 0% … 100% in | En *Half and half*, cuánto se hunde el fondo (por defecto, 80%). |
+| Music, enemies, team... | Hide / Show | Letreros de música, enemigos, escenario y equipo (ver arriba). |
 | Field leader | Isaac / First in party / First, Isaac on stairs | Personaje que camina (ver arriba). |
 | Auto frameskip | Off / When slow | Salta cuadros cuando el juego va lento. |
 | Slow audio | Gaps / Slowed down / Stretched | Cómo suena cuando no llega a velocidad completa (recomendado: *Gaps*). |
@@ -116,11 +127,11 @@ Las opciones de Golden Sun no afectan a otros juegos.
 
 | Consola | Golden Sun 1 | La Edad Perdida | Otros juegos de GBA |
 |---|---|---|---|
-| New 3DS / New 2DS XL | ✅ Optimizado casi por completo: velocidad completa | 🟡 Optimización en proceso: casi completa | ✅ 3D genérico |
+| New 3DS / New 2DS XL | ✅ Optimizado casi por completo: velocidad completa | ✅ Casi siempre a velocidad completa; quedan bajones breves | ✅ 3D genérico |
 | Old 3DS / 2DS | 🟡 Optimización en proceso: ~20-27 fps (el audio lento ayuda) | ⏸️ Optimización en espera: funciona, pero más lento | 🟡 Según el juego |
 
 **Estado de la optimización:**
-- **New 3DS:** Golden Sun 1 es el único optimizado casi por completo. La Edad Perdida está en proceso.
+- **New 3DS:** Golden Sun 1 está optimizado casi por completo. La Edad Perdida va casi siempre a velocidad completa, en español y en inglés; quedan bajones breves.
 - **Old 3DS / 2DS:** estamos optimizando Golden Sun 1. La Edad Perdida queda en espera hasta terminar con GS1.
 
 Los cuatro juegos (GS1, La Edad Perdida, Reloaded y Reloaded 2) abren y se juegan en Old y New 3DS.
@@ -132,7 +143,7 @@ Los cuatro juegos (GS1, La Edad Perdida, Reloaded y Reloaded 2) abren y se juega
 | Golden Sun (España) | AGSS | `de0bdc889594b012cad213ca83707feb81ada28b` | ✅ Todo (incluidas las optimizaciones) |
 | Golden Sun: La Edad Perdida (España) | AGFS | — | ✅ Funciones de 3D e interfaz |
 | Golden Sun (USA, Europa) | AGSE | `5c4695205413df7db52b9a184815a07783999971` | ✅ 3D, interfaz y casi todas las optimizaciones |
-| Golden Sun: The Lost Age (USA, Europa) | AGFE | `b500663220cb9bf56b9f8e8c0c544f1d6fa3a824` | 🟡 3D e interfaz; todavía sin las optimizaciones de La Edad Perdida (más lento) |
+| Golden Sun: The Lost Age (USA, Europa) | AGFE | `b500663220cb9bf56b9f8e8c0c544f1d6fa3a824` | ✅ 3D, interfaz y optimizaciones |
 | Golden Sun Reloaded (parche aplicado) | AGSI | `a74fae720f6e30a4efe58699957a26dd713bc232` | 🟡 3D e interfaz; parte de las optimizaciones |
 | Golden Sun Reloaded 2 (parche aplicado) | AGFI | `bd9cad7f0dae74b664e67f3f2decbbb9a9856a6b` | 🟡 3D e interfaz |
 | Otras regiones | — | — | 🟡 3D genérico, sin las optimizaciones de Golden Sun |
@@ -195,7 +206,7 @@ El generador de natives (`tools/gs3d/gen_native.py`) traduce funciones Thumb del
 
 - **mGBA:** creado por **Vicki Pfau (endrift)** y sus colaboradores. Este proyecto es un fork de mGBA y mantiene su licencia, la **Mozilla Public License 2.0** (ver [LICENSE](LICENSE)). El README original de mGBA está en [README.mgba.md](README.mgba.md).
 - **Golden Sun** y **Golden Sun: La Edad Perdida:** © 2001–2002 **Nintendo / Camelot Software Planning**. Gracias por estos juegos.
-- **Golden Sun Recompiled (GSRecomp):** de **Shmargus** ([github.com/Shmargus/GSRecomp](https://github.com/Shmargus/GSRecomp)). Sus notas y tablas de direcciones sobre el contador de batallas aleatorias y el cálculo de experiencia y monedas de Golden Sun y La Edad Perdida hicieron posibles los letreros "Batallas" y "Recompensas". ¡Muchas gracias!
+- **Golden Sun Recompiled (GSRecomp):** de **Shmargus** ([github.com/Shmargus/GSRecomp](https://github.com/Shmargus/GSRecomp)). Sus notas y tablas de direcciones sobre el contador de batallas aleatorias, el cálculo de experiencia y monedas y las formaciones de enemigos hicieron posibles los letreros "Batallas", "Recompensas" y "Enemigos". ¡Muchas gracias!
 - **Golden Sun Reloaded y Reloaded 2:** hacks de **Caledor**, versiones más difíciles de Golden Sun y La Edad Perdida, junto a la comunidad [Golden Sun Hacking](http://forum.goldensunhacking.net/). Gracias por mantener vivo Golden Sun.
 - **devkitPro, libctru y citro3d:** las herramientas con las que se compila para 3DS.
 - **mGBA 3D / Golden Sun 3D:** [persluffy-cl](https://github.com/persluffy-cl).
@@ -213,7 +224,7 @@ Proyecto de fans, **sin fines de lucro y no afiliado a Nintendo, Camelot ni a lo
 
 > ⚠️ **Beta (v0.1).** Playable, not everything is polished yet. We need help testing it on more consoles and games.
 
-**Any GBA game (mGBA 3D):** stereoscopic 3D (backgrounds and sprites on separate depth layers, following the 3D slider), plus emulator speed-ups for the 3DS (faster CPU emulation, PGO profile, hot/cold code layout).
+**Any GBA game (mGBA 3D):** stereoscopic 3D (backgrounds and sprites on separate depth layers, following the 3D slider; the depth can come out of the screen, go into it or do both, and is adjustable), plus emulator speed-ups for the 3DS (faster CPU emulation, PGO profile, hot/cold code layout).
 
 **Golden Sun 3D (GS1 and The Lost Age, Spanish or English USA/Europe ROMs; UK copies are the same ROM):**
 - 3D title screen, with the "TM" replaced by our **"3D"** mark (also on the title menu and the bottom-screen logo in battles);
@@ -221,9 +232,14 @@ Proyecto de fans, **sin fines de lucro y no afiliado a Nintendo, Camelot ni a lo
 - floating battle effects and full-screen battle backgrounds;
 - **walk as another character:** the field sprite can be the first party member instead of Isaac (GS1) or Felix (The Lost Age). Reorder the party in the game's menu to choose. *Limitation:* animations that only exist for the hero (stairs, ladders, some scenes) have no equivalent, so Isaac shows up again there;
 - automatic Gold password transfer from GS1 to The Lost Age (also Reloaded → Reloaded 2). In GS1, touch the bottom-screen button on the title menu to open the hidden Send option and show the **Gold** password: it is copied to the SD. In The Lost Age, at the password transfer choose **Gold**, leave the password **empty** and press **Accept**: the saved password is used;
-- **random battles and battle rewards from the bottom screen:** in the field, touch "Batallas" to cycle random battles On / 50% / 25% / Off (story battles and bosses still happen), and "Recompensas" to multiply experience and coins x1 / x1.5 / x2 / x3 / x4 (also in *Configure*). For example, 25% + x4 means a quarter of the battles at the same character level. *Configure* → *Switches on bottom screen* → *Hide* removes the two labels (the settings stay on);
+- **random battles and battle rewards from the bottom screen:** in the field, touch "Battles" to cycle random battles On / 50% / 25% / Off (story battles and bosses still happen), and "Rewards" to multiply experience and coins x1 / x1.5 / x2 / x3 / x4 (also in *Configure*). For example, 25% + x4 means a quarter of the battles at the same character level. *Configure* → *Switches on bottom screen* → *Hide* removes the two labels (the settings stay on);
+- **music, enemies, backdrop and team from the bottom screen** (hidden by default: *Configure* → *Music, enemies, team...* → *Show*; touch a label's right half to go on, its left half to go back):
+  - *Music*: the song playing in battles, maps, towns and dungeons (The Lost Age also has Golden Sun's songs);
+  - *Backdrop*: the battle's background, even in the middle of the fight;
+  - *Enemies*: the boss the next random battle will be against, chosen in the field; go back to *"the game's"* to play on as usual;
+  - *Team...*: who fights and in what order. In The Lost Age each character can also wear another one's or an enemy's looks (Alex, Saturos, Menardi, Karst, Agatio, a golem…), looks only, with its attacks, or with its level and stats too, and change it in battle. Save before trying odd teams or bosses;
 - a slow-audio mode for the Old 3DS;
-- natives (native code for the game's heaviest routines) that run **GS1 at full speed on the New 3DS**.
+- natives (native code for the game's heaviest routines) that run **GS1 at full speed on the New 3DS**, and The Lost Age nearly always, summons included.
 
 **Golden Sun Reloaded:** *Golden Sun Reloaded* and *Reloaded 2* are fan-made hacks by **Caledor** of GS1 and The Lost Age: harder versions with reworked battles and mechanics and gameplay improvements. Golden Sun 3D supports them with the same features; they show up as the *Difícil (Reloaded)* difficulty. Get the patch from its official source and apply it to your own ROM. All credit for the hacks goes to Caledor.
 
@@ -236,10 +252,10 @@ Proyecto de fans, **sin fines de lucro y no afiliado a Nintendo, Camelot ni a lo
 **Games tested with generic 3D:** Pokémon Emerald, FireRed and Mystery Dungeon: Red Rescue Team; **Pokémon Quetzal (ROM hack)**; Mario & Luigi: Superstar Saga; Minish Cap; Metroid: Zero Mission; Mega Man Zero; FFTA; DBZ: Legacy of Goku II; DBZ: Buu's Fury (fan translation). ROM hacks and fan translations work like the game they're based on.
 
 **Compatibility:**
-- **New 3DS:** GS1 is the only game optimized almost completely (full speed); The Lost Age is in progress (nearly full speed).
+- **New 3DS:** GS1 is optimized almost completely (full speed); The Lost Age runs at full speed nearly always, in Spanish and English, with some short drops left.
 - **Old 3DS / 2DS:** GS1 optimization in progress (~20–27 fps); The Lost Age is on hold until GS1 is done (it runs, slower).
 - All four games (GS1, The Lost Age, Reloaded, Reloaded 2) boot and play on Old and New 3DS.
-- **English (USA/Europe) versions:** same features, including the Gold password transfer. GS1 has almost all the speed-ups; The Lost Age doesn't have its speed-ups yet (slower in places). Spanish `.sav` saves work in English and vice versa; save states don't. In The Lost Age the Gold password screen looks empty though the password is loaded: press **Start** to get *"Password accepted"*.
+- **English (USA/Europe) versions:** same features, including the Gold password transfer. GS1 has almost all the speed-ups and The Lost Age has them too. Spanish `.sav` saves work in English and vice versa; save states don't. In The Lost Age the Gold password screen looks empty though the password is loaded: press **Start** to get *"Password accepted"*.
 - **Other GBA games:** generic 3D works (list above); their dual-screen layouts are not mapped yet.
 - **ROM hashes:** see the table above.
 
@@ -269,7 +285,7 @@ See [docs/3d/CONTRIBUTING.md](docs/3d/CONTRIBUTING.md).
 - **mGBA** by **Vicki Pfau (endrift)** and contributors (MPL-2.0, kept by this fork);
 - **Golden Sun** © **Nintendo / Camelot Software Planning**;
 - **Golden Sun Reloaded / Reloaded 2** (harder versions of GS1 and The Lost Age) by **Caledor**, with the Golden Sun Hacking community;
-- **Golden Sun Recompiled (GSRecomp)** by **Shmargus**: its notes and address tables on the random encounter counter and the battle reward tally made the "Batallas" and "Recompensas" switches possible, thank you;
+- **Golden Sun Recompiled (GSRecomp)** by **Shmargus**: its notes and address tables on the random encounter counter, the battle reward tally and the enemy formations made the "Battles", "Rewards" and "Enemies" switches possible, thank you;
 - **devkitPro / libctru / citro3d**;
 - **mGBA 3D / Golden Sun 3D** by [persluffy-cl](https://github.com/persluffy-cl).
 
