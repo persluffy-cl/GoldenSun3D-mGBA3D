@@ -256,6 +256,9 @@ void GBAReset(struct ARMCore* cpu) {
 	bool gsGs2 = gsCart && gsRomIsGs2((const char*) &gsCart->id, gba->memory.romSize);
 	extern bool gsGs2English;
 	gsGs2English = gsGs2 && !memcmp(&gsCart->id, "AGFE", 4);
+	// (Its effects' block natives, gs_fx.c: found in the ROM first.)
+	extern void gsFxSetGame(struct GBA* gba, bool game);
+	gsFxSetGame(gba, gsGs2);
 	gsHooksSetGame(gsGame != GS_GAME_OTHER, gsGs2);
 #endif
 	gba->memory.savedata.maskWriteback = false;

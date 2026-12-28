@@ -1644,6 +1644,243 @@ __attribute__((noinline)) bool gsTryGs2TriJump(struct ARMCore* cpu) {
 	return true;
 }
 
+/* What comes before those rows: the triangle fetched, sorted, its edges and
+ * texture steps worked out, and after them its lower half. Generated
+ * (tools/gs3d/gen_tri_setup.py) for the seven variants, with the shaded form
+ * the game writes over the back-face test; entered at a few of its points.
+ */
+static inline bool _triReadable(const struct GBA* gba, uint32_t ea, int size) {
+	uint32_t region = ea >> BASE_OFFSET;
+	if (ea & 3) {
+		return false;
+	}
+	if (region == GBA_REGION_IWRAM) {
+		return (ea & (GBA_SIZE_IWRAM - 1)) + size <= GBA_SIZE_IWRAM;
+	}
+	if (region == GBA_REGION_EWRAM) {
+		return (ea & (GBA_SIZE_EWRAM - 1)) + size <= GBA_SIZE_EWRAM;
+	}
+	return (region & ~1) == GBA_REGION_ROM0 && (ea & (GBA_SIZE_ROM0 - 1)) + size <= gba->memory.romSize;
+}
+
+static inline uint32_t _triRead(const struct GBA* gba, uint32_t ea) {
+	uint32_t region = ea >> BASE_OFFSET, value;
+	if (region == GBA_REGION_IWRAM) {
+		LOAD_32(value, ea & (GBA_SIZE_IWRAM - 4), gba->memory.iwram);
+	} else if (region == GBA_REGION_EWRAM) {
+		LOAD_32(value, ea & (GBA_SIZE_EWRAM - 4), gba->memory.wram);
+	} else {
+		LOAD_32(value, ea & (GBA_SIZE_ROM0 - 4), gba->memory.rom);
+	}
+	return value;
+}
+
+// Only IWRAM, and not over the routine itself.
+static inline bool _triWritable(uint32_t ea, int size, uint32_t code, uint32_t codeSize) {
+	return gsnIwram(ea) && !(ea & 3) && (ea & (GBA_SIZE_IWRAM - 1)) + size <= GBA_SIZE_IWRAM &&
+	       ((ea - code + size - 1) & (GBA_SIZE_IWRAM - 1)) >= codeSize + size - 1;
+}
+
+static inline int32_t _triWait32(const struct GBA* gba, uint32_t ea) {
+	return gsnIwram(ea) ? 0 : gba->memory.waitstatesNonseq32[ea >> BASE_OFFSET];
+}
+
+static inline int32_t _triWaitN(const struct GBA* gba, uint32_t ea, int words) {
+	int region = ea >> BASE_OFFSET;
+	return region == GBA_REGION_IWRAM ? words : gba->memory.waitstatesSeq32[region] - gba->memory.waitstatesNonseq32[region] + words * (gba->memory.waitstatesSeq32[region] + 1);
+}
+
+static inline int32_t _umulWait(uint32_t s) {
+	return !(s & 0xFFFFFF00) ? 1 : !(s & 0xFFFF0000) ? 2 : !(s & 0xFF000000) ? 3 : 4;
+}
+
+#include "gs_gen/gs2_trisetup.inc"
+
+unsigned gsTriSetups = 0;
+
+__attribute__((noinline)) bool gsTryGs2TriSetupJump(struct ARMCore* cpu) {
+	struct GBA* gba = (struct GBA*) cpu->master;
+	const uint32_t pc = cpu->gprs[ARM_PC] - WORD_SIZE_ARM;
+	const uint32_t off = pc & (GBA_SIZE_IWRAM - 1);
+#ifdef GS_PERF_LOG
+	extern uint32_t gsNatMask;
+	if (!((gsNatMask >> 30) & 1)) {
+		return false;
+	}
+#endif
+	if (!gsnIwram(pc) || (pc & 3) || !gsnUsable(cpu, gba) || cpu->memory.activeSeqCycles32 || cpu->memory.activeNonseqCycles32) {
+		return false;
+	}
+	const uint32_t* iwram = (const uint32_t*) gba->memory.iwram;
+	const uint32_t op = iwram[off >> 2];
+	if (cpu->prefetch[0] != op || cpu->prefetch[1] != iwram[(off >> 2) + 1]) {
+		return false;
+	}
+	// Its start: from the entry's place in it, or from the lower half's last branch.
+	int32_t start = -1;
+	unsigned i;
+	if ((op & ~0xFFu) == 0xE3530000u) { // cmp r3, #canvas
+		if (off > GBA_SIZE_IWRAM - GS_TRI_TAIL_WORDS * 4) {
+			return false;
+		}
+		uint32_t back = iwram[(off >> 2) + GS_TRI_TAIL_WORDS - 1];
+		if ((back >> 24) != 0xEA) {
+			return false;
+		}
+		start = (int32_t) off + (GS_TRI_TAIL_WORDS - 1) * 4 + 8 + ((int32_t) (back << 8) >> 6) - GS_TRI_TAIL_BACK;
+	} else {
+		for (i = 0; i < sizeof(gsTriEntry) / sizeof(*gsTriEntry); ++i) {
+			if (gsTriEntry[i].op == op) {
+				start = (int32_t) off - gsTriEntry[i].at;
+			}
+		}
+	}
+	if (start < 8 || start > (int32_t) (GBA_SIZE_IWRAM - 0x400)) {
+		return false;
+	}
+	const uint32_t* w = &iwram[start >> 2];
+	const uint32_t branch = w[GS_TRI_TAIL_BRANCH];
+	const uint32_t tail = (uint32_t) start + GS_TRI_TAIL_BRANCH * 4 + 8 + ((uint32_t) ((int32_t) (branch << 8) >> 6));
+	if ((branch >> 24) != 0x0A || tail - (uint32_t) start < GS_TRI_SETUP_WORDS * 4 || tail - (uint32_t) start > 0x400 - GS_TRI_TAIL_WORDS * 4 ||
+	    ((op & ~0xFFu) == 0xE3530000u && tail != off)) {
+		return false;
+	}
+	const uint32_t* t = &iwram[tail >> 2];
+	uint32_t h = GS_SIG_SEED;
+	unsigned live = 0;
+	for (i = 0; i < GS_TRI_SETUP_WORDS; ++i) {
+		uint32_t word = w[i];
+		if (i == GS_TRI_CULL) {
+			i += GS_TRI_CULL_WORDS;
+			word = w[i];
+		}
+		if (live < sizeof(gsTriSetupLive) / sizeof(*gsTriSetupLive) && gsTriSetupLive[live].at == i) {
+			word &= gsTriSetupLive[live++].mask;
+		}
+		h = gsSigStep(h, word);
+	}
+	const bool shaded = w[GS_TRI_CULL] == 0xE93400E0u;
+	if (h != GS_TRI_SETUP_SIG || gsSig32(&w[GS_TRI_CULL], GS_TRI_CULL_WORDS) != (shaded ? GS_TRI_SHADE_SIG : GS_TRI_CULL_SIG)) {
+		return false;
+	}
+	h = GS_SIG_SEED;
+	live = 0;
+	for (i = 0; i < GS_TRI_TAIL_WORDS; ++i) {
+		uint32_t word = t[i];
+		if (live < sizeof(gsTriTailLive) / sizeof(*gsTriTailLive) && gsTriTailLive[live].at == i) {
+			word &= gsTriTailLive[live++].mask;
+		}
+		h = gsSigStep(h, word);
+	}
+	// (Its other branches: back to the setup's start and to its last part.)
+	const uint32_t to1 = tail + 4 + 8 + (uint32_t) ((int32_t) (t[1] << 8) >> 6), to5 = tail + 0x14 + 8 + (uint32_t) ((int32_t) (t[5] << 8) >> 6);
+	const uint32_t to19 = tail + 0x4C + 8 + (uint32_t) ((int32_t) (t[19] << 8) >> 6);
+	const struct GBAMemory* m = &gba->memory;
+	if (h != GS_TRI_TAIL_SIG || to1 != (uint32_t) start || to5 != (uint32_t) start || to19 != (uint32_t) start + GS_TRI_TAIL_BACK ||
+	    m->waitstatesNonseq32[GBA_REGION_EWRAM] > 5 || m->waitstatesSeq32[GBA_REGION_EWRAM] > 5 ||
+	    m->waitstatesNonseq32[GBA_REGION_ROM0] > 5 || m->waitstatesSeq32[GBA_REGION_ROM0] > 5) {
+		return false;
+	}
+	const uint32_t base = pc - off;
+	if (!_triSetup(cpu, gba, pc, base + (uint32_t) start, base + tail, tail - (uint32_t) start + GS_TRI_TAIL_WORDS * 4, shaded)) {
+		return false;
+	}
+	++gsTriSetups;
+	return true;
+}
+
+static int32_t _vramStoreCost(struct GsNative* b, struct ARMCore* cpu, struct GBA* gba, int32_t start, int count);
+static void _vramStore(struct GsNative* b, struct GBA* gba, uint32_t address, int first, int count, int32_t cost);
+
+/* The library's tile gatherer: a picture's rows, `r1` + 8 bytes apart, copied
+ * as 8bpp tiles (64 bytes) one after another at r3. Whole tiles from the head
+ * of its loop (ldm r0, {r4, r5} / add r0, r0, r1), into RAM or VRAM.
+ */
+#define GS_TILES_WORDS 21
+unsigned gsTilesDone = 0;
+__attribute__((noinline)) bool gsTryTileGatherJump(struct ARMCore* cpu) {
+	struct GBA* gba = (struct GBA*) cpu->master;
+	const uint32_t pc = cpu->gprs[ARM_PC] - WORD_SIZE_ARM;
+	const uint32_t off = pc & (GBA_SIZE_IWRAM - 1);
+	if (!gsnIwram(pc) || (pc & 3) || off > GBA_SIZE_IWRAM - GS_TILES_WORDS * 4 || !gsnUsable(cpu, gba)) {
+		return false;
+	}
+	const uint32_t* w = &((const uint32_t*) gba->memory.iwram)[off >> 2];
+	if (w[18] != 0xE25CC008u || cpu->prefetch[0] != w[0] || cpu->prefetch[1] != w[1] || gsSig32(w, GS_TILES_WORDS) != 0x386F31BAu) {
+		return false;
+	}
+#ifdef GS_PERF_LOG
+	extern uint32_t gsNatMask;
+	if (!((gsNatMask >> 31) & 1)) {
+		return false;
+	}
+#endif
+	struct GsNative b;
+	gsnBegin(&b, cpu, gba);
+	uint32_t* r = b.r;
+	const uint32_t step = r[1], toRegion = r[3] >> BASE_OFFSET;
+	const bool vram = toRegion == GBA_REGION_VRAM;
+	const bool iw = gsnIwram(r[3]);
+	if ((!vram && !gsnRam(r[3])) || ((r[0] | r[1] | r[3]) & 3) || step > 0x1000) {
+		return false;
+	}
+	const uint32_t toMask = (iw ? GBA_SIZE_IWRAM : GBA_SIZE_EWRAM) - 1;
+	uint8_t* ram = iw ? (uint8_t*) gba->memory.iwram : (uint8_t*) gba->memory.wram;
+	const int32_t store = vram ? 0 : _blockWait(&b, r[3], 8);
+	unsigned done = 0;
+	bool more = true;
+	while (more) {
+		uint32_t from = r[0], to = r[3];
+		// (The rows within one memory; the tile whole in its own, clear of the code.)
+		if (!_triReadable(gba, from, 8 * (8 + (int) step)) || (to >> BASE_OFFSET) != toRegion ||
+		    (vram ? (to & 0x1FFFF) + 63 >= 0x10000 : (to & toMask) + 63 > toMask) ||
+		    (iw && (to & toMask) + 64 > off && (to & toMask) < off + GS_TILES_WORDS * 4)) {
+			break;
+		}
+		const int32_t load = 4 * (_blockWait(&b, from, 2) + 1 + b.p);
+		const int32_t first = vram ? _vramStoreCost(&b, cpu, gba, b.cycles + load, 8) : store;
+		const int32_t second = vram ? _vramStoreCost(&b, cpu, gba, b.cycles + 2 * load + first, 8) : store;
+		const int32_t cost = 2 * load + first + second + 3 * b.p;
+		if (b.cycles + cost + b.branch > cpu->nextEvent) {
+			break;
+		}
+		int half, i;
+		for (half = 0; half < 2; ++half) {
+			for (i = 0; i < 4; ++i) {
+				r[4 + 2 * i] = _triRead(gba, from);
+				r[5 + 2 * i] = _triRead(gba, from + 4);
+				from += step;
+			}
+			if (vram) {
+				int32_t now = b.cycles;
+				_vramStore(&b, gba, to, 4, 8, 0);
+				b.cycles = now;
+			} else {
+				memcpy(&ram[to & toMask], &r[4], 32);
+			}
+			to += 32;
+		}
+		from += 8;
+		r[3] = to;
+		b.cycles += cost;
+		r[12] = gsnSubs(&b, r[12], 8);
+		more = !b.z && b.n == b.v;
+		if (more) {
+			from -= step << 3;
+			b.cycles += b.branch;
+		}
+		r[0] = from;
+		++done;
+	}
+	if (!done) {
+		return false;
+	}
+	gsIwramWriteGen += iw;
+	gsnEnd(&b, cpu, more ? pc : pc + GS_TILES_WORDS * 4);
+	gsTilesDone += done;
+	return true;
+}
+
 /* Its plain triangles (one colour, Haures): the same rows without a texture.
  * Whole rows from their head (asrs r4, r3, #3) while they end by the event.
  */
@@ -1784,26 +2021,31 @@ __attribute__((noinline)) bool gsTryGs2FlatJump(struct ARMCore* cpu) {
 /* The Lost Age's effects fade their canvas's trails: 32 bytes at a time
  * copied to r1 (BG tiles in VRAM, or RAM) and halved in place (each word lsr #1, masked with ip), run
  * from the stack, two equal halves a pass. Entered at a half's ldm, wherever
- * it is; both halves and the loop checked.
+ * it is; both halves and the loop checked. Or faded to 3/4 (each word
+ * adds w, w, w lsl #1; andne w, ip, w lsr #2: two instructions a word).
  */
 #define GS_HALVE_WORDS 11
-static int32_t _vramStoreCost(struct GsNative* b, struct ARMCore* cpu, struct GBA* gba, int32_t start, int count);
-static void _vramStore(struct GsNative* b, struct GBA* gba, uint32_t address, int first, int count, int32_t cost);
+#define GS_FADE34_WORDS 19
 unsigned gsHalveBlocks = 0;
 __attribute__((noinline)) bool gsTryGs2HalveJump(struct ARMCore* cpu) {
 	struct GBA* gba = (struct GBA*) cpu->master;
 	uint32_t pc = cpu->gprs[ARM_PC] - WORD_SIZE_ARM;
 	uint32_t off = pc & (GBA_SIZE_IWRAM - 1);
-	if (!gsnIwram(pc) || (pc & 3) || off < GS_HALVE_WORDS * 4 || off > GBA_SIZE_IWRAM - 25 * 4 || !gsnUsable(cpu, gba)) {
+	if (!gsnIwram(pc) || (pc & 3) || off < GS_FADE34_WORDS * 4 || off > GBA_SIZE_IWRAM - 41 * 4 || !gsnUsable(cpu, gba)) {
 		return false;
 	}
 	const uint32_t* w = &((const uint32_t*) gba->memory.iwram)[off >> 2];
-	int half = w[GS_HALVE_WORDS] == 0xE1500002u; // cmp r0, r2
-	const uint32_t* first = half ? w - GS_HALVE_WORDS : w;
+	const bool fade34 = w[3] == 0x100C3123u; // andne r3, ip, r3, lsr #2
+	const int words = fade34 ? GS_FADE34_WORDS : GS_HALVE_WORDS;
+	int half = w[words] == 0xE1500002u; // cmp r0, r2
+	const uint32_t* first = half ? w - words : w;
 	int i;
-	if (cpu->prefetch[0] != w[0] || cpu->prefetch[1] != w[1] || gsSig32(first, 2 * GS_HALVE_WORDS + 2) != 0x9D9F3844u) {
+	if (cpu->prefetch[0] != w[0] || cpu->prefetch[1] != w[1] ||
+	    gsSig32(first, 2 * words + 2) != (fade34 ? 0xD3A920BDu : 0x9D9F3844u)) {
 		return false;
 	}
+	const uint32_t codeSize = (2 * words + 2) * 4;
+	const int alu = fade34 ? 16 : 8;
 	struct GsNative b;
 	gsnBegin(&b, cpu, gba);
 	uint32_t* r = b.r;
@@ -1824,14 +2066,14 @@ __attribute__((noinline)) bool gsTryGs2HalveJump(struct ARMCore* cpu) {
 	while (true) {
 		// (Its start decides how long the PPU holds a VRAM store.)
 		int32_t copy = vram ? _vramStoreCost(&b, cpu, gba, b.cycles + load, 8) : store1;
-		int32_t cost = load + copy + 8 * b.p + store0;
+		int32_t cost = load + copy + alu * b.p + store0;
 		if (b.cycles + cost + 2 * b.p + b.branch > cpu->nextEvent) {
 			break;
 		}
 		uint32_t o0 = at0 & mask0, o1 = at1 & mask1;
 		if ((at0 >> BASE_OFFSET) != region0 || (at1 >> BASE_OFFSET) != region1 || o0 > mask0 - 31 ||
 		    (vram ? (at1 & 0x1FFFF) + 31 >= 0x10000 : o1 > mask1 - 31) ||
-		    (in0 && o0 + 32 > code && o0 < code + 24 * 4) || (in1 && o1 + 32 > code && o1 < code + 24 * 4)) {
+		    (in0 && o0 + 32 > code && o0 < code + codeSize) || (in1 && o1 + 32 > code && o1 < code + codeSize)) {
 			break;
 		}
 		const uint32_t* from = (const uint32_t*) &ram0[o0];
@@ -1839,6 +2081,7 @@ __attribute__((noinline)) bool gsTryGs2HalveJump(struct ARMCore* cpu) {
 		for (i = 0; i < 8; ++i) {
 			v[i] = from[i];
 		}
+		const uint32_t last = v[7];
 		if (vram) {
 			int32_t now = b.cycles;
 			_vramStore(&b, gba, at1, 3, 8, 0);
@@ -1848,7 +2091,15 @@ __attribute__((noinline)) bool gsTryGs2HalveJump(struct ARMCore* cpu) {
 			if (!vram) {
 				to[i] = v[i];
 			}
-			v[i] = ip & (v[i] >> 1);
+			v[i] = ip & (fade34 ? (v[i] + (v[i] << 1)) >> 2 : v[i] >> 1);
+		}
+		if (fade34) {
+			// (The flags, for a stop between halves: the last word's adds.)
+			uint32_t x = last, d = x + (x << 1);
+			b.n = d >> 31;
+			b.z = !d;
+			b.c = d < x;
+			b.v = (~(x ^ (x << 1)) & (x ^ d)) >> 31;
 		}
 		uint32_t* back = (uint32_t*) &ram0[o0];
 		for (i = 0; i < 8; ++i) {
@@ -1877,8 +2128,86 @@ __attribute__((noinline)) bool gsTryGs2HalveJump(struct ARMCore* cpu) {
 	r[0] = at0;
 	r[1] = at1;
 	++gsIwramWriteGen;
-	gsnEnd(&b, cpu, pc - (uint32_t) ((const uint8_t*) w - (const uint8_t*) first) + (half == 2 ? 24 * 4 : half * GS_HALVE_WORDS * 4));
+	gsnEnd(&b, cpu, pc - (uint32_t) ((const uint8_t*) w - (const uint8_t*) first) + (half == 2 ? codeSize : (uint32_t) half * words * 4));
 	gsHalveBlocks += blocks;
+	return true;
+}
+
+/* Another of its trails: 32 bytes a pass copied from r0 to r2 (BG tiles in
+ * VRAM, or RAM), then each of their bytes darkened by r1's, down to 0, in
+ * place (ip: 0x01010101). Whole passes from their ldm.
+ */
+#define GS_DARKEN_WORDS 37
+unsigned gsDarkenPasses = 0;
+__attribute__((noinline)) bool gsTryGs2DarkenJump(struct ARMCore* cpu) {
+	struct GBA* gba = (struct GBA*) cpu->master;
+	const uint32_t pc = cpu->gprs[ARM_PC] - WORD_SIZE_ARM;
+	const uint32_t off = pc & (GBA_SIZE_IWRAM - 1);
+	if (!gsnIwram(pc) || (pc & 3) || off > GBA_SIZE_IWRAM - GS_DARKEN_WORDS * 4 || !gsnUsable(cpu, gba)) {
+		return false;
+	}
+	const uint32_t* w = &((const uint32_t*) gba->memory.iwram)[off >> 2];
+	if (cpu->prefetch[0] != w[0] || cpu->prefetch[1] != w[1] || gsSig32(w, GS_DARKEN_WORDS) != 0x6F14CDD7u) {
+		return false;
+	}
+	struct GsNative b;
+	gsnBegin(&b, cpu, gba);
+	uint32_t* r = b.r;
+	const uint32_t region0 = r[0] >> BASE_OFFSET, region2 = r[2] >> BASE_OFFSET;
+	const bool vram = region2 == GBA_REGION_VRAM, in0 = gsnIwram(r[0]), in2 = gsnIwram(r[2]);
+	if (!gsnRam(r[0]) || (!vram && !gsnRam(r[2])) || ((r[0] | r[2]) & 3)) {
+		return false;
+	}
+	const uint32_t mask0 = (in0 ? GBA_SIZE_IWRAM : GBA_SIZE_EWRAM) - 1, mask2 = (in2 ? GBA_SIZE_IWRAM : GBA_SIZE_EWRAM) - 1;
+	uint8_t* ram0 = in0 ? (uint8_t*) gba->memory.iwram : (uint8_t*) gba->memory.wram;
+	uint8_t* ram2 = in2 ? (uint8_t*) gba->memory.iwram : (uint8_t*) gba->memory.wram;
+	const int32_t back = _blockWait(&b, r[0], 8), load = back + 1, store2 = vram ? 0 : _blockWait(&b, r[2], 8);
+	const uint32_t less = r[1], ones = r[12];
+	unsigned passes = 0;
+	bool more = true;
+	while (more) {
+		const uint32_t o0 = r[0] & mask0, o2 = r[2] & mask2;
+		const int32_t cost = load + (vram ? _vramStoreCost(&b, cpu, gba, b.cycles + load, 8) : store2) + 32 * b.p + back + 2 * b.p;
+		if (b.cycles + cost + b.branch > cpu->nextEvent) {
+			break;
+		}
+		if ((r[0] >> BASE_OFFSET) != region0 || (r[2] >> BASE_OFFSET) != region2 || o0 > mask0 - 31 ||
+		    (vram ? (r[2] & 0x1FFFF) + 31 >= 0x10000 : o2 > mask2 - 31) ||
+		    (in0 && o0 + 32 > off && o0 < off + GS_DARKEN_WORDS * 4) || (in2 && o2 + 32 > off && o2 < off + GS_DARKEN_WORDS * 4)) {
+			break;
+		}
+		int i;
+		memcpy(&r[4], &ram0[o0], 32);
+		if (vram) {
+			int32_t now = b.cycles;
+			_vramStore(&b, gba, r[2], 4, 8, 0);
+			b.cycles = now;
+		} else {
+			memcpy(&ram2[o2], &r[4], 32);
+		}
+		uint32_t keep = 0;
+		for (i = 4; i < 12; ++i) {
+			uint32_t v = r[i] + less;
+			keep = ones & (v >> 7);
+			keep = (keep << 7) - keep;
+			r[i] = v & keep;
+		}
+		r[14] = keep;
+		memcpy(&ram0[o0], &r[4], 32);
+		r[0] += 32;
+		r[2] += 32;
+		b.cycles += cost;
+		gsnSubs(&b, r[0], r[3]);
+		more = !b.z;
+		b.cycles += more ? b.branch : 0;
+		++passes;
+	}
+	if (!passes) {
+		return false;
+	}
+	++gsIwramWriteGen;
+	gsnEnd(&b, cpu, more ? pc : pc + GS_DARKEN_WORDS * 4);
+	gsDarkenPasses += passes;
 	return true;
 }
 

@@ -19,6 +19,7 @@ set(SOURCE_FILES
 	input.c
 	gs_blend.c
 	gs_codeprof.c
+	gs_fx.c
 	gs_hostprof.c
 	gs_mixout.c
 	gs_jit.c

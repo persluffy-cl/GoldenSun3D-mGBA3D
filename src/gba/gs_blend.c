@@ -32,6 +32,13 @@
 
 #define GS_BLEND_ROW_OP 0xE203C038u // and ip, r3, #56
 #define GS_BLEND_CODE_WORDS 65
+// The canvas's width is in a row's second and third instructions (and lr, r3,
+// #lines; orr ip, ip, lr, lsl #n): 128 texels as below in the signatures, 64
+// and 256 in some of The Lost Age's effects. Those of the copy last matched.
+#define GS_BLEND_LINE_W1 0xE203ED0Fu
+#define GS_BLEND_LINE_W2 0xE18CC20Eu
+static uint32_t gsBlendLineMask = 0x3C0;
+static int gsBlendLineShift = 4;
 
 // The copies' code by signature (gs_sig.h), [kind][forward, mirrored]: words
 // and signature. Mirrored copies (an effect drawn flipped) read the source
@@ -209,8 +216,8 @@ static enum GsBlendUnit _runUnit(struct GsNative* b, enum GsBlendKind kind, enum
 	case GS_UNIT_ROW:
 		// and ip, r3, #56; and lr, r3, #0x3C0; orr ip, ip, lr, lsl #4;
 		// add r9, r0, ip; cmp r7, #0; beq words; add ip, r1, r7
-		r[14] = r[3] & 0x3C0;
-		r[12] = (r[3] & 56) | (r[14] << 4);
+		r[14] = r[3] & gsBlendLineMask;
+		r[12] = (r[3] & 56) | (r[14] << gsBlendLineShift);
 		r[9] = r[0] + r[12];
 		if (kind == GS_BLEND_MAXW) {
 			// mov lr, fp: the row's tile countdown
@@ -454,11 +461,11 @@ static bool _stepAdd(struct GsNative* b, bool back, int* idx) {
 		b->cycles += p;
 		break;
 	case 1: // and lr, r3, #0x3C0
-		r[14] = r[3] & 0x3C0;
+		r[14] = r[3] & gsBlendLineMask;
 		b->cycles += p;
 		break;
 	case 2: // orr ip, ip, lr, lsl #4
-		r[12] |= r[14] << 4;
+		r[12] |= r[14] << gsBlendLineShift;
 		b->cycles += p;
 		break;
 	case 3: // add r9, r0, ip
@@ -650,11 +657,11 @@ static bool _stepMax(struct GsNative* b, bool back, int* idx) {
 		b->cycles += p;
 		break;
 	case 1: // and lr, r3, #0x3C0
-		r[14] = r[3] & 0x3C0;
+		r[14] = r[3] & gsBlendLineMask;
 		b->cycles += p;
 		break;
 	case 2: // orr ip, ip, lr, lsl #4
-		r[12] |= r[14] << 4;
+		r[12] |= r[14] << gsBlendLineShift;
 		b->cycles += p;
 		break;
 	case 3: // add r9, r0, ip
@@ -866,11 +873,11 @@ static bool _stepKey(struct GsNative* b, bool back, int* idx) {
 		b->cycles += p;
 		break;
 	case 1: // and lr, r3, #0x3C0
-		r[14] = r[3] & 0x3C0;
+		r[14] = r[3] & gsBlendLineMask;
 		b->cycles += p;
 		break;
 	case 2: // orr ip, ip, lr, lsl #4
-		r[12] |= r[14] << 4;
+		r[12] |= r[14] << gsBlendLineShift;
 		b->cycles += p;
 		break;
 	case 3: // add r9, r0, ip
@@ -1326,7 +1333,22 @@ static bool _codeMatches(struct GBA* gba, uint32_t base, const struct GsBlendSig
 	    (base & (GBA_SIZE_IWRAM - 1)) > GBA_SIZE_IWRAM - words * 4) {
 		return false;
 	}
-	return gsSig32((const uint8_t*) gba->memory.iwram + (base & (GBA_SIZE_IWRAM - 1)), words) == code->sig;
+	const uint32_t* w = (const uint32_t*) ((const uint8_t*) gba->memory.iwram + (base & (GBA_SIZE_IWRAM - 1)));
+	const uint32_t w1 = w[1], w2 = w[2];
+	if ((w1 & ~0xFFu) != (GS_BLEND_LINE_W1 & ~0xFFu) || (w2 & ~0xF80u) != (GS_BLEND_LINE_W2 & ~0xF80u) || !(w2 & 0xF80)) {
+		return false;
+	}
+	uint32_t h = gsSigStep(gsSigStep(gsSigStep(GS_SIG_SEED, w[0]), GS_BLEND_LINE_W1), GS_BLEND_LINE_W2);
+	int i;
+	for (i = 3; i < words; ++i) {
+		h = gsSigStep(h, w[i]);
+	}
+	if (h != code->sig) {
+		return false;
+	}
+	gsBlendLineMask = (w1 & 0xFF) << 6;
+	gsBlendLineShift = (w2 >> 7) & 31;
+	return true;
 }
 
 // The only copy that can start at `base`, told apart by the words that differ

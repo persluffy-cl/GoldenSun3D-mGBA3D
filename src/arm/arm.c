@@ -260,9 +260,15 @@ extern bool gsTryMixOutJump(struct ARMCore* cpu);
 extern bool gsTryGs2Mix8Jump(struct ARMCore* cpu);
 extern bool gsTryGs2OutJump(struct ARMCore* cpu);
 extern bool gsTryGs2TriJump(struct ARMCore* cpu);
+extern bool gsTryGs2TriSetupJump(struct ARMCore* cpu);
+extern bool gsTryTileGatherJump(struct ARMCore* cpu);
+extern bool gsTryGs2DarkenJump(struct ARMCore* cpu);
 extern bool gsTryGs2FlatJump(struct ARMCore* cpu);
 extern bool gsTryGs2HalveJump(struct ARMCore* cpu);
 extern bool gsTryGs2Mix4Jump(struct ARMCore* cpu);
+extern bool gsTryFxJump(struct ARMCore* cpu);
+extern void gsFxMarks(void (*mark)(uint32_t first, uint32_t last));
+extern uint32_t gsFxLo, gsFxHi;
 extern bool gsTryGs2SynthJump(struct ARMCore* cpu);
 extern bool gsJitEnabled;
 extern bool gsJitRun(struct ARMCore* cpu);
@@ -548,6 +554,11 @@ void ARMRunLoop(struct ARMCore* cpu) {
 #endif
 	if (cpu->executionMode == MODE_THUMB) {
 #ifdef __3DS__
+		// The Lost Age's battle effects (gs_fx.c), resumed after an event at
+		// whatever instruction they stopped.
+		if ((uint32_t) cpu->gprs[ARM_PC] - gsFxLo < gsFxHi - gsFxLo && cpu->cycles < cpu->nextEvent) {
+			GS_HT_CALL(GS_HT_PART, gsTryFxJump);
+		}
 		while (cpu->cycles < cpu->nextEvent) {
 			// gsInvestigateWatch's own address-range check (0x03007B60, see
 			// video.c) was silently never firing for this hot spot --
@@ -599,6 +610,10 @@ void ARMRunLoop(struct ARMCore* cpu) {
 				continue;
 			}
 			if (UNLIKELY(gsPcHook)) {
+				// ... or started at a loop's head.
+				if ((uint32_t) cpu->gprs[ARM_PC] - gsFxLo < gsFxHi - gsFxLo && GS_HT_CALL(GS_HT_PART, gsTryFxJump)) {
+					continue;
+				}
 				// Battle rewards (gsRewardPc): scaled at the tally's stores, then
 				// the str runs as usual.
 				if (UNLIKELY(gsRewardHalves != 2) &&
@@ -828,6 +843,20 @@ void ARMRunLoop(struct ARMCore* cpu) {
 				if (UNLIKELY((gsOp & 0xFFFFF01Fu) == 0xE00BA00Cu || gsOp == 0xE1B0A1C3u || gsOp == 0xE89D1D94u) && GS_HT_CALL(GS_HT_BLEND, gsTryGs2TriJump)) {
 					continue;
 				}
+				// What comes before their rows, at one of its entries, and after them.
+				if (UNLIKELY(gsOp == 0xE59D4018u || (gsOp & ~0xC0u) == 0xE3530000u || gsOp == 0xE8B00608u || gsOp == 0xE1B03846u ||
+				             gsOp == 0xE92D0803u || gsOp == 0xE2090CFFu || gsOp == 0xE0730847u) &&
+				    GS_HT_CALL(GS_HT_BLEND, gsTryGs2TriSetupJump)) {
+					continue;
+				}
+				// Its effects' darkening trail, at a pass's start.
+				if (UNLIKELY(gsOp == 0xE8900FF0u && cpu->prefetch[1] == 0xE8A20FF0u) && GS_HT_CALL(GS_HT_FADE, gsTryGs2DarkenJump)) {
+					continue;
+				}
+				// The library's tile gatherer, at a tile's start.
+				if (UNLIKELY(gsOp == 0xE8900030u && cpu->prefetch[1] == 0xE0800001u) && GS_HT_CALL(GS_HT_MIX, gsTryTileGatherJump)) {
+					continue;
+				}
 				// Its effects' canvas halving and its mixer's other loop, at a pass's head (gs_mixout.c).
 				if (UNLIKELY(gsOp == 0xE89007F8u && cpu->prefetch[1] == 0xE8A107F8u) && GS_HT_CALL(GS_HT_FADE, gsTryGs2HalveJump)) {
 					continue;
@@ -997,7 +1026,8 @@ void gsHooksSetGame(bool goldenSun, bool gs2) {
 		// halving and the mixer's loop at 0x03000C78 (gs_mixout.c).
 		static const uint32_t gs2Battle[] = { 0xE203C038u, 0xE92D4FE0u, 0xE4D15001u, 0xE4515001u, 0xE5998000u, 0xE8900078u,
 			0xE89000F0u, 0xE7514002u, 0xE25330DFu, 0xE0142003u, 0xE89007F8u, 0xE8950283u,
-			0xE1B0A1C3u, 0xE89D1D94u, 0xE1B041C3u };
+			0xE1B0A1C3u, 0xE89D1D94u, 0xE1B041C3u,
+			0xE59D4018u, 0xE3530080u, 0xE3530040u, 0xE8B00608u, 0xE1B03846u, 0xE92D0803u, 0xE2090CFFu, 0xE0730847u, 0xE8900030u, 0xE8900FF0u };
 		for (i = 0; i < sizeof(gs2Battle) / sizeof(*gs2Battle); ++i) {
 			GS_ARM_OP_MARK(gs2Battle[i]);
 		}
@@ -1013,6 +1043,7 @@ void gsHooksSetGame(bool goldenSun, bool gs2) {
 		} else {
 			GS_GEN_GS2_MARKS();
 		}
+		gsFxMarks(_gsThumbHookMark);
 		// The battle reward tally's stores (gsRewardPc), Spain and Reloaded 2;
 		// 0x18 bytes before in the English one.
 		uint32_t back = gsGs2English ? 0x18u : 0u;
