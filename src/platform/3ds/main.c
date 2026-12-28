@@ -1465,27 +1465,28 @@ void gsMinimapDraw(struct mCore* core, C3D_RenderTarget* target);
 void gsUiDraw(C3D_RenderTarget* target);
 #define GS_STEREO_MAX_OFFSET 10
 // Configure > 3D depth (config gsDepth): the sprites float in front of the
-// screen, the picture sinks behind it with them at the screen itself, or some
-// of each: how much of the maximum goes each way is set apart, in tenths
-// (gsDepthOut, gsDepthIn).
+// screen, the picture sinks behind it with them at the screen itself, or
+// each goes where the next two options say, in tenths of the maximum: the
+// sprites (gsDepthSprites) from 0, all the way in, by 10, at the screen, to
+// 20, all the way out; the picture (gsDepthIn) from 0 to 10 in. The sprites
+// never go behind the picture.
 enum { GS_DEPTH_OUT, GS_DEPTH_IN, GS_DEPTH_HALF };
-static int gsDepthOut = 5, gsDepthIn = 5;
+#define GS_DEPTH_SPRITES 12
+#define GS_DEPTH_PICTURE 8
+static int gsDepthOut = GS_DEPTH_SPRITES - 10, gsDepthIn = GS_DEPTH_PICTURE; // tenths; the first below 0 is in
 static void _gsDepthSetup(const struct mCoreConfig* config) {
-	int mode = GS_DEPTH_HALF;
+	int mode = GS_DEPTH_HALF, sprites = GS_DEPTH_SPRITES, picture = GS_DEPTH_PICTURE;
 	mCoreConfigGetIntValue(config, "gsDepth", &mode);
-	gsDepthOut = gsDepthIn = 5;
+	mCoreConfigGetIntValue(config, "gsDepthSprites", &sprites);
+	mCoreConfigGetIntValue(config, "gsDepthIn", &picture);
 	if (mode == GS_DEPTH_OUT || mode == GS_DEPTH_IN) {
-		gsDepthOut = mode == GS_DEPTH_OUT ? 10 : 0;
-		gsDepthIn = 10 - gsDepthOut;
-		return;
+		sprites = mode == GS_DEPTH_OUT ? 20 : 10;
+		picture = mode == GS_DEPTH_OUT ? 0 : 10;
 	}
-	mCoreConfigGetIntValue(config, "gsDepthOut", &gsDepthOut);
-	mCoreConfigGetIntValue(config, "gsDepthIn", &gsDepthIn);
-	if (gsDepthOut < 0 || gsDepthOut > 10) {
-		gsDepthOut = 5;
-	}
-	if (gsDepthIn < 0 || gsDepthIn > 10) {
-		gsDepthIn = 5;
+	gsDepthOut = (sprites < 0 || sprites > 20 ? GS_DEPTH_SPRITES : sprites) - 10;
+	gsDepthIn = picture < 0 || picture > 10 ? GS_DEPTH_PICTURE : picture;
+	if (gsDepthOut < -gsDepthIn) {
+		gsDepthOut = -gsDepthIn;
 	}
 }
 static int gsBaseOffset = 0; // the picture's, for the eye _drawTex draws
@@ -4401,12 +4402,12 @@ static void _drawFrame(struct mGUIRunner* runner, bool faded) {
 		// fractional offset would just blur the sprites through texture filtering.
 		// Sunk in, the picture moves the other way.
 		const float reach = osGet3DSliderState() * GS_STEREO_MAX_OFFSET / 10;
-		int eyeOffset = (int) (reach * gsDepthOut + 0.5f);
 		int sunk = (int) (reach * gsDepthIn + 0.5f);
-		if (!eyeOffset && !sunk) {
-			eyeOffset = gsDepthOut && gsDepthOut >= gsDepthIn;
-			sunk = gsDepthIn > gsDepthOut;
+		int eyeOffset = (int) (reach * (gsDepthOut + gsDepthIn) + 0.5f);
+		if (!eyeOffset && gsDepthOut > -gsDepthIn) {
+			eyeOffset = 1; // never flat when they're apart
 		}
+		eyeOffset -= sunk;
 		// Filling the screen, each eye would miss a strip at its own side.
 		gsEyeMargin = screenMode == SM_SF_TOP ? sunk : 0;
 		gsBaseOffset = -sunk;
@@ -5932,24 +5933,25 @@ int main(int argc, char* argv[]) {
 				.nStates = 3
 			},
 			{
-				.title = "Half and half: out",
-				.data = GUI_V_S("gsDepthOut"),
+				.title = "Half and half: sprites",
+				.data = GUI_V_S("gsDepthSprites"),
 				.submenu = 0,
-				.state = 5,
+				.state = GS_DEPTH_SPRITES,
 				.validStates = (const char*[]) {
-					"0%", "10%", "20%", "30%", "40%", "50%",
-					"60%", "70%", "80%", "90%", "100%",
+					"100% in", "90% in", "80% in", "70% in", "60% in", "50% in", "40% in",
+					"30% in", "20% in", "10% in", "At the screen", "10% out", "20% out", "30% out",
+					"40% out", "50% out", "60% out", "70% out", "80% out", "90% out", "100% out",
 				},
-				.nStates = 11
+				.nStates = 21
 			},
 			{
-				.title = "Half and half: into",
+				.title = "Half and half: background",
 				.data = GUI_V_S("gsDepthIn"),
 				.submenu = 0,
-				.state = 5,
+				.state = GS_DEPTH_PICTURE,
 				.validStates = (const char*[]) {
-					"0%", "10%", "20%", "30%", "40%", "50%",
-					"60%", "70%", "80%", "90%", "100%",
+					"0%", "10% in", "20% in", "30% in", "40% in", "50% in",
+					"60% in", "70% in", "80% in", "90% in", "100% in",
 				},
 				.nStates = 11
 			},
