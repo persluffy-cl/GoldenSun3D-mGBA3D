@@ -335,10 +335,10 @@ static void _gsTrAdd(uint32_t code) {
 // What the natives have done since the start (train.log, perf_det.log).
 void gsNativeCounters(FILE* f) {
 	extern unsigned gsTriSpans, gsTriTexels, gsTriRowsRun, gsTriSetups, gsFlatRows, gsTilesDone, gsDeltaPixels, gsHalveBlocks, gsDarkenPasses;
-	extern unsigned gsFxEntries, gsBlendEntries, gsBlendUnits, gsBlendSteps, gsBlendGenericSteps, gsRunSteps, gsGs2Fmt2Runs, gsBlendPrologues, gsBlendRows;
-	fprintf(f, "natives: triRuns=%u triRows=%u texels=%u triSetups=%u flatRows=%u tiles=%u delta=%u halve=%u darken=%u fx=%u prologues=%u blendRows=%u blendRuns=%u blendUnits=%u blendSteps=%u blendGeneric=%u runs=%u decomp=%u\n",
+	extern unsigned gsFxEntries, gsBlendEntries, gsBlendUnits, gsBlendSteps, gsBlendGenericSteps, gsRunSteps, gsGs2Fmt2Runs, gsBlendPrologues, gsBlendRows, gsDmaBatchedUnits, gsDmaBulkUnits;
+	fprintf(f, "natives: triRuns=%u triRows=%u texels=%u triSetups=%u flatRows=%u tiles=%u delta=%u halve=%u darken=%u fx=%u prologues=%u blendRows=%u blendRuns=%u blendUnits=%u blendSteps=%u blendGeneric=%u runs=%u decomp=%u dmaBatched=%u dmaBulk=%u\n",
 	        gsTriSpans, gsTriRowsRun, gsTriTexels, gsTriSetups, gsFlatRows, gsTilesDone, gsDeltaPixels, gsHalveBlocks, gsDarkenPasses,
-	        gsFxEntries, gsBlendPrologues, gsBlendRows, gsBlendEntries, gsBlendUnits, gsBlendSteps, gsBlendGenericSteps, gsRunSteps, gsGs2Fmt2Runs);
+	        gsFxEntries, gsBlendPrologues, gsBlendRows, gsBlendEntries, gsBlendUnits, gsBlendSteps, gsBlendGenericSteps, gsRunSteps, gsGs2Fmt2Runs, gsDmaBatchedUnits, gsDmaBulkUnits);
 }
 
 static void _gsTrWrite(void) {

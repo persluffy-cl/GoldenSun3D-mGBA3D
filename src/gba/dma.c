@@ -278,6 +278,205 @@ static bool _gsDmaCanBatch(struct GBA* gba, struct mTiming* timing, int number, 
 		&& _gsDmaPlainDest(dma->nextDest, dma);
 }
 
+unsigned gsDmaBulkUnits = 0;
+
+// Units of the burst below moved together: between memories that only hold
+// data (RAM or cartridge to RAM or VRAM), onwards or from one place, inside
+// one region, all of them starting before `other` and before any channel that
+// would take over. The transfer's last unit is never among them. The caller
+// has checked the first one may run; returns how many ran, all accounted for.
+static unsigned _gsDmaBulk(struct GBA* gba, int number, struct GBADMA* info, const struct mTimingEvent* other) {
+	struct GBAMemory* memory = &gba->memory;
+	struct ARMCore* cpu = gba->cpu;
+	uint32_t count = (info->nextCount & 0xFFFFF) - 1;
+	if (count < 4) {
+		return 0;
+	}
+	const uint32_t width = 2 << GBADMARegisterGetWidth(info->reg);
+	const uint32_t source = info->nextSource, dest = info->nextDest;
+	const uint32_t from = source & 0x00FFFFFF, to = dest & 0x00FFFFFF;
+	const uint32_t step = 2 + info->cycles;
+	if ((info->sourceOffset && info->sourceOffset != (int32_t) width) || info->destOffset != (int32_t) width || (int32_t) step <= 0 ||
+	    ((source | dest) & (width - 1)) || cpu->memory.load32 != GBALoad32 || cpu->memory.store32 != GBAStore32 ||
+	    cpu->memory.load16 != GBALoad16 || cpu->memory.store16 != GBAStore16) {
+		return 0;
+	}
+	const uint8_t* src;
+	uint32_t srcAt, srcSize;
+	switch (source >> BASE_OFFSET) {
+	case GBA_REGION_EWRAM:
+		src = (const uint8_t*) memory->wram;
+		srcSize = GBA_SIZE_EWRAM;
+		srcAt = source & (GBA_SIZE_EWRAM - 1);
+		break;
+	case GBA_REGION_IWRAM:
+		src = (const uint8_t*) memory->iwram;
+		srcSize = GBA_SIZE_IWRAM;
+		srcAt = source & (GBA_SIZE_IWRAM - 1);
+		break;
+	case GBA_REGION_ROM0:
+	case GBA_REGION_ROM0_EX:
+		src = (const uint8_t*) memory->rom;
+		srcSize = memory->romSize;
+		srcAt = source & (GBA_SIZE_ROM0 - 1);
+		break;
+	default:
+		return 0;
+	}
+	uint8_t* dst;
+	uint32_t dstAt, dstSize;
+	const bool vram = (dest >> BASE_OFFSET) == GBA_REGION_VRAM;
+	switch (dest >> BASE_OFFSET) {
+	case GBA_REGION_EWRAM:
+		dst = (uint8_t*) memory->wram;
+		dstSize = GBA_SIZE_EWRAM;
+		dstAt = dest & (GBA_SIZE_EWRAM - 1);
+		break;
+	case GBA_REGION_IWRAM:
+		dst = (uint8_t*) memory->iwram;
+		dstSize = GBA_SIZE_IWRAM;
+		dstAt = dest & (GBA_SIZE_IWRAM - 1);
+		break;
+	case GBA_REGION_VRAM:
+		if (gba->video.renderer->cache) {
+			return 0;
+		}
+		dst = (uint8_t*) gba->video.vram;
+		dstSize = GBA_SIZE_VRAM;
+		dstAt = dest & 0x0001FFFF;
+		break;
+	default:
+		return 0;
+	}
+	// Inside both memories, and short of the regions' ends (their waits are
+	// worked out again there).
+	if (srcAt + width > srcSize || dstAt + width > dstSize) {
+		return 0;
+	}
+	uint32_t most = (dstSize - dstAt) / width;
+	if (count > most) {
+		count = most;
+	}
+	most = (0x00FFFFFF - to) / width;
+	if (count > most) {
+		count = most;
+	}
+	if (info->sourceOffset) {
+		most = (srcSize - srcAt) / width;
+		if (count > most) {
+			count = most;
+		}
+		most = (0x00FFFFFF - from) / width;
+		if (count > most) {
+			count = most;
+		}
+	}
+	// By time: unit n starts n steps from now.
+	if (other) {
+		most = ((uint32_t) (other->when - info->when) - 1) / step + 1;
+		if (count > most) {
+			count = most;
+		}
+	}
+	int i;
+	for (i = 0; i < number; ++i) {
+		const struct GBADMA* dma = &memory->dma[i];
+		if (GBADMARegisterIsEnable(dma->reg) && dma->nextCount) {
+			most = ((uint32_t) (dma->when - info->when) - 1) / step + 1;
+			if (count > most) {
+				count = most;
+			}
+		}
+	}
+	if (count < 4) {
+		return 0;
+	}
+
+	const uint32_t bytes = count * width;
+	const uint8_t* s = &src[srcAt];
+	uint8_t* d = &dst[dstAt];
+	const bool apart = src != dst || srcAt + (info->sourceOffset ? bytes : width) <= dstAt || dstAt + bytes <= srcAt;
+	if (!apart) {
+		return 0;
+	}
+	uint32_t value = 0;
+	uint32_t n;
+	if (vram) {
+		// Only what changes is written and told, once every 0x800 bytes (the
+		// renderer keeps nothing finer: video-logger.c, video-software.c).
+		uint32_t at = dstAt;
+		const uint32_t end = dstAt + bytes;
+		while (at < end) {
+			uint32_t stop = (at | 0x7FF) + 1;
+			if (stop > end) {
+				stop = end;
+			}
+			const uint32_t chunk = at;
+			uint32_t changed = 0;
+			if (width == 4) {
+				for (; at < stop; at += 4) {
+					uint32_t old;
+					LOAD_32(value, 0, s);
+					s += info->sourceOffset;
+					LOAD_32(old, at, dst);
+					if (old != value) {
+						STORE_32(value, at, dst);
+						changed = 1;
+					}
+				}
+			} else {
+				for (; at < stop; at += 2) {
+					uint32_t old;
+					LOAD_16(value, 0, s);
+					s += info->sourceOffset;
+					LOAD_16(old, at, dst);
+					if (old != value) {
+						STORE_16(value, at, dst);
+						changed = 1;
+					}
+				}
+			}
+			if (changed) {
+				gba->video.renderer->writeVRAM(gba->video.renderer, chunk & ~1u);
+			}
+		}
+	} else if (info->sourceOffset) {
+		memcpy(d, s, bytes);
+		if (width == 4) {
+			LOAD_32(value, bytes - 4, d);
+		} else {
+			LOAD_16(value, bytes - 2, d);
+		}
+	} else if (width == 4) {
+		LOAD_32(value, 0, s);
+		for (n = 0; n < bytes; n += 4) {
+			STORE_32(value, n, d);
+		}
+	} else {
+		LOAD_16(value, 0, s);
+		for (n = 0; n < bytes; n += 2) {
+			STORE_16(value, n, d);
+		}
+	}
+	if (dst == (uint8_t*) memory->iwram) {
+		++gsIwramWriteGen;
+	}
+	info->latch = width == 4 ? value : (value & 0xFFFF) | value << 16;
+	gba->bus = info->latch;
+	info->nextSource += info->sourceOffset * count;
+	info->nextDest += bytes;
+	info->when += step * count;
+	info->nextCount -= count;
+	for (i = 0; i < 4; ++i) {
+		struct GBADMA* dma = &memory->dma[i];
+		if (GBADMARegisterIsEnable(dma->reg) && dma->nextCount && (int32_t) (dma->when - info->when) < 0) {
+			dma->when = info->when;
+		}
+	}
+	gsDmaBulkUnits += count;
+	return count;
+}
+
 // Services the transfer's following units back to back, each exactly as
 // GBADMAService would (same reads/writes, latch, bus, cycle accounting and
 // pushing of other channels' start times), for as long as each unit's start
@@ -317,6 +516,11 @@ static void _gsDmaBurst(struct GBA* gba, struct mTiming* timing, int number, str
 		}
 		if (preempted) {
 			break;
+		}
+		unsigned bulk = _gsDmaBulk(gba, number, info, other);
+		if (bulk) {
+			units += bulk;
+			continue;
 		}
 
 		info->when += 2 + info->cycles;
