@@ -15,6 +15,10 @@ be run natively, or the cycles it burns differ from the interpreter's skip.
 """
 import argparse
 import json
+import os
+import sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import coverlist
 
 
 def main():
@@ -57,7 +61,7 @@ def main():
         'out': base + a.name.lower() + '.inc',
         'hooks': base + a.name.lower() + '_hooks.inc',
         'hook': 'leaders',
-        'cover_list': [['0x%08X' % pc, '0x%04X' % op] for pc, op in sorted(pick)],
+        'cover_list': coverlist.pack(pick),
     }
     if a.gate is not None:
         spec['gate'] = a.gate

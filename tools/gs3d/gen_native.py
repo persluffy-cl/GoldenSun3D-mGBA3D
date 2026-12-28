@@ -33,6 +33,9 @@ import struct
 import sys
 import zlib
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import coverlist
+
 ROM_BASE = 0x08000000
 
 
@@ -347,21 +350,20 @@ class Gen:
                 continue
             self.cover.add(a)
 
-    def from_list(self, pairs):
-        """[[address, opcode], ...] (a profile's hot instructions): the ones
-        whose opcode is still there in the ROM / savestate."""
+    def from_list(self, groups):
+        """A profile's hot instructions (see coverlist.py): the groups whose
+        code is still there in the ROM / savestate."""
         keep = []
         self.stale = 0
-        for a, op in pairs:
-            a, op = num(a), num(op)
+        for addrs, sig in coverlist.unpack(groups):
             try:
-                same = self.mem.u16(a) == op
+                same = coverlist.signature(self.mem.u16(a) for a in addrs) == sig
             except SystemExit:
                 same = False
             if same:
-                keep.append(a)
+                keep += addrs
             else:
-                self.stale += 1
+                self.stale += len(addrs)
         self.exact(keep, strict=False)
 
     def finish(self):
