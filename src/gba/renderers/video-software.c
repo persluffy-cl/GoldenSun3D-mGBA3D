@@ -1713,6 +1713,60 @@ static __attribute__((noinline)) void _gsStereoOcclude(struct GBAVideoSoftwareRe
 	}
 }
 
+// The target's name (BG0 text over the battlers): with the frame's text
+// under them, the sprite layer only had its letters cut out of the battler,
+// so the name floated over a silhouette and lay flat beside it. The whole
+// name goes up with the sprites instead: _gsNameTake takes what BG0 just
+// drew on the line back off the frame (before[] is the row without it), and
+// _gsNameRow puts it over the finished sprite row, except under a sprite in
+// front of it (the target cursor).
+static uint32_t gsNameBefore[GBA_VIDEO_HORIZONTAL_PIXELS];
+static uint16_t gsNamePx[GBA_VIDEO_HORIZONTAL_PIXELS];
+
+static __attribute__((noinline)) bool _gsNameLine(struct GBAVideoSoftwareRenderer* softwareRenderer, int y) {
+	const struct GBAVideoSoftwareBackground* bg0 = &softwareRenderer->bg[0];
+	const struct GBAVideoSoftwareBackground* bg1 = &softwareRenderer->bg[1];
+	// Golden Sun's battle while targeting: BG1 set up as the command icon
+	// row, at priority 3.
+	if (!bg0->enabled || bg0->size || bg1->priority != 3 || bg1->screenBase != 31 * 0x800 || bg1->charBase ||
+	    !bg1->multipalette || softwareRenderer->blendEffect == BLEND_ALPHA) {
+		return false;
+	}
+	int row = (((y + bg0->y) >> 3) - ((bg0->y + 4) >> 3)) & 31;
+	return row >= 13 && row <= 14 && _gsBtTargetStrip(softwareRenderer);
+}
+
+static __attribute__((noinline)) void _gsNameTake(struct GBAVideoSoftwareRenderer* softwareRenderer) {
+	int sx;
+	for (sx = softwareRenderer->start; sx < softwareRenderer->end; ++sx) {
+		uint32_t px = softwareRenderer->row[sx];
+		if (px != gsNameBefore[sx]) {
+			gsNamePx[sx] = (uint16_t) ((px & 0xFFC0) | ((px & 0x1F) << 1) | 1);
+			softwareRenderer->row[sx] = gsNameBefore[sx];
+		}
+	}
+}
+
+static __attribute__((noinline)) void _gsNameRow(struct GBAVideoSoftwareRenderer* softwareRenderer, int y, int sprX0,
+                                                 int sprX1) {
+	uint16_t* out = &gsSpriteTexRows[y * 256];
+	unsigned priority = softwareRenderer->bg[0].priority;
+	uint32_t used = 0;
+	int sx;
+	for (sx = 0; sx < GBA_VIDEO_HORIZONTAL_PIXELS; ++sx) {
+		uint16_t v = gsNamePx[sx];
+		if (!v || (sx >= sprX0 && sx < sprX1 && gsStereoPx[sx] != FLAG_UNWRITTEN &&
+		           (gsStereoPx[sx] & FLAG_PRIORITY) >> OFFSET_PRIORITY <= priority)) {
+			continue;
+		}
+		out[sx] = v;
+		used = 1;
+	}
+	if (used) {
+		gsSpriteRowUsed[y] = true;
+	}
+}
+
 // A mix line's merge: gsMixA holds the line composed with the sprites,
 // row[] without them. Outside [x0, x1) there is no sprite pixel and the row
 // is still pass 1's. Floating effects (fx): whatever the effect layers and
@@ -2133,6 +2187,7 @@ static void _drawScanline(struct GBAVideoRenderer* renderer, int y) {
 	bool gsMixLine = gsStereoLine && (gsFxBgMask || (spriteLayers && (gsSemiSeen ||
 	                                  (!gsSemiPlain && softwareRenderer->target1Obj && softwareRenderer->blendEffect == BLEND_ALPHA))));
 	bool gsSemiSplit = gsStereoLine && !gsMixLine;
+	bool gsSpritesOnLine = spriteLayers != 0;
 	int gsMixPass = 0;
 	// The second pass of a mix line only matters where its sprites are (the
 	// merge below takes the first pass everywhere else): it composes just
@@ -2203,6 +2258,14 @@ static void _drawScanline(struct GBAVideoRenderer* renderer, int y) {
 	unsigned priority;
 #ifdef __3DS__
 	bool gsUiSplitNow = gsUiSplitFrame && gsUiRow;
+	// The sprite row's columns in gsStereoPx (the sprites' own, or a mix
+	// line's), for the name.
+	bool gsNameNow = gsStereoLine && !gsUiSplitNow && _gsNameLine(softwareRenderer, y);
+	int gsNameX0 = gsMixLine ? gsMixX0 : gsSpritesOnLine ? gsSprX0 : 0;
+	int gsNameX1 = gsMixLine ? gsMixX1 : gsSpritesOnLine ? gsSprX1 : 0;
+	if (gsNameNow) {
+		memset(gsNamePx, 0, sizeof(gsNamePx));
+	}
 gsCompose:
 	GS_RP_T(gsRpT);
 #else
@@ -2248,9 +2311,23 @@ gsCompose:
 			// windows stays.
 			if (!(gsUiSplitNow && !gsUiNeedWindow) && TEST_LAYER_ENABLED(0) &&
 			    GBARegisterDISPCNTGetMode(softwareRenderer->dispcnt) < 2) {
-				gsBg0PalSel = gsUiSplitNow ? 2 : 0;
-				GBAVideoSoftwareRendererDrawBackgroundMode0(softwareRenderer, &softwareRenderer->bg[0], y);
-				gsBg0PalSel = 0;
+#ifdef __3DS__
+				if (gsNameNow) {
+					// (Its second pass goes without it.)
+					if (!gsMixPass) {
+						int n = softwareRenderer->end - softwareRenderer->start;
+						memcpy(&gsNameBefore[softwareRenderer->start], &softwareRenderer->row[softwareRenderer->start],
+						       n * sizeof(uint32_t));
+						GBAVideoSoftwareRendererDrawBackgroundMode0(softwareRenderer, &softwareRenderer->bg[0], y);
+						_gsNameTake(softwareRenderer);
+					}
+				} else
+#endif
+				{
+					gsBg0PalSel = gsUiSplitNow ? 2 : 0;
+					GBAVideoSoftwareRendererDrawBackgroundMode0(softwareRenderer, &softwareRenderer->bg[0], y);
+					gsBg0PalSel = 0;
+				}
 			}
 			if (!(gsUiSplitNow && gsUiWithBg1 && gsLatchCommands && gsBtIconBg1Now && priority == 0) && !gsUiBg1Row && !(gsMixPass && (gsFxBgMask & 2)) && TEST_LAYER_ENABLED(1) &&
 			    GBARegisterDISPCNTGetMode(softwareRenderer->dispcnt) < 2) {
@@ -2425,6 +2502,9 @@ gsCompose:
 		GS_RP_T(gsRpT);
 		_gsStereoMixRow(softwareRenderer, y, gsMixX0, gsMixX1, gsFxBgMask != 0);
 		GS_RP_ADD(GS_RP_ST, gsRpT);
+	}
+	if (gsNameNow) {
+		_gsNameRow(softwareRenderer, y, gsNameX0, gsNameX1);
 	}
 #endif
 
