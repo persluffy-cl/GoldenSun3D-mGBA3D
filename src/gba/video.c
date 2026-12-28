@@ -1065,24 +1065,6 @@ void gsEntryWatch(struct ARMCore* cpu) {
 	if (cpu->gprs[ARM_PC] != GS_ENTRY_WATCH_ADDR) {
 		return;
 	}
-#if defined(GS_PERF_LOG) || defined(GS_DIAGNOSTICS)
-	// Audio-HLE divergence hunt (boot-menu check, frames 240-245, channel 0):
-	// log each mixer call's entry state; the next entry shows what the
-	// previous call (interpreted or HLE) wrote back.
-	if (gsDetSlot == 7 && gsDetFrame >= 840 && gsDetFrame <= 900 && gsGbaForDump) {
-		FILE* f = fopen("sdmc:/3ds/mgba/mixer_calls.log", "a");
-		if (f) {
-			const uint8_t* chan = (const uint8_t*) gsGbaForDump->memory.wram + ((uint32_t) cpu->gprs[4] & 0x3FFFF);
-			uint32_t cnt, fw, ptr;
-			memcpy(&cnt, chan + 0x18, 4);
-			memcpy(&fw, chan + 0x1C, 4);
-			memcpy(&ptr, chan + 0x28, 4);
-			fprintf(f, "f%d ch=%X entry r2=%08X r3=%08X r12=%08X | chan count=%08X fw=%08X ptr=%08X st=%02X\n", gsDetFrame, (uint32_t) cpu->gprs[4],
-				(uint32_t) cpu->gprs[2], (uint32_t) cpu->gprs[3], (uint32_t) cpu->gprs[12], cnt, fw, ptr, chan[0]);
-			fclose(f);
-		}
-	}
-#endif
 #ifdef GS_NO_AUDIO_HLE
 	return;
 #endif
