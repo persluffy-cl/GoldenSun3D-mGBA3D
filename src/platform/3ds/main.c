@@ -1464,6 +1464,19 @@ void gsMinimapGameLoaded(struct mCore* core, int sprites);
 void gsMinimapDraw(struct mCore* core, C3D_RenderTarget* target);
 void gsUiDraw(C3D_RenderTarget* target);
 #define GS_STEREO_MAX_OFFSET 10
+// Configure > 3D depth (config gsDepth): the sprites float in front of the
+// screen, the picture sinks behind it with them at the screen itself, or half
+// of each. The distance between both is the same.
+enum { GS_DEPTH_OUT, GS_DEPTH_IN, GS_DEPTH_HALF };
+static int gsDepth = GS_DEPTH_OUT;
+static int gsBaseOffset = 0; // the picture's, for the eye _drawTex draws
+static int gsEyeMargin = 0; // columns at each side only one eye would see
+// (After every ctrSetViewportSize, which takes it away.)
+static void _eyeScissor(void) {
+	if (gsEyeMargin) {
+		C3D_SetScissor(GPU_SCISSOR_NORMAL, 0, gsEyeMargin, 240, 400 - gsEyeMargin);
+	}
+}
 bool gsStripBaseSprites = false;
 // _drawTex: skip the upscale pass (second stereo eye, see _drawFrame).
 static bool gsReuseUpscale = false;
@@ -1909,6 +1922,8 @@ static void _gameLoaded(struct mGUIRunner* runner) {
 	int extras = 0;
 	mCoreConfigGetIntValue(&runner->config, "gsExtras", &extras);
 	gsExtrasOn = extras == 1;
+	gsDepth = GS_DEPTH_OUT;
+	mCoreConfigGetIntValue(&runner->config, "gsDepth", &gsDepth);
 	int minimapSprites = 1;
 	mCoreConfigGetIntValue(&runner->config, "gsMinimapSprites", &minimapSprites);
 	gsMinimapGameLoaded(runner->core, minimapSprites);
@@ -2218,9 +2233,10 @@ static void _drawTex(struct mCore* core, bool faded, bool both) {
 	case SM_PA_BOTTOM:
 		w = corew * wide;
 		h = coreh;
-		x = (screen_w - w) / 2;
+		x = (screen_w - w) / 2 + gsBaseOffset;
 		y = (screen_h - h) / 2;
 		ctrSetViewportSize(screen_w, screen_h, true);
+		_eyeScissor();
 		break;
 	case SM_AF_TOP:
 	case SM_AF_BOTTOM:
@@ -2285,8 +2301,9 @@ static void _drawTex(struct mCore* core, bool faded, bool both) {
 		break;
 	}
 
-	x = (screen_w - w) / 2;
+	x = (screen_w - w) / 2 + gsBaseOffset;
 	y = (screen_h - h) / 2;
+	_eyeScissor();
 	ctrActivateTexture(&upscaleBufferTex);
 	ctrAddRectEx(0xFFFFFFFF, x, y, w, h, 0, 0, corew, coreh, 0);
 	ctrFlushBatch();
@@ -2549,8 +2566,11 @@ static bool _gsTitleLift(mColor* frame, uint16_t* spriteRows) {
 // player isn't being worked on (its ident word); whatever
 // theme of a list the game starts gives way to the one chosen in that list.
 // (Golden Sun's table: 0xFEE84 in Spain, 0xFC684 in English and Reloaded.)
+// Golden Sun's field list has the songs its table of maps (0x080A2B48 in
+// Spain) gives to towns and dungeons too.
 static uint32_t gsBgmTable = 0;
 static uint32_t gsBgmPlayer = 0; // in EWRAM
+#define GS_BGM_ZERO 0x8000 // song 0 itself, not "la del juego"
 struct GsBgmSong {
 	uint16_t song;
 	const char* name;
@@ -2569,6 +2589,10 @@ static const struct GsBgmSong gsBgmBattle1[] = {
 };
 static const struct GsBgmSong gsBgmMap1[] = {
 	{ 0, "la del juego" }, { 42, "Mapa" }, { 41, "Mar de Karagol" },
+	{ 0 | GS_BGM_ZERO, "Aldea" }, { 1, "Pueblo" }, { 2, "Pueblo inquieto" }, { 26, "Aldea remota" }, { 6, "Puerto" }, { 10, "Tolbi" },
+	{ 3, "Palacio" }, { 5, "Templo" }, { 4, "Tristeza" }, { 9, "Prueba tu suerte" }, { 8, "Coliseo" }, { 7, "Carrera de Colosso" },
+	{ 20, "Sanctasanctorum" }, { 21, "Bosque" }, { 24, "Cueva" }, { 23, "Mazmorra" }, { 25, "Desierto" }, { 28, "Faro de Babi" },
+	{ 29, "Laberinto" }, { 30, "Tema de Babi" }, { 27, "Faro de Mercurio" }, { 43, "Faro de Venus" }, { 22, "Estrellas elementales" },
 };
 // The Lost Age's battle and map, then Golden Sun's.
 static const struct {
@@ -2587,7 +2611,7 @@ static int gsBgmShown = -1; // the list on screen
 
 static uint32_t _gsBgmHeader(const struct GBA* gba, int song) {
 	const uint8_t* rom = (const uint8_t*) gba->memory.rom;
-	uint32_t at = gsBgmTable + song * 8, header, player;
+	uint32_t at = gsBgmTable + (song & ~GS_BGM_ZERO) * 8, header, player;
 	if (at + 8 > gba->memory.romSize) {
 		return 0;
 	}
@@ -2677,18 +2701,25 @@ static void _gsPickUpdate(void) {
 	gsPickFire = held == 1 || (held > 30 && held % 6 == 0);
 }
 
-// The backdrop of The Lost Age's battles, changed while they go on: its
+// The backdrop of the battles, changed while they go on: its
 // picture (an asset of the ROM: 128 colours, then 256x120 pixels as steps
 // between neighbours) goes to BG3's tiles and to the palette, in VRAM and in
 // the battle's own copy, and its number where the battle keeps it, for when an
 // animation brings it back. Only while the screen is as the battle left it.
-// Golden Sun's backdrops are among them.
-#define GS_BD_ASSETS 0x680000
+// Golden Sun's backdrops are among The Lost Age's, under other numbers.
 #define GS_BD_TILES 0x8000
 #define GS_BD_COLOUR 96
-#define GS_BD_ID 0x670 // in the battle's context, [0x03000024]
-#define GS_BD_PALETTE 0x56C
-static const struct { uint8_t id; const char* name; } gsBackdrops[] = {
+struct GsBackdrop {
+	uint8_t id;
+	const char* name;
+};
+struct GsBackdropGame {
+	uint32_t assets; // the table of pointers, in the ROM
+	uint16_t context; // the pointer to the battle's context, in IWRAM
+	uint16_t id; // in that context
+	uint16_t palette;
+};
+static const struct GsBackdrop gsBackdrops2[] = {
 	{ 0, "el del juego" }, { 70, "Campo" }, { 66, "Arboleda" }, { 74, "Rocas" }, { 72, "Bosque" }, { 80, "Palmeras" }, { 76, "Canon" },
 	{ 77, "Tierra rosada" }, { 78, "Tierra rosada 2" }, { 84, "Montana" }, { 87, "Desfiladero" }, { 93, "Rocas rojas" }, { 107, "Laguna" },
 	{ 89, "Cascadas" }, { 71, "Playa" }, { 109, "Nieve" }, { 110, "Ventisca" }, { 111, "Nieve descartada" }, { 73, "Cueva con agua" },
@@ -2705,15 +2736,31 @@ static const struct { uint8_t id; const char* name; } gsBackdrops[] = {
 	{ 69, "Cielo morado" }, { 113, "Atardecer" }, { 118, "Sol" }, { 115, "Dunas" }, { 116, "Tormenta" }, { 117, "Mundo" }, { 119, "Espacio" },
 	{ 120, "Atmosfera" }, { 39, "Luna" },
 };
-#define GS_BACKDROPS ((int) (sizeof(gsBackdrops) / sizeof(*gsBackdrops)))
-static int gsBdChoice = 0;
+static const struct GsBackdrop gsBackdrops1[] = {
+	{ 0, "el del juego" }, { 56, "Pradera" }, { 29, "Rocas" }, { 53, "Selva" }, { 41, "Bosque" }, { 45, "Claro" }, { 58, "Bosque viejo" },
+	{ 49, "Bosque maldito" }, { 52, "Aldea con lluvia" }, { 54, "Playa" }, { 55, "Nieve" }, { 36, "Desierto" }, { 40, "Desierto 2" },
+	{ 37, "Cueva" }, { 44, "Cueva con agua" }, { 47, "Cueva con lago" }, { 46, "Cueva de aranas" }, { 31, "Cueva 2" }, { 57, "Mina" },
+	{ 39, "Ruinas" }, { 38, "Ruinas verdes" }, { 35, "Faro de Venus" }, { 51, "Faro de Mercurio" }, { 42, "Orbe azul" }, { 34, "Cima" },
+	{ 33, "Cima (fuego)" }, { 32, "Colosso" }, { 48, "Almacen" }, { 50, "Barco" }, { 43, "Barco 2" }, { 30, "Bodega" }, { 59, "Cielo morado" },
+	{ 60, "Dunas" }, { 61, "Tormenta" },
+};
+// Golden Sun's, then The Lost Age's.
+static const struct {
+	const struct GsBackdrop* list;
+	int count;
+} gsBackdrops[2] = {
+	{ gsBackdrops1, sizeof(gsBackdrops1) / sizeof(*gsBackdrops1) },
+	{ gsBackdrops2, sizeof(gsBackdrops2) / sizeof(*gsBackdrops2) },
+};
+static int gsBdChoice[2] = { 0 };
+static int gsBdGame = 0; // the game on screen
 static bool gsBdShown = false;
 static int gsBdY = 54;
 
-static bool _gsBackdropLoad(struct GBA* gba, unsigned id, uint32_t context) {
+static bool _gsBackdropLoad(struct GBA* gba, const struct GsBackdropGame* game, unsigned id, uint32_t context) {
 	const uint8_t* rom = (const uint8_t*) gba->memory.rom;
 	uint32_t at;
-	memcpy(&at, rom + GS_BD_ASSETS + id * 4, 4);
+	memcpy(&at, rom + game->assets + id * 4, 4);
 	at -= GBA_BASE_ROM0;
 	if (at > gba->memory.romSize - 0x10000) {
 		return false;
@@ -2756,7 +2803,7 @@ static bool _gsBackdropLoad(struct GBA* gba, unsigned id, uint32_t context) {
 		gba->video.renderer->writeVRAM(gba->video.renderer, GS_BD_TILES + x);
 	}
 	uint8_t* ew = (uint8_t*) gba->memory.wram;
-	memcpy(ew + context + GS_BD_PALETTE, rom + at, 256);
+	memcpy(ew + context + game->palette, rom + at, 256);
 	for (x = 0; x < 128; ++x) {
 		uint16_t c;
 		memcpy(&c, rom + at + x * 2, 2);
@@ -2764,7 +2811,7 @@ static bool _gsBackdropLoad(struct GBA* gba, unsigned id, uint32_t context) {
 		gba->video.renderer->writePalette(gba->video.renderer, (GS_BD_COLOUR + x) * 2, c);
 	}
 	uint16_t number = id;
-	memcpy(ew + context + GS_BD_ID, &number, 2);
+	memcpy(ew + context + game->id, &number, 2);
 	return true;
 }
 
@@ -2779,35 +2826,50 @@ static void _gsBackdropUpdate(struct mGUIRunner* runner) {
 	}
 	struct GBA* gba = runner->core->board;
 	const char* code = (const char*) gba->memory.rom + 0xAC;
-	if (!gba->memory.rom || gba->memory.romSize != 0x1000000 || (memcmp(code, "AGFE", 4) && memcmp(code, "AGFS", 4))) {
+	static const struct GsBackdropGame games[3] = {
+		{ 0x680000, 0x24, 0x670, 0x56C }, // The Lost Age
+		{ 0x321800, 0x1E74, 0x648, 0x544 }, // Golden Sun in Spanish
+		{ 0x320000, 0x1E74, 0x648, 0x544 }, // in English, and Reloaded
+	};
+	const struct GsBackdropGame* game;
+	if (!gba->memory.rom) {
+		return;
+	} else if (gba->memory.romSize == 0x1000000 && (!memcmp(code, "AGFE", 4) || !memcmp(code, "AGFS", 4))) {
+		game = &games[0];
+	} else if (gsRomGame != GS_GAME_OTHER && !gsRomIsGs2(code, gba->memory.romSize)) {
+		game = &games[gsRomGame == GS_GAME_SPAIN ? 1 : 2];
+	} else {
 		return;
 	}
+	gsBdGame = game == &games[0];
+	const int count = gsBackdrops[gsBdGame].count;
+	int* choice = &gsBdChoice[gsBdGame];
 	static int own = -1; // the battle's, while another one is up
 	const uint16_t* io = gba->memory.io;
 	const bool battle = (io[0] & 7) == 1;
 	gsBdY = battle ? 166 : 54;
 	gsBdShown = gsEncButton || (battle && gsFrameReq.layout != 3);
 	if (gsPickFire && gsBdContains(gsPickX, gsPickY)) {
-		gsBdChoice = (gsBdChoice + (gsPickX < 210 ? GS_BACKDROPS - 1 : 1)) % GS_BACKDROPS;
+		*choice = (*choice + (gsPickX < 210 ? count - 1 : 1)) % count;
 	}
 	if (!battle) {
 		own = -1;
 		return;
 	}
 	uint32_t context;
-	memcpy(&context, (const uint8_t*) gba->memory.iwram + 0x24, 4);
+	memcpy(&context, (const uint8_t*) gba->memory.iwram + game->context, 4);
 	if ((context >> 24) != 2 || (context & 3) || (context &= 0x3FFFF) > GBA_SIZE_EWRAM - 0x800 || io[0x0E >> 1] != 0xA80A ||
-	    memcmp(&gba->video.palette[GS_BD_COLOUR], (const uint8_t*) gba->memory.wram + context + GS_BD_PALETTE, 256)) {
+	    memcmp(&gba->video.palette[GS_BD_COLOUR], (const uint8_t*) gba->memory.wram + context + game->palette, 256)) {
 		return;
 	}
 	uint16_t now;
-	memcpy(&now, (const uint8_t*) gba->memory.wram + context + GS_BD_ID, 2);
-	int want = gsBdChoice ? gsBackdrops[gsBdChoice].id : own;
+	memcpy(&now, (const uint8_t*) gba->memory.wram + context + game->id, 2);
+	int want = *choice ? gsBackdrops[gsBdGame].list[*choice].id : own;
 	if (want >= 0 && want != now) {
 		if (own < 0) {
 			own = now;
 		}
-		_gsBackdropLoad(gba, want, context);
+		_gsBackdropLoad(gba, game, want, context);
 	}
 }
 
@@ -3016,15 +3078,28 @@ static void _gsBgmUpdate(struct mGUIRunner* runner) {
 		return;
 	}
 	l = gsBgmShown;
+	// What the game itself last started, to give it back.
+	static uint32_t own = 0, started = 0, table = 0;
+	if (now != started || table != gsBgmTable) {
+		own = now;
+		started = 0;
+		table = gsBgmTable;
+	}
 	if (gsPickFire && gsPickX >= GS_BGM_X && gsPickY >= gsBgmLists[l].y && gsPickY < gsBgmLists[l].y + 26) {
 		// The left half goes back, the right one on.
 		gsBgmChoice[l] = (gsBgmChoice[l] + (gsPickX < (GS_BGM_X + 320) / 2 ? gsBgmLists[l].count - 1 : 1)) % gsBgmLists[l].count;
 	}
 	if (gsBgmChoice[l]) {
 		uint32_t want = _gsBgmHeader(gba, gsBgmLists[l].songs[gsBgmChoice[l]].song);
-		if (want && now != want) {
-			_gsBgmStart(gba, want);
+		if (want && now != want && _gsBgmStart(gba, want)) {
+			started = want;
 		}
+	} else if (started && now != own && _gsBgmStart(gba, own)) {
+		started = 0;
+	}
+	// Not over a menu or a text of the field.
+	if ((l & 1) && !gsEncButton) {
+		gsBgmShown = -1;
 	}
 }
 
@@ -4043,6 +4118,7 @@ static void _drawSpriteLayer(struct mCore* core, int eyeOffset, bool faded) {
 
 	C3D_FrameDrawOn(gsCurrentEyeTarget ? gsCurrentEyeTarget : topScreen);
 	ctrSetViewportSize(screen_w, screen_h, true);
+	_eyeScissor();
 	// Darkened like the frame under mGBA's menus (it was drawn at full
 	// brightness there: the title logo showed white).
 	u32 color = _setupTexFor(&spriteTexture, faded);
@@ -4298,11 +4374,18 @@ static void _drawFrame(struct mGUIRunner* runner, bool faded) {
 		if (eyeOffset < 1) {
 			eyeOffset = 1;
 		}
+		// Sunk in, the picture moves the other way instead.
+		const int sunk = gsDepth == GS_DEPTH_IN ? eyeOffset : gsDepth == GS_DEPTH_HALF ? eyeOffset / 2 : 0;
+		eyeOffset -= sunk;
+		// Filling the screen, each eye would miss a strip at its own side.
+		gsEyeMargin = screenMode == SM_SF_TOP ? sunk : 0;
+		gsBaseOffset = -sunk;
 		gsCurrentEyeTarget = topScreen;
 		_drawTex(runner->core, faded, interframeBlending);
 		if (anySprite) {
 			_drawSpriteLayer(runner->core, eyeOffset, faded);
 		}
+		gsBaseOffset = sunk;
 		gsCurrentEyeTarget = topScreenRight;
 #ifndef GS_NO_UPSCALE_REUSE
 		gsReuseUpscale = true;
@@ -4312,6 +4395,8 @@ static void _drawFrame(struct mGUIRunner* runner, bool faded) {
 		if (anySprite) {
 			_drawSpriteLayer(runner->core, -eyeOffset, faded);
 		}
+		gsBaseOffset = 0;
+		gsEyeMargin = 0;
 		gsCurrentEyeTarget = NULL;
 #ifdef GS_DIAGNOSTICS
 		gsStereoMs = (float) ((svcGetSystemTick() - _stT0) / CPU_TICKS_PER_MSEC);
@@ -4392,8 +4477,8 @@ static void _drawFrame(struct mGUIRunner* runner, bool faded) {
 		C3D_FrameDrawOn(bottomScreen);
 		ctrSetViewportSize(320, 240, true);
 		char line[64];
-		snprintf(line, sizeof(line), "< Escenario: %s >", gsBackdrops[gsBdChoice].name);
-		gsFontPrintOutlined(runner->params.font, 314, gsBdY + 20, 0xFF000000, gsBdChoice ? 0xFF50FF50 : 0xFFFFFFFF, line);
+		snprintf(line, sizeof(line), "< Escenario: %s >", gsBackdrops[gsBdGame].list[gsBdChoice[gsBdGame]].name);
+		gsFontPrintOutlined(runner->params.font, 314, gsBdY + 20, 0xFF000000, gsBdChoice[gsBdGame] ? 0xFF50FF50 : 0xFFFFFFFF, line);
 		ctrFlushBatch();
 	}
 	if (gsBgmShown >= 0 && gsFrameReq.layout != 3 && !faded) {
@@ -4557,9 +4642,12 @@ void gsPgoFrame(struct mGUIRunner* runner) {
 			int foe = 0;
 			// (A fourth one: the enemies chosen in the battle, at frame 300.)
 			fscanf(song, "%d %d %d %d", &battle, &map, &foe, &gsFoeLater);
-			if (fscanf(song, "%d", &gsBdChoice) != 1 || gsBdChoice < 0 || gsBdChoice >= GS_BACKDROPS) {
-				gsBdChoice = 0;
+			int backdrop = 0;
+			if (fscanf(song, "%d", &backdrop) != 1 || backdrop < 0) {
+				backdrop = 0;
 			}
+			gsBdChoice[0] = backdrop < gsBackdrops[0].count ? backdrop : 0;
+			gsBdChoice[1] = backdrop < gsBackdrops[1].count ? backdrop : 0;
 			gsFoeChoice = foe > 0 && foe < GS_FOES ? foe : 0;
 			int l;
 			for (l = 0; l < 4; ++l) {
@@ -5794,6 +5882,18 @@ int main(int argc, char* argv[]) {
 					"Hide",
 				},
 				.nStates = 2
+			},
+			{
+				.title = "3D depth",
+				.data = GUI_V_S("gsDepth"),
+				.submenu = 0,
+				.state = 0,
+				.validStates = (const char*[]) {
+					"Out of the screen",
+					"Into the screen",
+					"Half and half",
+				},
+				.nStates = 3
 			},
 			{
 				.title = "Music, enemies, team...",
