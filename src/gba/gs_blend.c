@@ -1646,6 +1646,163 @@ static void _logVariant(struct GBA* gba, uint32_t base) {
 }
 #endif
 
+// Whole rows of the lighter-of-both and adding copies, from a row's head:
+// each while its longest time ends by the event, with its memory checked
+// once and its scratch registers written back at the end only. (The units
+// above, one by one, are for what is left before an event.) Returns the rows
+// run; `*idx` is then the next row's head or the copy's end.
+unsigned gsBlendRows = 0;
+static inline __attribute__((always_inline)) unsigned _blendRows(struct GsNative* b, const bool add, const bool back, const int32_t ne, const int exitIdx, int* idx) {
+	uint32_t* const r = b->r;
+	const uint32_t lead = r[7], tiles = r[4] >> 3, tail = r[4] & 7;
+	const uint32_t to = r[0], source = r[1] >> BASE_OFFSET;
+	if (b->p != 1 || b->ns || b->branch != 2 || lead > 7 || r[4] >= 0x400 || !gsnRam(to) || !gsnRam(r[1]) || (tiles && ((to + lead) & 3))) {
+		return 0;
+	}
+	const bool toIw = gsnIwram(to), fromIw = source == GBA_REGION_IWRAM;
+	const uint32_t toSize = toIw ? GBA_SIZE_IWRAM : GBA_SIZE_EWRAM, fromSize = fromIw ? GBA_SIZE_IWRAM : GBA_SIZE_EWRAM;
+	const uint32_t canvas = to & (toSize - 1);
+	const uint32_t lineMask = gsBlendLineMask;
+	const int lineShift = gsBlendLineShift;
+	const uint32_t reach = (lineMask << lineShift) + 56 + 64 * (tiles + 2);
+	if (canvas + reach > toSize) {
+		return 0;
+	}
+	uint8_t* const ram = toIw ? (uint8_t*) b->mem->iwram : (uint8_t*) b->mem->wram;
+	const uint8_t* const src = fromIw ? (const uint8_t*) b->mem->iwram : (const uint8_t*) b->mem->wram;
+	const uint32_t wide = lead + r[4];
+	// A row's cycles, with no pixel stored for the lighter-of-both ones.
+	const int32_t sl = 3 + (fromIw ? 0 : b->ew16), dl = 3 + (toIw ? 0 : b->ew16), ds = 2 + (toIw ? 0 : b->ew16);
+	const int32_t dl32 = 3 + (toIw ? 0 : b->ew32), ds32 = 2 + (toIw ? 0 : b->ew32);
+	const int32_t pixel = 3 + (add ? sl + dl + 4 + ds : sl + dl + 3);
+	const int32_t half = add ? 4 * sl + dl32 + 8 + ds32 : 4 * sl + dl32 + 11;
+	int32_t cost = 5 + 1 + 1 + 6;
+	cost += lead ? 2 + (int32_t) lead * pixel - 2 + 1 : 3;
+	cost += tiles ? 1 + (int32_t) tiles * (2 * half + 5) - 2 : 3;
+	cost += tail ? 2 + (int32_t) tail * pixel - 2 : 3;
+	const int32_t worst = cost + (add ? 0 : (int32_t) wide * (ds - 1));
+	const uint32_t past = r[2], skip = r[6], high = r[10];
+	uint32_t from = r[1], y = r[3], line = 0, at = 0, fromEnd = 0;
+	uint32_t s5 = r[5], s8 = r[8], s10 = r[10];
+	int32_t cycles = b->cycles;
+	unsigned rows = 0;
+	bool more = true;
+	while (more && cycles + worst <= ne) {
+		const uint32_t off = from & (fromSize - 1);
+		const uint32_t lowest = back ? off - (wide - 1) : off;
+		if ((from >> BASE_OFFSET) != source || lowest + wide > fromSize || lowest >= fromSize ||
+		    (toIw == fromIw && lowest < canvas + reach && lowest + wide > canvas)) {
+			break;
+		}
+		const uint8_t* s = &src[off];
+		line = y & lineMask;
+		at = canvas + ((y & 56) | (line << lineShift));
+		uint8_t* d = &ram[at];
+		uint32_t stores = 0;
+		uint32_t n;
+#define GS_BLEND_PIXELS(COUNT) \
+		for (n = (COUNT); n; --n) { \
+			s5 = *s; \
+			s += back ? -1 : 1; \
+			s8 = *d; \
+			if (add) { \
+				s5 += s8; \
+				if (s5 >= 63) { \
+					s5 = 63; \
+				} \
+				*d = s5; \
+			} else if (s5 > s8) { \
+				*d = s5; \
+				++stores; \
+			} \
+			++d; \
+		}
+		if (lead) {
+			GS_BLEND_PIXELS(lead);
+			d += 56;
+		}
+		if (tiles) {
+			uint32_t four = 0;
+			for (n = 2 * tiles; n; --n) {
+				LOAD_32(s8, 0, d);
+				if (back) {
+					memcpy(&four, s - 3, 4);
+					four = __builtin_bswap32(four);
+					s -= 4;
+				} else {
+					memcpy(&four, s, 4);
+					s += 4;
+				}
+				if (add) {
+					s8 += four;
+					s5 = s8 & high;
+					s8 &= ~high;
+					s5 -= s5 >> 6;
+					s8 |= s5;
+					STORE_32(s8, 0, d);
+				} else if (four) {
+					// (Nothing to compare where the picture is empty.)
+					uint32_t one = four & 0xFF;
+					if (one > (s8 & 0xFF)) {
+						d[0] = one;
+						++stores;
+					}
+					one = (four >> 8) & 0xFF;
+					if (one > ((s8 >> 8) & 0xFF)) {
+						d[1] = one;
+						++stores;
+					}
+					one = (four >> 16) & 0xFF;
+					if (one > ((s8 >> 16) & 0xFF)) {
+						d[2] = one;
+						++stores;
+					}
+					one = four >> 24;
+					if (one > s8 >> 24) {
+						d[3] = one;
+						++stores;
+					}
+				}
+				d += n & 1 ? 60 : 4;
+			}
+			if (!add) {
+				s5 = four >> 24;
+				s10 = s8 & 0xFF0000u;
+			}
+		}
+		GS_BLEND_PIXELS(tail);
+#undef GS_BLEND_PIXELS
+		from += back ? -wide : wide;
+		fromEnd = from;
+		from += skip;
+		at = d - ram;
+		y += 8;
+		more = y != past;
+		cycles += cost + (add ? 0 : (int32_t) stores * (ds - 1));
+		++rows;
+	}
+	if (!rows) {
+		return 0;
+	}
+	if (!more) {
+		cycles -= 2;
+	}
+	r[1] = from;
+	r[3] = y;
+	r[5] = s5;
+	r[8] = s8;
+	r[9] = to - canvas + at;
+	r[10] = s10;
+	r[12] = tail ? fromEnd : 0;
+	r[14] = line;
+	gsnSubs(b, y, past);
+	b->cycles = cycles;
+	gsIwramWriteGen += toIw;
+	gsBlendRows += rows;
+	*idx = more ? 0 : exitIdx;
+	return rows;
+}
+
 // Called before ARM-mode steps (arm.c) at the entries below and at
 // gsBlendResumePc. Returns true when it ran at least one instruction; the
 // CPU is then where the interpreter would be.
@@ -1757,6 +1914,18 @@ static bool _blendJump(struct ARMCore* cpu) {
 	bool ram = true;
 	const int exitIdx = gsBlendWords[kind] - 1;
 	while (idx != exitIdx) {
+		if (!idx && (kind == GS_BLEND_MAX || kind == GS_BLEND_ADD)) {
+			unsigned rows;
+			if (kind == GS_BLEND_MAX) {
+				rows = back ? _blendRows(&b, false, true, cpu->nextEvent, exitIdx, &idx) : _blendRows(&b, false, false, cpu->nextEvent, exitIdx, &idx);
+			} else {
+				rows = back ? _blendRows(&b, true, true, cpu->nextEvent, exitIdx, &idx) : _blendRows(&b, true, false, cpu->nextEvent, exitIdx, &idx);
+			}
+			if (rows) {
+				units += rows;
+				continue;
+			}
+		}
 		int u = gsBlendIdxUnit[kind][idx];
 		if (u >= 0 && b.cycles + _unitMax(&b, kind, u) <= cpu->nextEvent && _unitRam(&b, u, back)) {
 			idx = gsBlendUnitPc[kind][_runUnit(&b, kind, u, back)] / 4;
