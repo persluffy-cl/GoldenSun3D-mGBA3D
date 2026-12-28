@@ -1431,6 +1431,16 @@ static inline bool _glyphUnitPc(uint32_t pc) {
 	return pc == GS_GLYPH_ROW || pc == GS_GLYPH_PAIR || pc == GS_GLYPH_ROW_END;
 }
 
+// `size` bytes from `address` within RAM or the ROM (_nLoad8Any, _nLoadOne).
+static inline bool _glyphReadable(const struct GBA* gba, uint32_t address, uint32_t size) {
+	uint32_t region = address >> BASE_OFFSET;
+	if (region != (address + size - 1) >> BASE_OFFSET) {
+		return false;
+	}
+	return region - GBA_REGION_EWRAM <= 1 ||
+	    (region >= GBA_REGION_ROM0 && region <= GBA_REGION_ROM2 && (address & (GBA_SIZE_ROM0 - 1)) + size <= gba->memory.romSize);
+}
+
 // Called (arm.c) at the glyph loop's PCs.
 __attribute__((noinline)) bool gsTryGlyphJump(struct ARMCore* cpu) {
 	GS_NAT_GATE(3);
@@ -1458,7 +1468,21 @@ __attribute__((noinline)) bool gsTryGlyphJump(struct ARMCore* cpu) {
 	s.jump = 0;
 	s.pc = pc;
 	unsigned units = 0;
+	// Nothing to undo while a unit can't reach the event (at most 24
+	// instructions, 4 of them on memory, 3 taken branches) nor fail: up to 8
+	// rows, the font word aligned, all in RAM or ROM.
+	const int32_t most = 32 * s.p + 4 * (s.ns > 0 ? s.ns : 0) + 4 * s.branch + 160;
+	const bool plain = s.r[9] <= 7 && !(s.r[5] & 3) && _glyphReadable(gba, s.r[5], 32) && _glyphReadable(gba, s.r[10], 16) &&
+	    _glyphReadable(gba, s.r[ARM_LR], 16) && (s.r[0] >> BASE_OFFSET) - GBA_REGION_EWRAM <= 1 &&
+	    (s.r[0] >> BASE_OFFSET) == ((s.r[0] + 8 * 264) >> BASE_OFFSET);
+	s.fail = false;
 	while (_glyphUnitPc(s.pc) && s.cycles < cpu->nextEvent) {
+		if (plain && cpu->nextEvent - s.cycles > most) {
+			s.undo = 0;
+			_glyphUnit(&s);
+			++units;
+			continue;
+		}
 		struct GsNer t = s;
 		t.fail = false;
 		t.undo = 0;
