@@ -2566,8 +2566,8 @@ static bool _gsTitleLift(mColor* frame, uint16_t* spriteRows) {
 // player isn't being worked on (its ident word); whatever
 // theme of a list the game starts gives way to the one chosen in that list.
 // (Golden Sun's table: 0xFEE84 in Spain, 0xFC684 in English and Reloaded.)
-// Golden Sun's field list has the songs its table of maps (0x080A2B48 in
-// Spain) gives to towns and dungeons too.
+// The field lists have the songs the games' tables of maps (in the Spanish
+// ROMs 0x080A2B48 and 0x080F8088) give to towns and dungeons too.
 static uint32_t gsBgmTable = 0;
 static uint32_t gsBgmPlayer = 0; // in EWRAM
 #define GS_BGM_ZERO 0x8000 // song 0 itself, not "la del juego"
@@ -2582,6 +2582,17 @@ static const struct GsBgmSong gsBgmBattle[] = {
 };
 static const struct GsBgmSong gsBgmMap[] = {
 	{ 0, "la del juego" }, { 42, "Mapa (GS2)" }, { 43, "Mapa (GS2, 2)" }, { 41, "Barco (GS2)" }, { 742, "Mapa (GS1)" }, { 741, "Mar de Karagol (GS1)" },
+	{ 4, "Daila" }, { 13, "Madra" }, { 2, "Alhafra" }, { 5, "Garoh" }, { 10, "Kibombo" }, { 11, "Rituales" }, { 3, "Champa" },
+	{ 15, "Islas Apojii" }, { 16, "Yallam" }, { 14, "Islas" }, { 7, "Izumo" }, { 6, "Fiesta de Izumo" }, { 12, "Lemuria" },
+	{ 37, "Aldea de chamanes" }, { 62, "Prox" }, { 65, "Mar del Tiempo" },
+	{ 9, "Templo Kandoreano" }, { 23, "Cavernas" }, { 22, "Catacumbas de Madra" }, { 20, "Roca de aire" }, { 21, "Roca de agua" },
+	{ 24, "Roca Gaia" }, { 25, "Estatua de Gabomba" }, { 30, "Pantano Taopo" }, { 31, "Ruinas de Ankohl" }, { 29, "Torre de Tundaria" },
+	{ 26, "Faro de Jupiter" }, { 27, "Roca de magma" }, { 28, "Faro de Marte" },
+	{ 700, "Aldea (GS1)" }, { 701, "Pueblo (GS1)" }, { 702, "Pueblo inquieto (GS1)" }, { 726, "Aldea remota (GS1)" }, { 706, "Puerto (GS1)" },
+	{ 710, "Tolbi (GS1)" }, { 703, "Palacio (GS1)" }, { 705, "Templo (GS1)" }, { 704, "Tristeza (GS1)" }, { 709, "Prueba tu suerte (GS1)" },
+	{ 708, "Coliseo (GS1)" }, { 707, "Carrera de Colosso (GS1)" }, { 720, "Sanctasanctorum (GS1)" }, { 721, "Bosque (GS1)" },
+	{ 724, "Cueva (GS1)" }, { 723, "Mazmorra (GS1)" }, { 725, "Desierto (GS1)" }, { 728, "Faro de Babi (GS1)" }, { 729, "Laberinto (GS1)" },
+	{ 730, "Tema de Babi (GS1)" }, { 727, "Faro de Mercurio (GS1)" }, { 743, "Faro de Venus (GS1)" }, { 722, "Estrellas elementales (GS1)" },
 };
 static const struct GsBgmSong gsBgmBattle1[] = {
 	{ 0, "la del juego" }, { 50, "Isaac / Hans" }, { 51, "Saturos" }, { 52, "Jefe" }, { 53, "Saturos y Menardi" },
@@ -4623,6 +4634,7 @@ static uint16_t _gsPgoKeys(const struct GBA* gba) {
 	return keys;
 }
 
+static int gsPgoSongBack = 0;
 // Each frame's end (gui-runner.c).
 void gsPgoFrame(struct mGUIRunner* runner) {
 	if (!gsPgoMode) {
@@ -4646,6 +4658,8 @@ void gsPgoFrame(struct mGUIRunner* runner) {
 			if (fscanf(song, "%d", &backdrop) != 1 || backdrop < 0) {
 				backdrop = 0;
 			}
+			// (And a sixth: the frame the game's own song comes back at.)
+			fscanf(song, "%d", &gsPgoSongBack);
 			gsBdChoice[0] = backdrop < gsBackdrops[0].count ? backdrop : 0;
 			gsBdChoice[1] = backdrop < gsBackdrops[1].count ? backdrop : 0;
 			gsFoeChoice = foe > 0 && foe < GS_FOES ? foe : 0;
@@ -4659,6 +4673,9 @@ void gsPgoFrame(struct mGUIRunner* runner) {
 #endif
 	}
 	gsEncMode = gsPgoMode == 'x' || gsPgoMode == 'k' ? 0 : 1;
+	if (gsPgoSongBack && gsPgoAt == gsPgoSongBack) {
+		memset(gsBgmChoice, 0, sizeof(gsBgmChoice));
+	}
 	if (++gsPgoAt <= gsPgoFrames) {
 		return;
 	}

@@ -195,7 +195,7 @@ unsigned gsFontWidthLatin1(const struct GUIFont* font, const char* text) {
 // and ~300 glyph lookups per label each frame. Here each glyph is looked up
 // once and drawn grouped by sheet: outlines first, then the fill, as before.
 void gsFontPrintOutlined(struct GUIFont* font, int x, int y, uint32_t outline, uint32_t color, const char* text) {
-	enum { MAX_GLYPHS = 32 };
+	enum { MAX_GLYPHS = 48 };
 	fontGlyphPos_s pos[MAX_GLYPHS];
 	int gx[MAX_GLYPHS];
 	int n = 0;
