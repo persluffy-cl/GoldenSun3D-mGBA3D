@@ -37,6 +37,10 @@
 #include <mgba-util/vfs.h>
 #include <errno.h>
 
+#ifdef __3DS__
+#include "gs_rom.h"
+#endif
+
 static const struct mCoreChannelInfo _GBAVideoLayers[] = {
 	{ GBA_LAYER_BG0, "bg0", "Background 0", NULL },
 	{ GBA_LAYER_BG1, "bg1", "Background 1", NULL },
@@ -379,6 +383,13 @@ static void _GBACoreLoadConfig(struct mCore* core, const struct mCoreConfig* con
 			} else {
 				gba->idleOptimization = IDLE_LOOP_REMOVE;
 			}
+#ifdef __3DS__
+			// Golden Sun has none (GBAReset does the same).
+			const struct GBACartridge* cart = (const struct GBACartridge*) gba->memory.rom;
+			if (cart && gsRomGameOf((const char*) &cart->id, gba->memory.romSize) != GS_GAME_OTHER) {
+				gba->idleOptimization = IDLE_LOOP_IGNORE;
+			}
+#endif
 		}
 	}
 

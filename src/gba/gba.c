@@ -253,6 +253,11 @@ void GBAReset(struct ARMCore* cpu) {
 	const struct GBACartridge* gsCart = (const struct GBACartridge*) gba->memory.rom;
 	int gsGame = gsCart ? gsRomGameOf((const char*) &gsCart->id, gba->memory.romSize) : GS_GAME_OTHER;
 	gsRomSetGame(gsGame);
+	// It has no idle loop: the detection only kept the natives out
+	// (gsPlainBranches) until it gave up, often past the first rooms.
+	if (gsGame != GS_GAME_OTHER && gba->idleOptimization == IDLE_LOOP_DETECT) {
+		gba->idleOptimization = IDLE_LOOP_IGNORE;
+	}
 	bool gsGs2 = gsCart && gsRomIsGs2((const char*) &gsCart->id, gba->memory.romSize);
 	extern bool gsGs2English;
 	gsGs2English = gsGs2 && !memcmp(&gsCart->id, "AGFE", 4);
