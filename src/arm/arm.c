@@ -535,6 +535,12 @@ static void _gsThumbHookSetup(void) {
 		0xE0142003u, // byte-run decoder
 		0xE890001Eu, 0xE0800002u, 0xE0090C97u, // mixer
 		0xE8954403u, // The Lost Age's 8-sample mixing loop
+		// The decompressors the game copies to its first free IWRAM (0x03002000
+		// on area changes), The Lost Age's own code (gsTryGs2DecompJump).
+		0xE1B020A2u, 0xE4D0E001u, 0xE1B0E08Eu,
+		0xE3A0500Fu, 0xE0036005u, 0xE1B0C0ACu, // 4-bit move-to-front decoder
+		0xE0D0C0B2u, 0xE4924004u, // room tile map builder
+		0xE203C007u, // battle background decoder (gsTryGs2DeltaJump)
 	};
 	size_t i;
 	for (i = 0; i < sizeof(armOps) / sizeof(*armOps); ++i) {
@@ -775,7 +781,8 @@ void ARMRunLoop(struct ARMCore* cpu) {
 			             cpu->prefetch[0] == 0xE4D0E001u || cpu->prefetch[0] == 0xE1B0E08Eu ||
 			             cpu->prefetch[0] == 0xE1D060F4u || cpu->prefetch[0] == 0xE1A0AD28u ||
 			             cpu->prefetch[0] == 0xE3A0500Fu || cpu->prefetch[0] == 0xE0036005u ||
-			             cpu->prefetch[0] == 0xE1B0C0ACu) &&
+			             cpu->prefetch[0] == 0xE1B0C0ACu || cpu->prefetch[0] == 0xE0D0C0B2u ||
+			             cpu->prefetch[0] == 0xE4924004u) &&
 			    gsTryGs2DecompJump(cpu)) {
 				continue;
 			}
@@ -993,6 +1000,8 @@ void gsHooksSetGame(bool goldenSun, bool gs2) {
 	// Training mode (gs_hostprof.c): train.on read at each game load.
 	extern bool gsTrainActive(void);
 	gsTrainActive();
+	extern void gsArmCheckRead(void);
+	gsArmCheckRead();
 #endif
 	memset(gsThumbHookPc, 0, sizeof(gsThumbHookPc));
 	memset(gsThumbHookOp, 0, sizeof(gsThumbHookOp));
@@ -1020,6 +1029,9 @@ void gsHooksSetGame(bool goldenSun, bool gs2) {
 		GS_ARM_OP_MARK(0xE1B020A2u);
 		GS_ARM_OP_MARK(0xE4D0E001u);
 		GS_ARM_OP_MARK(0xE1B0E08Eu);
+		// ... and its room tile map builder's (ldrh ip, [r0], #2 / ldr r4, [r2], #4).
+		GS_ARM_OP_MARK(0xE0D0C0B2u);
+		GS_ARM_OP_MARK(0xE4924004u);
 		// ... and the menu's rotate / scale drawer's (ldrsh r6, [r0, #4] / lsr sl, r8, #26).
 		GS_ARM_OP_MARK(0xE1D060F4u);
 		GS_ARM_OP_MARK(0xE1A0AD28u);

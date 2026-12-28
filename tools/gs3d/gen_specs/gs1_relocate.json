@@ -1,0 +1,9 @@
+{
+ "name": "Gs1Relocate",
+ "comment": "Both games' overlay loader: each long branch of a Thumb module moved to where it was loaded, copied from ROM (0x08002D5C) to the first free IWRAM (0x03002000). Return bx left to the interpreter.",
+ "base": "0x03002000",
+ "end": "0x0300207C",
+ "stop_before": ["0x03002078"],
+ "hints": ["0x03002024"],
+ "out": "../../../src/gba/gs_gen/gs1_relocate.inc"
+}

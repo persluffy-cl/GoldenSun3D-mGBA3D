@@ -1,0 +1,9 @@
+{
+ "name": "Gs1MapJoin",
+ "comment": "Golden Sun's room tile map builder (16384 entries unpacked, then merged with their attribute bytes), copied from ROM (0x08009B7C) to the first free IWRAM (0x03002000) when a room loads. Return bx left to the interpreter.",
+ "base": "0x03002000",
+ "end": "0x0300209C",
+ "stop_before": ["0x03002098"],
+ "hints": ["0x03002018", "0x03002054"],
+ "out": "../../../src/gba/gs_gen/gs1_mapjoin.inc"
+}

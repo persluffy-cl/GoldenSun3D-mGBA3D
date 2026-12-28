@@ -566,6 +566,9 @@ static inline uint32_t _aRorR(uint32_t v, uint32_t s, bool c, uint32_t* co) {
 #include "gs_gen/gs2_lz01.inc"
 #include "gs_gen/gs2_menurot.inc"
 #include "gs_gen/gs2_mtf4.inc"
+#include "gs_gen/gs1_flaglz.inc"
+#include "gs_gen/gs1_mapjoin.inc"
+#include "gs_gen/gs1_relocate.inc"
 
 // The generated natives (tools/gen_arm_native.py, position independent:
 // the game's overlays load these routines at different addresses by area),
@@ -595,6 +598,16 @@ static const struct GsArmGen gsArmGens[] = {
 	{ _armGenGs2Mtf4, GS_ARMGEN_GS2MTF4_WORDS, GS_ARMGEN_GS2MTF4_SIG, GS_ARMGEN_GS2MTF4_HINT_0,
 	  { GS_ARMGEN_GS2MTF4_AT_C, GS_ARMGEN_GS2MTF4_AT_44, GS_ARMGEN_GS2MTF4_AT_58 },
 	  { GS_ARMGEN_GS2MTF4_HINT_C, GS_ARMGEN_GS2MTF4_HINT_44, GS_ARMGEN_GS2MTF4_HINT_58 } },
+	// The flag-byte LZ with whole literal blocks, in both games.
+	{ _armGenGs1FlagLz, GS_ARMGEN_GS1FLAGLZ_WORDS, GS_ARMGEN_GS1FLAGLZ_SIG, GS_ARMGEN_GS1FLAGLZ_HINT_0,
+	  { GS_ARMGEN_GS1FLAGLZ_AT_4, GS_ARMGEN_GS1FLAGLZ_AT_C0 },
+	  { GS_ARMGEN_GS1FLAGLZ_HINT_4, GS_ARMGEN_GS1FLAGLZ_HINT_C0 } },
+	// Not decompressors: both games' room tile map builder and overlay relocation.
+	{ _armGenGs1MapJoin, GS_ARMGEN_GS1MAPJOIN_WORDS, GS_ARMGEN_GS1MAPJOIN_SIG, GS_ARMGEN_GS1MAPJOIN_HINT_0,
+	  { GS_ARMGEN_GS1MAPJOIN_AT_18, GS_ARMGEN_GS1MAPJOIN_AT_54 },
+	  { GS_ARMGEN_GS1MAPJOIN_HINT_18, GS_ARMGEN_GS1MAPJOIN_HINT_54 } },
+	{ _armGenGs1Relocate, GS_ARMGEN_GS1RELOCATE_WORDS, GS_ARMGEN_GS1RELOCATE_SIG, GS_ARMGEN_GS1RELOCATE_HINT_0,
+	  { GS_ARMGEN_GS1RELOCATE_AT_24 }, { GS_ARMGEN_GS1RELOCATE_HINT_24 } },
 };
 #define GS_ARMGENS (sizeof(gsArmGens) / sizeof(*gsArmGens))
 static uint32_t gsArmGenOkBase[GS_ARMGENS], gsArmGenOkGen[GS_ARMGENS];
@@ -614,7 +627,7 @@ unsigned gsGs2Fmt2Runs = 0;
 // flags, cycles, pipeline, the bytes around r1, the output pointer). The
 // interpreter's run is kept.
 extern void gsArmStep1(struct ARMCore* cpu);
-static int gsArmCheckOn = -1;
+static int gsArmCheckOn = 0;
 unsigned gsArmChecks, gsArmCheckBad;
 static struct ARMCore gsArmCheckIn, gsArmCheckNat;
 static uint8_t gsArmCheckBytes[0x10000];
@@ -727,6 +740,18 @@ static bool _armChecked(struct ARMCore* cpu, const struct GsArmGen* g, uint32_t 
 }
 #endif
 
+#ifdef GS_PERF_LOG
+// At each game load (gsHooksSetGame): a file open mid-game was a 20 ms frame.
+void gsArmCheckRead(void) {
+	FILE* on = fopen("sdmc:/3ds/mgba/armcheck.on", "r");
+	gsArmCheckOn = on != NULL;
+	if (on) {
+		gsArmCheckOn = fgetc(on) == '2' ? 2 : 1;
+		fclose(on);
+	}
+}
+#endif
+
 bool gsTryGs2DecompJump(struct ARMCore* cpu) {
 	struct GBA* gba = (struct GBA*) cpu->master;
 	uint32_t armPc = cpu->gprs[ARM_PC];
@@ -786,14 +811,6 @@ bool gsTryGs2DecompJump(struct ARMCore* cpu) {
 	}
 	bool ran;
 #ifdef GS_PERF_LOG
-	if (gsArmCheckOn < 0) {
-		FILE* on = fopen("sdmc:/3ds/mgba/armcheck.on", "r");
-		gsArmCheckOn = on != NULL;
-		if (on) {
-			gsArmCheckOn = fgetc(on) == '2' ? 2 : 1;
-			fclose(on);
-		}
-	}
 	ran = gsArmCheckOn ? _armChecked(cpu, g, pc, base) : g->run(cpu, pc, base);
 #else
 	ran = g->run(cpu, pc, base);

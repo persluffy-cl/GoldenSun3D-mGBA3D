@@ -1,0 +1,9 @@
+{
+ "name": "Gs1FlagLz",
+ "comment": "Both games' flag-byte LZ with 8-byte literal blocks and unrolled copies: Golden Sun copies it from ROM (0x08001B70) to the first free IWRAM (0x03002000 on area changes) for each call. Return bx left to the interpreter.",
+ "base": "0x03002000",
+ "end": "0x03002258",
+ "stop_before": ["0x03002254"],
+ "hints": ["0x03002004", "0x030020C0"],
+ "out": "../../../src/gba/gs_gen/gs1_flaglz.inc"
+}
