@@ -1764,7 +1764,8 @@ static bool _triRowsJump(struct ARMCore* cpu) {
 	const uint32_t* end;
 	const uint32_t* head;
 	int i;
-	if (gsTriSeen.rows) {
+	// (Outside the ones seen, another copy's: by its signature.)
+	if (gsTriSeen.rows && (pc - gsTriSeen.headPc) >> 2 < gsTriSeen.rowWords) {
 		const uint32_t word = (pc - gsTriSeen.headPc) >> 2;
 		const uint32_t len = gsTriSeen.t.len;
 		if (!word) {
