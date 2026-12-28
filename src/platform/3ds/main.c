@@ -1465,10 +1465,29 @@ void gsMinimapDraw(struct mCore* core, C3D_RenderTarget* target);
 void gsUiDraw(C3D_RenderTarget* target);
 #define GS_STEREO_MAX_OFFSET 10
 // Configure > 3D depth (config gsDepth): the sprites float in front of the
-// screen, the picture sinks behind it with them at the screen itself, or half
-// of each. The distance between both is the same.
+// screen, the picture sinks behind it with them at the screen itself, or some
+// of each: how much of the maximum goes each way is set apart, in tenths
+// (gsDepthOut, gsDepthIn).
 enum { GS_DEPTH_OUT, GS_DEPTH_IN, GS_DEPTH_HALF };
-static int gsDepth = GS_DEPTH_OUT;
+static int gsDepthOut = 5, gsDepthIn = 5;
+static void _gsDepthSetup(const struct mCoreConfig* config) {
+	int mode = GS_DEPTH_HALF;
+	mCoreConfigGetIntValue(config, "gsDepth", &mode);
+	gsDepthOut = gsDepthIn = 5;
+	if (mode == GS_DEPTH_OUT || mode == GS_DEPTH_IN) {
+		gsDepthOut = mode == GS_DEPTH_OUT ? 10 : 0;
+		gsDepthIn = 10 - gsDepthOut;
+		return;
+	}
+	mCoreConfigGetIntValue(config, "gsDepthOut", &gsDepthOut);
+	mCoreConfigGetIntValue(config, "gsDepthIn", &gsDepthIn);
+	if (gsDepthOut < 0 || gsDepthOut > 10) {
+		gsDepthOut = 5;
+	}
+	if (gsDepthIn < 0 || gsDepthIn > 10) {
+		gsDepthIn = 5;
+	}
+}
 static int gsBaseOffset = 0; // the picture's, for the eye _drawTex draws
 static int gsEyeMargin = 0; // columns at each side only one eye would see
 // (After every ctrSetViewportSize, which takes it away.)
@@ -1922,8 +1941,7 @@ static void _gameLoaded(struct mGUIRunner* runner) {
 	int extras = 0;
 	mCoreConfigGetIntValue(&runner->config, "gsExtras", &extras);
 	gsExtrasOn = extras == 1;
-	gsDepth = GS_DEPTH_OUT;
-	mCoreConfigGetIntValue(&runner->config, "gsDepth", &gsDepth);
+	_gsDepthSetup(&runner->config);
 	int minimapSprites = 1;
 	mCoreConfigGetIntValue(&runner->config, "gsMinimapSprites", &minimapSprites);
 	gsMinimapGameLoaded(runner->core, minimapSprites);
@@ -4381,13 +4399,14 @@ static void _drawFrame(struct mGUIRunner* runner, bool faded) {
 		// trying this again.
 		// Physical 3D slider scales the pop-out depth: whole pixels only, since a
 		// fractional offset would just blur the sprites through texture filtering.
-		int eyeOffset = (int) (osGet3DSliderState() * GS_STEREO_MAX_OFFSET + 0.5f);
-		if (eyeOffset < 1) {
-			eyeOffset = 1;
+		// Sunk in, the picture moves the other way.
+		const float reach = osGet3DSliderState() * GS_STEREO_MAX_OFFSET / 10;
+		int eyeOffset = (int) (reach * gsDepthOut + 0.5f);
+		int sunk = (int) (reach * gsDepthIn + 0.5f);
+		if (!eyeOffset && !sunk) {
+			eyeOffset = gsDepthOut && gsDepthOut >= gsDepthIn;
+			sunk = gsDepthIn > gsDepthOut;
 		}
-		// Sunk in, the picture moves the other way instead.
-		const int sunk = gsDepth == GS_DEPTH_IN ? eyeOffset : gsDepth == GS_DEPTH_HALF ? eyeOffset / 2 : 0;
-		eyeOffset -= sunk;
 		// Filling the screen, each eye would miss a strip at its own side.
 		gsEyeMargin = screenMode == SM_SF_TOP ? sunk : 0;
 		gsBaseOffset = -sunk;
@@ -5904,13 +5923,35 @@ int main(int argc, char* argv[]) {
 				.title = "3D depth",
 				.data = GUI_V_S("gsDepth"),
 				.submenu = 0,
-				.state = 0,
+				.state = 2,
 				.validStates = (const char*[]) {
 					"Out of the screen",
 					"Into the screen",
 					"Half and half",
 				},
 				.nStates = 3
+			},
+			{
+				.title = "Half and half: out",
+				.data = GUI_V_S("gsDepthOut"),
+				.submenu = 0,
+				.state = 5,
+				.validStates = (const char*[]) {
+					"0%", "10%", "20%", "30%", "40%", "50%",
+					"60%", "70%", "80%", "90%", "100%",
+				},
+				.nStates = 11
+			},
+			{
+				.title = "Half and half: into",
+				.data = GUI_V_S("gsDepthIn"),
+				.submenu = 0,
+				.state = 5,
+				.validStates = (const char*[]) {
+					"0%", "10%", "20%", "30%", "40%", "50%",
+					"60%", "70%", "80%", "90%", "100%",
+				},
+				.nStates = 11
 			},
 			{
 				.title = "Music, enemies, team...",
@@ -5970,13 +6011,9 @@ int main(int argc, char* argv[]) {
 					"Outer",
 				},
 				.nStates = 3
-			}
+			},
+			{ .title = NULL } // the end: they're counted below
 		},
-#ifdef M_CORE_GBA
-		.nConfigExtra = 18,
-#else
-		.nConfigExtra = 17,
-#endif
 		.setup = _setup,
 		.teardown = NULL,
 		.gameLoaded = _gameLoaded,
@@ -5996,6 +6033,9 @@ int main(int argc, char* argv[]) {
 	aptHook(&gsExitHook, _gsExitHook, NULL);
 	GS_XT("---- start");
 #endif
+	while (runner.configExtra[runner.nConfigExtra].title) {
+		++runner.nConfigExtra;
+	}
 	runner.autosave.pending = false;
 	runner.autosave.running = true;
 	runner.autosave.core = NULL;
