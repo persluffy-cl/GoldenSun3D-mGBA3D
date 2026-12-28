@@ -661,6 +661,210 @@ static int32_t _gs2Mix8StepMax(struct GsNative* b, int v, int step) {
 	}
 }
 
+// The same steps with everything in locals, for as long as each surely ends by
+// the event and its memory is plain; one copy per variant. Returns the step it
+// stopped at, 13 once the loop has ended.
+static inline __attribute__((always_inline)) int _gs2Mix8Run(struct GsNative* b, const int v, int step, const int32_t ne, unsigned* steps) {
+	uint32_t* const r = b->r;
+	if (b->p != 1 || b->ns || b->branch != 2 || !gsnRam(r[5]) || (r[5] & 3) || !gsnReadable8(b, r[3])) {
+		return step;
+	}
+	// The samples' bytes, by pointer, and how far one step may read.
+	const uint32_t fromAt = r[3];
+	const int8_t* from;
+	const int8_t* fromEnd;
+	if (gsnRam(fromAt)) {
+		const bool iw = gsnIwram(fromAt);
+		const uint32_t size = iw ? GBA_SIZE_IWRAM : GBA_SIZE_EWRAM;
+		fromEnd = (const int8_t*) (iw ? b->mem->iwram : b->mem->wram) + size;
+		from = fromEnd - size + (fromAt & (size - 1));
+	} else {
+		// (Up to the region's end: another may have other waits.)
+		const uint32_t at = fromAt & (GBA_SIZE_ROM0 - 1);
+		uint32_t end = (at | 0x00FFFFFF) + 1;
+		if (end > b->mem->romSize) {
+			end = b->mem->romSize;
+		}
+		from = (const int8_t*) b->mem->rom + at;
+		fromEnd = (const int8_t*) b->mem->rom + end;
+	}
+	const int8_t* const fromStart = from;
+	uint32_t reach = 2;
+	if (v == 2) {
+		reach = (((uint64_t) (r[7] > 0x7FFFFFu ? r[7] : 0x7FFFFFu) + r[4]) >> 23) + 1;
+	}
+	if ((uint32_t) (fromEnd - from) <= reach) {
+		return step;
+	}
+	fromEnd -= reach;
+	const bool iw = gsnIwram(r[5]);
+	uint8_t* const mix = iw ? (uint8_t*) b->mem->iwram : (uint8_t*) b->mem->wram;
+	const uint32_t mixMask = (iw ? GBA_SIZE_IWRAM : GBA_SIZE_EWRAM) - 1;
+	uint32_t at = r[5] & mixMask;
+	const int32_t load = 1 + gsnLoad8Wait(b, fromAt);
+	const int32_t most = 18 + 2 * load;
+	const int32_t seq = b->mem->waitstatesSeq32[iw ? GBA_REGION_IWRAM : GBA_REGION_EWRAM];
+	const int32_t store = 1 + seq - b->mem->waitstatesNonseq32[iw ? GBA_REGION_IWRAM : GBA_REGION_EWRAM] + 4 * (seq + 1);
+	const uint32_t r4 = r[4], volume = r[11];
+	uint32_t a0 = r[0], a1 = r[1], a2 = r[10], a3 = r[14];
+	uint32_t low = r[6], phase = r[7], r9 = r[9], delta = r[12], left = r[8], sum = 0;
+	int32_t cycles = b->cycles;
+	bool z = b->z;
+	// What the flags come from: nothing here yet, a sample's last subs (or its
+	// adds, below 1.0 with no new byte), the count's subs.
+	enum { AS_BEFORE, BY_SAMPLE, BY_PHASE, BY_COUNT } flags = AS_BEFORE;
+	unsigned done = 0;
+	int half = step / 6, part = step % 6;
+#define GS_MIX8_SAMPLE(ACC, PART) \
+		if (cycles + most > ne || from >= fromEnd) { \
+			part = PART; \
+			goto out; \
+		} \
+		if ((PART == 1 && !half) || !z) { \
+			r9 = phase * delta; \
+			cycles += 1 + gsnMulWait(delta); \
+		} else { \
+			cycles += 1; \
+		} \
+		if (v == 0) { \
+			r9 = (uint32_t) ((int32_t) r9 >> 22) + (low << 1); \
+		} else { \
+			r9 = low + (uint32_t) ((int32_t) r9 >> 23); \
+			if (v == 1) { \
+				low += delta; \
+			} else { \
+				phase += r4; \
+			} \
+		} \
+		if (r9) { \
+			ACC += volume * r9; \
+			cycles += 4 + gsnMulWait(r9); \
+		} else { \
+			cycles += 3; \
+		} \
+		flags = BY_SAMPLE; \
+		if (v == 0) { \
+			phase += r4; \
+			if ((int32_t) phase >= 0) { \
+				low += delta; \
+				delta = (uint32_t) (int32_t) *++from - low; \
+				z = !delta; \
+				cycles += 4 + load; \
+			} else { \
+				sum = phase; \
+				flags = BY_PHASE; \
+				z = false; \
+				cycles += 5; \
+			} \
+		} else if (v == 1) { \
+			phase += r4; \
+			if ((int32_t) phase >= 0) { \
+				low = (uint32_t) (int32_t) *++from; \
+				cycles += load; \
+			} else { \
+				cycles += 1; \
+			} \
+			delta = (uint32_t) (int32_t) *++from - low; \
+			z = !delta; \
+			cycles += 3 + load; \
+		} else { \
+			from += phase >> 23; \
+			low = (uint32_t) (int32_t) *from; \
+			delta = (uint32_t) (int32_t) *++from - low; \
+			z = !delta; \
+			cycles += 3 + 2 * load; \
+		} \
+		phase &= 0x007FFFFFu; \
+		++done
+	if (step == 12) {
+		half = 2;
+		part = 0;
+	}
+	while (true) {
+		if (half == 2) {
+			if (cycles + 4 > ne) {
+				break;
+			}
+			left -= 8;
+			++done;
+			flags = BY_COUNT;
+			half = 0;
+			if ((int32_t) (left + 8) <= 8) {
+				cycles += 2;
+				half = 3;
+				break;
+			}
+			cycles += 4;
+		}
+		switch (part) {
+		case 0:
+			if (cycles + store + 1 > ne || at + 16 > mixMask + 1) {
+				goto out;
+			}
+			LOAD_32(a0, at, mix);
+			LOAD_32(a1, at + 4, mix);
+			LOAD_32(a2, at + 8, mix);
+			LOAD_32(a3, at + 12, mix);
+			cycles += store + 1;
+			++done;
+			// Fall through
+		case 1:
+			GS_MIX8_SAMPLE(a0, 1);
+			// Fall through
+		case 2:
+			GS_MIX8_SAMPLE(a1, 2);
+			// Fall through
+		case 3:
+			GS_MIX8_SAMPLE(a2, 3);
+			// Fall through
+		case 4:
+			GS_MIX8_SAMPLE(a3, 4);
+			// Fall through
+		default:
+			if (cycles + store > ne || at + 16 > mixMask + 1) {
+				part = 5;
+				goto out;
+			}
+			STORE_32(a0, at, mix);
+			STORE_32(a1, at + 4, mix);
+			STORE_32(a2, at + 8, mix);
+			STORE_32(a3, at + 12, mix);
+			cycles += store;
+			at += 16;
+			++done;
+		}
+		part = 0;
+		++half;
+	}
+out:
+#undef GS_MIX8_SAMPLE
+	if (!done) {
+		return step;
+	}
+	r[0] = a0;
+	r[1] = a1;
+	r[10] = a2;
+	r[14] = a3;
+	r[3] += from - fromStart;
+	r[5] += at - (r[5] & mixMask);
+	r[6] = low;
+	r[7] = phase;
+	r[8] = left;
+	r[9] = r9;
+	r[12] = delta;
+	b->cycles = cycles;
+	if (flags == BY_SAMPLE) {
+		gsnSubs(b, delta + low, low);
+	} else if (flags == BY_PHASE) {
+		gsnAdds(b, sum - r4, r4);
+	} else if (flags == BY_COUNT) {
+		gsnSubs(b, left + 8, 8);
+	}
+	gsIwramWriteGen += iw;
+	*steps += done;
+	return half == 3 ? 13 : half == 2 ? 12 : half * 6 + part;
+}
+
 // Called at a sample's mul(ne) or a half's ldm inside the loop (arm.c, and
 // gsTryMixOutJump for the first sample's mul).
 __attribute__((noinline)) bool gsTryGs2Mix8Jump(struct ARMCore* cpu) {
@@ -681,6 +885,12 @@ __attribute__((noinline)) bool gsTryGs2Mix8Jump(struct ARMCore* cpu) {
 	uint32_t* r = b.r;
 	unsigned steps = 0;
 	bool done = false;
+	step = v == 0 ? _gs2Mix8Run(&b, 0, step, cpu->nextEvent, &steps) : v == 1 ? _gs2Mix8Run(&b, 1, step, cpu->nextEvent, &steps) :
+	                                                                            _gs2Mix8Run(&b, 2, step, cpu->nextEvent, &steps);
+	if (step == 13) {
+		done = true;
+	}
+	// (What it left, if it may: other memory.)
 	while (!done) {
 		int32_t max = _gs2Mix8StepMax(&b, v, step);
 		if (!max || b.cycles + max > cpu->nextEvent) {
