@@ -1475,6 +1475,26 @@ static inline bool _triRowEnd(struct GsNative* b, uint32_t* iwram, int32_t endCo
 	return more;
 }
 
+// The routine as last checked, setup (with its lower half) and rows. It holds
+// while nothing else has written to IWRAM (gsIwramWriteGen; these natives keep
+// clear of it): small triangles by the hundred cost more to check than to draw.
+static struct {
+	uint32_t gen;
+	bool setup, rows;
+	bool shaded;
+	uint32_t start, tail; // offsets in IWRAM: the setup, the lower half
+	uint32_t headPc; // the rows
+	struct GsTri t;
+	int log2w;
+} gsTriSeen;
+
+static inline void _triSeenBegin(void) {
+	if (gsTriSeen.gen != gsIwramWriteGen) {
+		gsTriSeen.setup = false;
+		gsTriSeen.rows = false;
+	}
+}
+
 __attribute__((noinline)) bool gsTryGs2TriJump(struct ARMCore* cpu) {
 	struct GBA* gba = (struct GBA*) cpu->master;
 	uint32_t pc = cpu->gprs[ARM_PC] - WORD_SIZE_ARM;
@@ -1499,6 +1519,32 @@ __attribute__((noinline)) bool gsTryGs2TriJump(struct ARMCore* cpu) {
 	struct GsTri t;
 	const uint32_t* first;
 	int half = 0;
+	int log2w = 0;
+	const uint32_t* end;
+	const uint32_t* head;
+	int i;
+	_triSeenBegin();
+	if (gsTriSeen.rows) {
+		const uint32_t word = (pc - gsTriSeen.headPc) >> 2;
+		const uint32_t len = gsTriSeen.t.len;
+		if (!word) {
+			at = AT_HEAD;
+		} else if (word == GS_TRI_PRO + 2 * len + 2) {
+			at = AT_END;
+		} else if (word == GS_TRI_PRO || word == GS_TRI_PRO + len) {
+			at = AT_TEXEL;
+			half = word != GS_TRI_PRO;
+		} else {
+			gsTriSeen.rows = false;
+		}
+		if (gsTriSeen.rows) {
+			t = gsTriSeen.t;
+			log2w = gsTriSeen.log2w;
+			head = w - word;
+			end = head + GS_TRI_PRO + 2 * len + 2;
+			goto known;
+		}
+	}
 	if (w[0] == 0xE1B0A1C3u) {
 		at = AT_HEAD;
 		first = w + GS_TRI_PRO;
@@ -1526,26 +1572,25 @@ __attribute__((noinline)) bool gsTryGs2TriJump(struct ARMCore* cpu) {
 		half = w[t.len] == 0xE2500002u;
 		first = half ? w - t.len : w;
 	}
-	const uint32_t* end = first + 2 * t.len + 2;
+	end = first + 2 * t.len + 2;
 	if (end[-2] != 0xE2500002u || end[-1] != (0xCA000000u | (uint32_t) ((-2 * t.len - 3) & 0xFFFFFF)) ||
 	    memcmp(first, first + t.len, t.len * WORD_SIZE_ARM)) {
 		return false;
 	}
-	const uint32_t* head = first - GS_TRI_PRO;
+	head = first - GS_TRI_PRO;
 	uint32_t h = GS_SIG_SEED;
-	int i;
 	for (i = 0; i < GS_TRI_PRO; ++i) {
 		h = gsSigStep(h, head[i]);
 	}
 	for (i = 0; i < GS_TRI_END; ++i) {
 		h = gsSigStep(h, end[i]);
 	}
-	int log2w = 0;
 	for (i = 0; i < (int) (sizeof(gsTriRows) / sizeof(*gsTriRows)); ++i) {
 		if (gsTriRows[i].sig == h && gsTriRows[i].kind == t.kind) {
 			log2w = gsTriRows[i].log2w;
 		}
 	}
+known:;
 	struct GsNative b;
 	gsnBegin(&b, cpu, gba);
 	if (!log2w || !gsnIwram(b.r[13]) || (b.r[13] & 3) || (b.r[13] & (GBA_SIZE_IWRAM - 1)) > GBA_SIZE_IWRAM - 28) {
@@ -1631,6 +1676,20 @@ __attribute__((noinline)) bool gsTryGs2TriJump(struct ARMCore* cpu) {
 		return false;
 	}
 	++gsIwramWriteGen;
+	gsTriSeen.gen = gsIwramWriteGen;
+	gsTriSeen.rows = true;
+	gsTriSeen.headPc = headPc;
+	gsTriSeen.t = t;
+	gsTriSeen.log2w = log2w;
+	if (gsTriSeen.setup) {
+		// The canvas over the setup: it has to be checked again.
+		uint32_t canvas;
+		LOAD_32(canvas, literals & (GBA_SIZE_IWRAM - 4), iwram);
+		const uint32_t lowest = canvas & (GBA_SIZE_IWRAM - 1);
+		if (gsnIwram(canvas) && lowest < gsTriSeen.tail + 0x100 && lowest + (1u << (2 * log2w)) > gsTriSeen.start) {
+			gsTriSeen.setup = false;
+		}
+	}
 	uint32_t next = headPc;
 	if (done) {
 		next += (uint32_t) ((const uint8_t*) (end + GS_TRI_END) - (const uint8_t*) head);
@@ -1698,7 +1757,7 @@ static inline int32_t _umulWait(uint32_t s) {
 
 unsigned gsTriSetups = 0;
 
-__attribute__((noinline)) bool gsTryGs2TriSetupJump(struct ARMCore* cpu) {
+static bool _triSetupJump(struct ARMCore* cpu) {
 	struct GBA* gba = (struct GBA*) cpu->master;
 	const uint32_t pc = cpu->gprs[ARM_PC] - WORD_SIZE_ARM;
 	const uint32_t off = pc & (GBA_SIZE_IWRAM - 1);
@@ -1715,6 +1774,19 @@ __attribute__((noinline)) bool gsTryGs2TriSetupJump(struct ARMCore* cpu) {
 	const uint32_t op = iwram[off >> 2];
 	if (cpu->prefetch[0] != op || cpu->prefetch[1] != iwram[(off >> 2) + 1]) {
 		return false;
+	}
+	const uint32_t base = pc - off;
+	_triSeenBegin();
+	if (gsTriSeen.setup) {
+		// (It knows its entries: another place, false.)
+		if (_triSetup(cpu, gba, pc, base + gsTriSeen.start, base + gsTriSeen.tail, gsTriSeen.tail - gsTriSeen.start + GS_TRI_TAIL_WORDS * 4, gsTriSeen.shaded)) {
+			gsTriSeen.gen = gsIwramWriteGen;
+			++gsTriSetups;
+			return true;
+		}
+		if (off - gsTriSeen.start <= gsTriSeen.tail - gsTriSeen.start) {
+			return false;
+		}
 	}
 	// Its start: from the entry's place in it, or from the lower half's last branch.
 	int32_t start = -1;
@@ -1781,12 +1853,29 @@ __attribute__((noinline)) bool gsTryGs2TriSetupJump(struct ARMCore* cpu) {
 	    m->waitstatesNonseq32[GBA_REGION_ROM0] > 5 || m->waitstatesSeq32[GBA_REGION_ROM0] > 5) {
 		return false;
 	}
-	const uint32_t base = pc - off;
 	if (!_triSetup(cpu, gba, pc, base + (uint32_t) start, base + tail, tail - (uint32_t) start + GS_TRI_TAIL_WORDS * 4, shaded)) {
 		return false;
 	}
+	gsTriSeen.gen = gsIwramWriteGen;
+	gsTriSeen.setup = true;
+	gsTriSeen.shaded = shaded;
+	gsTriSeen.start = start;
+	gsTriSeen.tail = tail;
 	++gsTriSetups;
 	return true;
+}
+
+__attribute__((noinline)) bool gsTryGs2TriSetupJump(struct ARMCore* cpu) {
+	if (!_triSetupJump(cpu)) {
+		return false;
+	}
+	// On through its rows and the next ones, up to the event.
+	while (true) {
+		const uint32_t op = cpu->prefetch[0];
+		if (!(op == 0xE1B0A1C3u ? gsTryGs2TriJump(cpu) : (op & ~0xC0u) == 0xE3530000u && _triSetupJump(cpu))) {
+			return true;
+		}
+	}
 }
 
 static int32_t _vramStoreCost(struct GsNative* b, struct ARMCore* cpu, struct GBA* gba, int32_t start, int count);
