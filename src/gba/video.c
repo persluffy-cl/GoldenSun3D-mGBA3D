@@ -351,7 +351,8 @@ static int _gsDetLength(int slot) {
 }
 
 uint16_t gsDeterminismKeys(uint16_t keys) {
-	if (gsDetFrame < 0) {
+	extern bool gsFoeWalking(void);
+	if (gsDetFrame < 0 || gsFoeWalking()) {
 		return keys;
 	}
 	int frame = gsDetFrame;

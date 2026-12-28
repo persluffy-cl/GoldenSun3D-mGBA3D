@@ -2739,6 +2739,19 @@ static void _gsPickUpdate(void) {
 // Golden Sun's backdrops are among The Lost Age's, under other numbers.
 #define GS_BD_TILES 0x8000
 #define GS_BD_COLOUR 96
+// Which lists the game on screen takes: 0 Golden Sun's, 1 The Lost Age's
+// (Spanish and English), -1 none.
+static int _gsListsOf(const struct GBA* gba) {
+	if (!gba->memory.rom) {
+		return -1;
+	}
+	const char* code = (const char*) gba->memory.rom + 0xAC;
+	if (gba->memory.romSize == 0x1000000 && (!memcmp(code, "AGFE", 4) || !memcmp(code, "AGFS", 4))) {
+		return 1;
+	}
+	return gsRomGame != GS_GAME_OTHER && !gsRomIsGs2(code, gba->memory.romSize) ? 0 : -1;
+}
+
 struct GsBackdrop {
 	uint8_t id;
 	const char* name;
@@ -2855,23 +2868,17 @@ static void _gsBackdropUpdate(struct mGUIRunner* runner) {
 		return;
 	}
 	struct GBA* gba = runner->core->board;
-	const char* code = (const char*) gba->memory.rom + 0xAC;
 	static const struct GsBackdropGame games[3] = {
 		{ 0x680000, 0x24, 0x670, 0x56C }, // The Lost Age
 		{ 0x321800, 0x1E74, 0x648, 0x544 }, // Golden Sun in Spanish
 		{ 0x320000, 0x1E74, 0x648, 0x544 }, // in English, and Reloaded
 	};
-	const struct GsBackdropGame* game;
-	if (!gba->memory.rom) {
-		return;
-	} else if (gba->memory.romSize == 0x1000000 && (!memcmp(code, "AGFE", 4) || !memcmp(code, "AGFS", 4))) {
-		game = &games[0];
-	} else if (gsRomGame != GS_GAME_OTHER && !gsRomIsGs2(code, gba->memory.romSize)) {
-		game = &games[gsRomGame == GS_GAME_SPAIN ? 1 : 2];
-	} else {
+	const int lists = _gsListsOf(gba);
+	if (lists < 0) {
 		return;
 	}
-	gsBdGame = game == &games[0];
+	const struct GsBackdropGame* game = &games[lists ? 0 : gsRomGame == GS_GAME_SPAIN ? 1 : 2];
+	gsBdGame = lists;
 	const int count = gsBackdrops[gsBdGame].count;
 	int* choice = &gsBdChoice[gsBdGame];
 	static int own = -1; // the battle's, while another one is up
@@ -2903,25 +2910,44 @@ static void _gsBackdropUpdate(struct mGUIRunner* runner) {
 	}
 }
 
-// The enemies of The Lost Age's next battles chosen by touch in the field, to
-// see its bosses. Every formation of the
-// ROM's copy in memory becomes the boss's, whose HP goes up to outlast any
-// number of summons; "los del juego" puts the table back. Formations (24
-// bytes: five IDs less 8 as halfwords, then least and most of each at +10 and
-// +15) and enemy data (76 bytes, HP at +16) where GSRecomp's notes give them.
-#define GS_FOE_ROWS 0x294
-#define GS_FOE_ROW 24
-#define GS_FOE_DATA 0x4C
+// The enemies of the next battles chosen by touch in the field, to see the
+// bosses. Every formation of the ROM's copy in memory becomes the boss's; "los del juego" puts the table
+// back. In measurement builds the boss's HP goes up to outlast any number of
+// summons. The Lost Age's formations (24 bytes: five IDs less 8 as halfwords,
+// then least and most of each at +10 and +15) and enemy data (76 bytes, HP at
+// +16) are where GSRecomp's notes give them. Golden Sun's: 16 bytes (a flag,
+// five IDs less 8 as bytes, least and most at +6 and +11) and 84.
 #define GS_FOE_HP 30000
-static const struct { uint16_t row; const char* name; } gsFoes[] = {
+struct GsFoe {
+	uint16_t row;
+	const char* name;
+};
+static const struct GsFoe gsFoes2[] = {
 	{ 0, "los del juego" }, { 53, "Chestbeaters" }, { 55, "Rey Escorpion" }, { 56, "Briggs" }, { 59, "Aqua Hydra" }, { 61, "Serpiente" },
 	{ 66, "Avimander" }, { 67, "Poseidon" }, { 69, "Moapa y caballeros" }, { 74, "Karst y Agatio" }, { 77, "Dragones de fuego" },
 	{ 78, "Doom Dragon" }, { 233, "Sentinel" }, { 221, "Valukar" }, { 176, "Star Magician" }, { 230, "Dullahan" },
 };
-#define GS_FOES ((int) (sizeof(gsFoes) / sizeof(*gsFoes)))
+static const struct GsFoe gsFoes1[] = {
+	{ 0, "los del juego" }, { 106, "Tret" }, { 108, "Saturos" }, { 139, "Simio asesino" }, { 158, "Estatua de Hydros" }, { 170, "Manticora" },
+	{ 213, "Kraken" }, { 242, "Navampa" }, { 266, "Toadonpa" }, { 288, "Lagarto de tormenta" }, { 289, "Lagarto de tempestad" },
+	{ 346, "Saturos y Menardi" }, { 347, "Dragon Fusion" }, { 294, "Grifos" }, { 296, "Rey lagarto" }, { 297, "Quimeras" },
+	{ 301, "Cerberos" }, { 302, "Deadbeard" },
+};
+static const struct GsFoeList {
+	const struct GsFoe* foes;
+	int count;
+	int rows, row; // the table's rows and their size
+	int most; // where in a row the most of each is
+	int data; // an enemy's size
+} gsFoeLists[2] = {
+	{ gsFoes1, sizeof(gsFoes1) / sizeof(*gsFoes1), 380, 16, 11, 0x54 },
+	{ gsFoes2, sizeof(gsFoes2) / sizeof(*gsFoes2), 0x294, 24, 15, 0x4C },
+};
+static int gsFoeGame = 0; // the game on screen: its list
+#define GS_FOES (gsFoeLists[gsFoeGame].count)
 static int gsFoeChoice = 0;
 // Chosen in a battle: a moment after the last touch, back to a state one step
-// before one (arena_en.ss / arena_es.ss next to the logs) and walked into it.
+// before one (arena_en.ss / arena_es.ss / arena_gs1.ss next to the logs) and walked into it.
 // Where the game was is kept first (before_arena.ss): "los del juego", chosen in
 // a battle, goes back there.
 #define GS_FOE_BACK "/3ds/mgba/before_arena.ss"
@@ -2935,21 +2961,33 @@ static int gsFoeWalk = 0;
 static bool gsFoeShown = false;
 static int gsFoeY = 28; // its label's: under the music's
 
+static unsigned _gsFoeId(const uint8_t* row, int i) {
+	return gsFoeGame ? row[i * 2] | (row[i * 2 + 1] << 8) : row[1 + i];
+}
+
 static void _gsFoeApply(struct GBA* gba, int choice) {
-	static uint8_t table[GS_FOE_ROWS * GS_FOE_ROW];
+	static uint8_t table[0x294 * 24];
 	static uint16_t hp[5];
 	static uint32_t hpAt[5];
 	static const void* savedRom = NULL;
 	static uint32_t savedId = 0;
 	static int applied = 0;
+	const struct GsFoeList* list = &gsFoeLists[gsFoeGame];
+	const size_t size = list->rows * list->row;
 	uint8_t* rom = (uint8_t*) gba->memory.rom;
 	uint32_t id;
 	memcpy(&id, rom + 0xAC, 4);
-	const bool english = rom[0xAF] == 'E';
-	const uint32_t rows = english ? 0x12CE7C : 0x12CE94;
-	const uint32_t data = english ? 0xB9E7C : 0xC2E88;
+	uint32_t rows, data;
+	if (gsFoeGame) {
+		const bool english = rom[0xAF] == 'E';
+		rows = english ? 0x12CE7C : 0x12CE94;
+		data = english ? 0xB9E7C : 0xC2E88;
+	} else {
+		rows = gsRomGame == GS_GAME_SPAIN ? 0xC9C50 : gsRomGame == GS_GAME_ENGLISH ? 0xC5C38 : 0xC5C50;
+		data = gsRomGame == GS_GAME_SPAIN ? 0x85EC8 : 0x80EC8;
+	}
 	if (savedRom != rom || savedId != id) {
-		memcpy(table, rom + rows, sizeof(table));
+		memcpy(table, rom + rows, size);
 		savedRom = rom;
 		savedId = id;
 		applied = 0;
@@ -2959,7 +2997,7 @@ static void _gsFoeApply(struct GBA* gba, int choice) {
 	}
 	int i;
 	if (applied) {
-		memcpy(rom + rows, table, sizeof(table));
+		memcpy(rom + rows, table, size);
 		for (i = 0; i < 5; ++i) {
 			if (hpAt[i]) {
 				memcpy(rom + hpAt[i], &hp[i], 2);
@@ -2971,27 +3009,32 @@ static void _gsFoeApply(struct GBA* gba, int choice) {
 	if (!choice) {
 		return;
 	}
-	const uint8_t* boss = &table[gsFoes[choice].row * GS_FOE_ROW];
-	for (i = 1; i < GS_FOE_ROWS; ++i) {
-		if (table[i * GS_FOE_ROW] | table[i * GS_FOE_ROW + 1]) {
-			memcpy(rom + rows + i * GS_FOE_ROW, boss, GS_FOE_ROW);
+	const uint8_t* boss = &table[list->foes[choice].row * list->row];
+	for (i = 1; i < list->rows; ++i) {
+		const uint8_t* most = &table[i * list->row + list->most];
+		if (most[0] | most[1] | most[2] | most[3] | most[4]) {
+			memcpy(rom + rows + i * list->row, boss, list->row);
 		}
 	}
+#ifdef GS_PERF_LOG
 	for (i = 0; i < 5; ++i) {
-		uint16_t foe, much = GS_FOE_HP;
-		memcpy(&foe, boss + i * 2, 2);
+		unsigned foe = _gsFoeId(boss, i);
+		uint16_t much = GS_FOE_HP;
 		int k;
 		for (k = 0; k < i; ++k) { // (a pair of the same: once)
-			if (hpAt[k] == data + foe * GS_FOE_DATA + 0x10) {
+			if (hpAt[k] == data + foe * list->data + 0x10) {
 				foe = 0;
 			}
 		}
 		if (foe) {
-			hpAt[i] = data + foe * GS_FOE_DATA + 0x10;
+			hpAt[i] = data + foe * list->data + 0x10;
 			memcpy(&hp[i], rom + hpAt[i], 2);
 			memcpy(rom + hpAt[i], &much, 2);
 		}
 	}
+#else
+	UNUSED(data);
+#endif
 }
 
 static bool gsFoeContains(int x, int y) {
@@ -3005,8 +3048,13 @@ static void _gsFoeUpdate(struct mGUIRunner* runner) {
 	}
 	struct GBA* gba = runner->core->board;
 	const char* code = (const char*) gba->memory.rom + 0xAC;
-	if (!gba->memory.rom || gba->memory.romSize != 0x1000000 || (memcmp(code, "AGFE", 4) && memcmp(code, "AGFS", 4))) {
+	const int game = _gsListsOf(gba);
+	if (game < 0) {
 		return;
+	}
+	if (game != gsFoeGame) { // the other game's choice means nothing here
+		gsFoeGame = game;
+		gsFoeChoice = 0;
 	}
 	if (!gsExtrasOn) {
 		gsFoeWait = gsFoeWalk = 0;
@@ -3021,8 +3069,14 @@ static void _gsFoeUpdate(struct mGUIRunner* runner) {
 	lastFrame = gba->video.frameCounter;
 	const bool battle = (gba->memory.io[0] & 7) == 1;
 	const char* arena = code[3] == 'E' ? "/3ds/mgba/arena_en.ss" : "/3ds/mgba/arena_es.ss";
-	static int hasArena = -1;
-	if (hasArena < 0) {
+	if (!game) {
+		arena = gsRomGame == GS_GAME_SPAIN ? "/3ds/mgba/arena_gs1.ss" : NULL;
+	}
+	static int hasArena = -1, arenaOf = -1;
+	if (!arena) {
+		hasArena = 0;
+	} else if (hasArena < 0 || arenaOf != code[3] + game) {
+		arenaOf = code[3] + game;
 		struct VFile* vf = VFileOpen(arena, O_RDONLY);
 		hasArena = vf != NULL;
 		if (vf) {
@@ -3927,6 +3981,205 @@ static void _gsTeamRect(u32 color, int x, int y, int w, int h) {
 	ctrAddRectEx(color, x, y, w, h, 2, 2, 4, 4, 0);
 }
 
+// The lists' names as shown: with their accents (Latin-1) in Spanish, or in
+// English for the English games. A name with neither is the same in both; the
+// "GS1: " and " (GS1)" around one stay.
+static const char* _gsShown(const char* name) {
+	static const struct { const char* name; const char* spanish; const char* english; } words[] = {
+	{ "la del juego", NULL, "the game's" },
+	{ "los del juego", NULL, "the game's" },
+	{ "el del juego", NULL, "the game's" },
+	{ "Sin adeptos", NULL, "No Adepts" },
+	{ "Jefe", NULL, "Boss" },
+	{ "Dragones", NULL, "Dragons" },
+	{ "Vs. (cable)", NULL, "Link battle" },
+	{ "Barco", NULL, "Ship" },
+	{ "Agatio y Karst", NULL, "Agatio and Karst" },
+	{ "Saturos y Menardi", NULL, "Saturos and Menardi" },
+	{ "Dragon Fusion", "Drag\363n Fusi\363n", "Fusion Dragon" },
+	{ "Mapa", NULL, "World map" },
+	{ "Mapa (GS2, 2)", NULL, "World map (GS2, 2)" },
+	{ "Mar de Karagol", NULL, "Karagol Sea" },
+	{ "Rituales", NULL, "Rituals" },
+	{ "Islas Apojii", NULL, "Apojii Islands" },
+	{ "Islas", NULL, "Islands" },
+	{ "Fiesta de Izumo", NULL, "Izumo festival" },
+	{ "Aldea de chamanes", NULL, "Shaman Village" },
+	{ "Mar del Tiempo", NULL, "Sea of Time" },
+	{ "Templo Kandoreano", NULL, "Kandorean Temple" },
+	{ "Cavernas", NULL, "Caverns" },
+	{ "Catacumbas de Madra", NULL, "Madra Catacombs" },
+	{ "Roca de aire", NULL, "Air's Rock" },
+	{ "Roca de agua", NULL, "Aqua Rock" },
+	{ "Roca Gaia", NULL, "Gaia Rock" },
+	{ "Estatua de Gabomba", NULL, "Gabomba Statue" },
+	{ "Pantano Taopo", NULL, "Taopo Swamp" },
+	{ "Ruinas de Ankohl", NULL, "Ankohl Ruins" },
+	{ "Torre de Tundaria", NULL, "Tundaria Tower" },
+	{ "Faro de Jupiter", "Faro de J\372piter", "Jupiter Lighthouse" },
+	{ "Roca de magma", NULL, "Magma Rock" },
+	{ "Faro de Marte", NULL, "Mars Lighthouse" },
+	{ "Aldea", NULL, "Village" },
+	{ "Pueblo", NULL, "Town" },
+	{ "Pueblo inquieto", NULL, "Uneasy town" },
+	{ "Aldea remota", NULL, "Remote village" },
+	{ "Puerto", NULL, "Harbor" },
+	{ "Palacio", NULL, "Palace" },
+	{ "Templo", NULL, "Temple" },
+	{ "Tristeza", NULL, "Sorrow" },
+	{ "Prueba tu suerte", NULL, "Try your luck" },
+	{ "Coliseo", NULL, "Colosseum" },
+	{ "Carrera de Colosso", NULL, "Colosso race" },
+	{ "Sanctasanctorum", "Sanctasanct\363rum", "Sol Sanctum" },
+	{ "Bosque", NULL, "Forest" },
+	{ "Cueva", NULL, "Cave" },
+	{ "Mazmorra", NULL, "Dungeon" },
+	{ "Desierto", NULL, "Desert" },
+	{ "Faro de Babi", NULL, "Babi Lighthouse" },
+	{ "Laberinto", NULL, "Maze" },
+	{ "Tema de Babi", NULL, "Babi's theme" },
+	{ "Faro de Mercurio", NULL, "Mercury Lighthouse" },
+	{ "Faro de Venus", NULL, "Venus Lighthouse" },
+	{ "Estrellas elementales", NULL, "Elemental Stars" },
+	{ "Campo", NULL, "Field" },
+	{ "Arboleda", NULL, "Grove" },
+	{ "Rocas", NULL, "Rocks" },
+	{ "Palmeras", NULL, "Palm trees" },
+	{ "Canon", "Ca\361\363n", "Canyon" },
+	{ "Tierra rosada", NULL, "Pink earth" },
+	{ "Tierra rosada 2", NULL, "Pink earth 2" },
+	{ "Montana", "Monta\361a", "Mountain" },
+	{ "Desfiladero", NULL, "Gorge" },
+	{ "Rocas rojas", NULL, "Red rocks" },
+	{ "Laguna", NULL, "Lagoon" },
+	{ "Cascadas", NULL, "Waterfalls" },
+	{ "Playa", NULL, "Beach" },
+	{ "Nieve", NULL, "Snow" },
+	{ "Ventisca", NULL, "Blizzard" },
+	{ "Nieve descartada", NULL, "Unused snow" },
+	{ "Cueva con agua", NULL, "Cave with water" },
+	{ "Cueva azul", NULL, "Blue cave" },
+	{ "Cueva de lava", NULL, "Lava cave" },
+	{ "Cueva verde", NULL, "Green cave" },
+	{ "Cueva morada", NULL, "Purple cave" },
+	{ "Bodega", NULL, "Hold" },
+	{ "Cubierta", NULL, "Deck" },
+	{ "Engranajes", NULL, "Gears" },
+	{ "Ruinas", NULL, "Ruins" },
+	{ "Templo dorado", NULL, "Golden temple" },
+	{ "Ruinas con agua", NULL, "Ruins with water" },
+	{ "Ruinas verdes", NULL, "Green ruins" },
+	{ "Templo de lava", NULL, "Lava temple" },
+	{ "Piramides", "Pir\341mides", "Pyramids" },
+	{ "Faro morado", NULL, "Purple lighthouse" },
+	{ "Torre morada", NULL, "Purple tower" },
+	{ "Torre naranja", NULL, "Orange tower" },
+	{ "Cima de dragones", NULL, "Dragons' summit" },
+	{ "Cima de dragones 2", NULL, "Dragons' summit 2" },
+	{ "Faro helado", NULL, "Frozen lighthouse" },
+	{ "Orbe morado", NULL, "Purple orb" },
+	{ "Boca de dragon", "Boca de drag\363n", "Dragon's mouth" },
+	{ "Dragon rojo", "Drag\363n rojo", "Red dragon" },
+	{ "Dragon helado", "Drag\363n helado", "Ice dragon" },
+	{ "Mar morado", NULL, "Purple sea" },
+	{ "Arena", NULL, "Sand" },
+	{ "Selva", NULL, "Jungle" },
+	{ "Claro", NULL, "Clearing" },
+	{ "Bosque viejo", NULL, "Old forest" },
+	{ "Bosque maldito", NULL, "Cursed forest" },
+	{ "Desierto 2", NULL, "Desert 2" },
+	{ "Cueva de aranas", "Cueva de ara\361as", "Spider cave" },
+	{ "Cueva 2", NULL, "Cave 2" },
+	{ "Mina", NULL, "Mine" },
+	{ "Orbe azul", NULL, "Blue orb" },
+	{ "Cima (fuego)", NULL, "Summit (fire)" },
+	{ "Cima", NULL, "Summit" },
+	{ "Almacen", "Almac\351n", "Storehouse" },
+	{ "Barco 2", NULL, "Ship 2" },
+	{ "Cielo morado", NULL, "Purple sky" },
+	{ "Atardecer", NULL, "Sunset" },
+	{ "Sol", NULL, "Sun" },
+	{ "Dunas", NULL, "Dunes" },
+	{ "Tormenta", NULL, "Storm" },
+	{ "Mundo", NULL, "World" },
+	{ "Espacio", NULL, "Space" },
+	{ "Atmosfera", "Atm\363sfera", "Atmosphere" },
+	{ "Luna", NULL, "Moon" },
+	{ "Pradera", NULL, "Meadow" },
+	{ "Aldea con lluvia", NULL, "Village in the rain" },
+	{ "Cueva con lago", NULL, "Cave with a lake" },
+	{ "Rey Escorpion", "Rey Escorpi\363n", "King Scorpion" },
+	{ "Serpiente", NULL, "Serpent" },
+	{ "Moapa y caballeros", NULL, "Moapa and Knights" },
+	{ "Karst y Agatio", NULL, "Karst and Agatio" },
+	{ "Dragones de fuego", NULL, "Flame Dragons" },
+	{ "Simio asesino", NULL, "Killer Ape" },
+	{ "Estatua de Hydros", NULL, "Hydros Statue" },
+	{ "Manticora", "Mant\355cora", "Manticore" },
+	{ "Lagarto de tormenta", NULL, "Storm Lizard" },
+	{ "Lagarto de tempestad", NULL, "Tempest Lizard" },
+	{ "Grifos", NULL, "Gryphons" },
+	{ "Rey lagarto", NULL, "Lizard King" },
+	{ "Quimeras", NULL, "Chimeras" },
+	{ "Cerberos", NULL, "Cerebuses" },
+	{ "sin disfraz", NULL, "no costume" },
+	{ "Caballero", NULL, "Knight" },
+	{ "Asesino", NULL, "Assassin" },
+	{ "Armadura", NULL, "Living Armor" },
+	{ "Espectro", NULL, "Ghost Army" },
+	{ "Sirena", NULL, "Siren" },
+	{ "Arpia", "Arp\355a", "Harpy" },
+	{ "Minotauro", NULL, "Minotaurus" },
+	{ "Hombre lobo", NULL, "Wolfkin" },
+	{ "Lagarto", NULL, "Lizard Man" },
+	{ "Gargola", "G\341rgola", "Gargoyle" },
+	{ "Golem", "G\363lem", "Golem" },
+	{ "Esqueleto", NULL, "Skeleton" },
+	{ "Momia", NULL, "Foul Mummy" },
+	{ "Goblin", NULL, "Mini-Goblin" },
+	{ "Quimera", NULL, "Chimera" },
+	{ "Cerbero", NULL, "Cerberus" },
+	{ "Fenix", "F\351nix", "Phoenix" },
+	{ "Dragon azul", "Drag\363n azul", "Blue Dragon" },
+	{ "Bestia roja", NULL, "Red beast" },
+	{ "Hombre bestia", NULL, "Beastman" },
+	{ "Raton", "Rat\363n", "Mouse" },
+	{ "Sabio", NULL, "Wise man" },
+	{ "Guerrero rojo", NULL, "Red warrior" },
+	{ "Guardia", NULL, "Guard" },
+	{ "Dama azul", NULL, "Blue lady" },
+	{ "Bailarina", NULL, "Dancer" },
+	{ "Cocinero", NULL, "Cook" },
+	{ "Marinero", NULL, "Sailor" },
+	{ "Minero", NULL, "Miner" },
+	{ "Anciano", NULL, "Old man" },
+	{ "Enmascarado", NULL, "Masked man" },
+	{ "Turbante rojo", NULL, "Red turban" },
+	};
+	static char shown[48];
+	size_t skip = strncmp(name, "GS1: ", 5) ? 0 : 5;
+	size_t len = strlen(name);
+	unsigned i, pass;
+	for (pass = 0; pass < 2; ++pass) {
+		for (i = 0; i < sizeof(words) / sizeof(*words); ++i) {
+			if (strlen(words[i].name) == len - skip && !memcmp(words[i].name, name + skip, len - skip)) {
+				const char* to = gsUiEnglish ? words[i].english : words[i].spanish;
+				if (!to) {
+					return name;
+				}
+				snprintf(shown, sizeof(shown), "%.*s%s%s", (int) skip, name, to, name + len);
+				return shown;
+			}
+		}
+		if (pass || len < 7 || strncmp(name + len - 6, " (GS", 4)) {
+			break;
+		}
+		// Without its game.
+		len -= 6;
+	}
+	return name;
+}
+
 static void _gsTeamDraw(struct mGUIRunner* runner) {
 	unsigned gsFontWidthLatin1(const struct GUIFont* font, const char* text);
 	struct GUIFont* font = runner->params.font;
@@ -3968,22 +4221,30 @@ static void _gsTeamDraw(struct mGUIRunner* runner) {
 		memcpy(text, r, 15);
 		text[15] = '\0';
 		gsFontPrintOutlined(font, x + 28 + gsFontWidthLatin1(font, text), y, 0xFF000000, color, text);
-		snprintf(text, sizeof(text), "Nv%d", r[0xF]);
+		snprintf(text, sizeof(text), gsUiEnglish ? "Lv%d" : "Nv%d", r[0xF]);
 		gsFontPrintOutlined(font, x + GS_TEAM_CELL_W - 6, y, 0xFF000000, color, text);
 		if (gsSkinOk) {
 			char skin[32];
-			snprintf(skin, sizeof(skin), "< %s >", gsSkins[gsTeamSkin[c]].name);
+			snprintf(skin, sizeof(skin), "< %s >", _gsShown(gsSkins[gsTeamSkin[c]].name));
 			gsFontPrintOutlined(font, x + (GS_TEAM_CELL_W + gsFontWidthLatin1(font, skin)) / 2, y + 20, 0xFF000000,
 			                    gsTeamSkin[c] ? 0xFFFF90FF : 0xFFA0A0A0, skin);
 		}
 	}
-	static const char* const buttons[3] = { "Original", "Cancelar", "Listo" };
+	static const char* const buttons2[2][3] = { { "Original", "Cancelar", "Listo" }, { "Original", "Cancel", "Done" } };
+	const char* const* buttons = buttons2[gsUiEnglish];
 	for (i = 0; i < 3; ++i) {
 		gsFontPrintOutlined(font, 54 + i * 106 + gsFontWidthLatin1(font, buttons[i]) / 2, GS_TEAM_BUTTONS + 25, 0xFF000000,
 		                    can[i] ? 0xFFFFFFFF : 0xFF808080, buttons[i]);
 	}
-	static const char* const modes[3] = { "< Modo: solo dibujo >", "< Modo: equilibrado >", "< Modo: completo >" };
-	const char* title = gsFormFoes ? modes[gsTeamMode] : gsL.gs2 ? "Toca en orden: 4 pelean" : "Toca en orden (hasta 4)";
+	static const char* const modes[2][3] = {
+		{ "< Modo: solo dibujo >", "< Modo: equilibrado >", "< Modo: completo >" },
+		{ "< Mode: looks only >", "< Mode: balanced >", "< Mode: full >" },
+	};
+	static const char* const titles[2][2] = {
+		{ "Toca en orden (hasta 4)", "Toca en orden: 4 pelean" },
+		{ "Touch in order (up to 4)", "Touch in order: 4 fight" },
+	};
+	const char* title = gsFormFoes ? modes[gsUiEnglish][gsTeamMode] : titles[gsUiEnglish][gsL.gs2 ? 1 : 0];
 	gsFontPrintOutlined(font, 160 + gsFontWidthLatin1(font, title) / 2, 20, 0xFF000000, 0xFFFFFFFF, title);
 	ctrFlushBatch();
 }
@@ -4493,14 +4754,15 @@ static void _drawFrame(struct mGUIRunner* runner, bool faded) {
 	if (gsTeamShown && !faded) {
 		C3D_FrameDrawOn(bottomScreen);
 		ctrSetViewportSize(320, 240, true);
-		gsFontPrintOutlined(runner->params.font, 314, GS_TEAM_Y + 20, 0xFF000000, 0xFFFFFFFF, "Equipo...");
+		gsFontPrintOutlined(runner->params.font, 314, GS_TEAM_Y + 20, 0xFF000000, 0xFFFFFFFF, gsUiEnglish ? "Team..." : "Equipo...");
 		ctrFlushBatch();
 	}
 	if (gsFoeShown && !faded) {
 		C3D_FrameDrawOn(bottomScreen);
 		ctrSetViewportSize(320, 240, true);
 		char line[64];
-		snprintf(line, sizeof(line), "< Enemigos: %s >", gsFoes[gsFoeChoice].name);
+		snprintf(line, sizeof(line), gsUiEnglish ? "< Enemies: %s >" : "< Enemigos: %s >",
+		         _gsShown(gsFoeLists[gsFoeGame].foes[gsFoeChoice].name));
 		gsFontPrintOutlined(runner->params.font, 314, gsFoeY + 20, 0xFF000000, gsFoeChoice ? 0xFF5050FF : 0xFFFFFFFF, line);
 		ctrFlushBatch();
 	}
@@ -4508,7 +4770,8 @@ static void _drawFrame(struct mGUIRunner* runner, bool faded) {
 		C3D_FrameDrawOn(bottomScreen);
 		ctrSetViewportSize(320, 240, true);
 		char line[64];
-		snprintf(line, sizeof(line), "< Escenario: %s >", gsBackdrops[gsBdGame].list[gsBdChoice[gsBdGame]].name);
+		snprintf(line, sizeof(line), gsUiEnglish ? "< Backdrop: %s >" : "< Escenario: %s >",
+		         _gsShown(gsBackdrops[gsBdGame].list[gsBdChoice[gsBdGame]].name));
 		gsFontPrintOutlined(runner->params.font, 314, gsBdY + 20, 0xFF000000, gsBdChoice[gsBdGame] ? 0xFF50FF50 : 0xFFFFFFFF, line);
 		ctrFlushBatch();
 	}
@@ -4517,7 +4780,7 @@ static void _drawFrame(struct mGUIRunner* runner, bool faded) {
 		ctrSetViewportSize(320, 240, true);
 		int choice = gsBgmChoice[gsBgmShown];
 		char line[64];
-		snprintf(line, sizeof(line), "< Musica: %s >", gsBgmLists[gsBgmShown].songs[choice].name);
+		snprintf(line, sizeof(line), gsUiEnglish ? "< Music: %s >" : "< M\372sica: %s >", _gsShown(gsBgmLists[gsBgmShown].songs[choice].name));
 		gsFontPrintOutlined(runner->params.font, 314, gsBgmLists[gsBgmShown].y + 20, 0xFF000000, choice ? 0xFF30D0FF : 0xFFFFFFFF, line);
 		ctrFlushBatch();
 	}
@@ -4682,6 +4945,7 @@ void gsPgoFrame(struct mGUIRunner* runner) {
 			fscanf(song, "%d", &gsPgoSongBack);
 			gsBdChoice[0] = backdrop < gsBackdrops[0].count ? backdrop : 0;
 			gsBdChoice[1] = backdrop < gsBackdrops[1].count ? backdrop : 0;
+			gsFoeGame = _gsListsOf(runner->core->board) != 0;
 			gsFoeChoice = foe > 0 && foe < GS_FOES ? foe : 0;
 			int l;
 			for (l = 0; l < 4; ++l) {
@@ -4710,6 +4974,13 @@ void gsPgoFrame(struct mGUIRunner* runner) {
 	while (true) {
 		svcSleepThread(100000000LL); // the script closes the emulator
 	}
+}
+#endif
+
+#if defined(GS_PERF_LOG) || defined(GS_DIAGNOSTICS)
+// (video.c: the check's scripted buttons leave the walk alone.)
+bool gsFoeWalking(void) {
+	return gsFoeWalk;
 }
 #endif
 
