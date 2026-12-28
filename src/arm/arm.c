@@ -262,6 +262,7 @@ extern bool gsTryGs2OutJump(struct ARMCore* cpu);
 extern bool gsTryGs2TriJump(struct ARMCore* cpu);
 extern bool gsTryGs2TriSetupJump(struct ARMCore* cpu);
 extern bool gsTryTileGatherJump(struct ARMCore* cpu);
+extern bool gsTryGs2DeltaJump(struct ARMCore* cpu);
 extern bool gsTryGs2DarkenJump(struct ARMCore* cpu);
 extern bool gsTryGs2FlatJump(struct ARMCore* cpu);
 extern bool gsTryGs2HalveJump(struct ARMCore* cpu);
@@ -857,6 +858,10 @@ void ARMRunLoop(struct ARMCore* cpu) {
 				if (UNLIKELY(gsOp == 0xE8900030u && cpu->prefetch[1] == 0xE0800001u) && GS_HT_CALL(GS_HT_MIX, gsTryTileGatherJump)) {
 					continue;
 				}
+				// The Lost Age's texture decoder, at any pixel.
+				if (UNLIKELY(gsOp == 0xE203C007u && cpu->prefetch[1] == 0xE79FF10Cu) && GS_HT_CALL(GS_HT_MIX, gsTryGs2DeltaJump)) {
+					continue;
+				}
 				// Its effects' canvas halving and its mixer's other loop, at a pass's head (gs_mixout.c).
 				if (UNLIKELY(gsOp == 0xE89007F8u && cpu->prefetch[1] == 0xE8A107F8u) && GS_HT_CALL(GS_HT_FADE, gsTryGs2HalveJump)) {
 					continue;
@@ -1027,7 +1032,7 @@ void gsHooksSetGame(bool goldenSun, bool gs2) {
 		static const uint32_t gs2Battle[] = { 0xE203C038u, 0xE92D4FE0u, 0xE4D15001u, 0xE4515001u, 0xE5998000u, 0xE8900078u,
 			0xE89000F0u, 0xE7514002u, 0xE25330DFu, 0xE0142003u, 0xE89007F8u, 0xE8950283u,
 			0xE1B0A1C3u, 0xE89D1D94u, 0xE1B041C3u,
-			0xE59D4018u, 0xE3530080u, 0xE3530040u, 0xE8B00608u, 0xE1B03846u, 0xE92D0803u, 0xE2090CFFu, 0xE0730847u, 0xE8900030u, 0xE8900FF0u };
+			0xE59D4018u, 0xE3530080u, 0xE3530040u, 0xE8B00608u, 0xE1B03846u, 0xE92D0803u, 0xE2090CFFu, 0xE0730847u, 0xE8900030u, 0xE8900FF0u, 0xE203C007u };
 		for (i = 0; i < sizeof(gs2Battle) / sizeof(*gs2Battle); ++i) {
 			GS_ARM_OP_MARK(gs2Battle[i]);
 		}

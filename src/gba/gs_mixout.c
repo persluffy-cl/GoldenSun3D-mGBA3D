@@ -1881,6 +1881,284 @@ __attribute__((noinline)) bool gsTryTileGatherJump(struct ARMCore* cpu) {
 	return true;
 }
 
+/* The Lost Age's texture decoder: the 64-pixel-wide sheets its battle
+ * animations load, each pixel a 2 to 10 bit code (the same, a step up or down,
+ * or a new 7-bit value) read from halfwords, written as tiles of 8 columns.
+ * Entered at any pixel's decoding (and ip, r3, #7 / ldr pc, [pc, ip, lsl #2]:
+ * its jump table is relocated by the routine itself, checked here); it stops
+ * at one, at a word's store the next event comes before, or after the last.
+ */
+#define GS_DELTA_BACK 0x90 // the loop's first word, before the decoding
+#define GS_DELTA_LOOP 32
+#define GS_DELTA_CASES 0x4C
+#define GS_DELTA_CASE_WORDS 68
+#define GS_DELTA_SIG 0xB3580D69u
+unsigned gsDeltaPixels = 0;
+// By a code's low byte: its length (4 bits), its cycles (5) and its step (7, signed).
+static uint16_t gsDeltaCodes[256];
+
+static void _deltaInit(void) {
+	int i;
+	for (i = 0; i < 256; ++i) {
+		int len, ops, step = 0;
+		switch (i & 7) {
+		case 0:
+		case 4:
+			len = 2;
+			ops = 2;
+			break;
+		case 1:
+		case 5:
+			len = 4;
+			ops = 5;
+			step = 1 + ((i >> 3) & 1);
+			break;
+		case 3:
+		case 7:
+			len = 6;
+			ops = 5;
+			step = 3 + ((i >> 3) & 7);
+			break;
+		case 2:
+			len = 8;
+			ops = 7;
+			step = 11 + (i >> 4);
+			if (i & 8) {
+				step = -step;
+			}
+			break;
+		default:
+			len = 10;
+			ops = 4;
+			break;
+		}
+		if ((i & 5) == 5) {
+			step = -step;
+		}
+		// (The jump to the case is 6 cycles, the return 3.)
+		gsDeltaCodes[i] = len | (ops + 9) << 4 | (step & 0x7F) << 9;
+	}
+}
+
+__attribute__((noinline)) bool gsTryGs2DeltaJump(struct ARMCore* cpu) {
+	struct GBA* gba = (struct GBA*) cpu->master;
+	const uint32_t pc = cpu->gprs[ARM_PC] - WORD_SIZE_ARM;
+	const uint32_t off = pc & (GBA_SIZE_IWRAM - 1);
+	if (!gsnIwram(pc) || (pc & 3) || off < GS_DELTA_BACK || off > GBA_SIZE_IWRAM - GS_DELTA_CASES - GS_DELTA_CASE_WORDS * 4 || !gsnUsable(cpu, gba)) {
+		return false;
+	}
+#ifdef GS_PERF_LOG
+	extern uint32_t gsNatMask;
+	if (!((gsNatMask >> 27) & 1)) {
+		return false;
+	}
+#endif
+	struct GsNative b;
+	gsnBegin(&b, cpu, gba);
+	uint32_t* r = b.r;
+	// Which of a row's eight pixels, by where it returns to.
+	const uint32_t back = r[14] - (pc - 0x84);
+	uint32_t at = back >= 0x28 ? back - 8 : back;
+	const uint32_t fromRegion = r[0] >> BASE_OFFSET;
+	if (b.p != 1 || b.ns || b.branch != 2 || (at & 7) || at >= 0x40 || back == 0x20 || r[2] > 15 || r[11] != 7 || (r[0] & 1) || (r[1] & 3)) {
+		return false;
+	}
+	const uint8_t* from;
+	uint32_t fromOff, fromSize;
+	if (fromRegion == GBA_REGION_EWRAM) {
+		from = (const uint8_t*) gba->memory.wram;
+		fromOff = r[0] & (GBA_SIZE_EWRAM - 1);
+		fromSize = GBA_SIZE_EWRAM;
+	} else if (fromRegion >= GBA_REGION_ROM0 && fromRegion <= GBA_REGION_ROM2) {
+		from = (const uint8_t*) gba->memory.rom;
+		fromOff = r[0] & (GBA_SIZE_ROM0 - 1);
+		fromSize = gba->memory.romSize;
+	} else {
+		return false;
+	}
+	const uint32_t* w = &((const uint32_t*) gba->memory.iwram)[off >> 2];
+	static const uint8_t cases[8] = { 0x4C, 0x68, 0x84, 0xB8, 0x4C, 0x90, 0x9C, 0xE0 };
+	uint32_t h = GS_SIG_SEED;
+	int i;
+	for (i = 0; i < 8; ++i) {
+		// (Cases 2 and 6 are past a byte.)
+		if (w[3 + i] - pc != cases[i] + ((i & 3) == 2 ? (i == 2 ? 0x84u : 0x9Cu) : 0)) {
+			return false;
+		}
+	}
+	for (i = 0; i < GS_DELTA_LOOP; ++i) {
+		h = gsSigStep(h, w[i - GS_DELTA_BACK / 4]);
+	}
+	h = gsSigStep(h, w[0]);
+	h = gsSigStep(h, w[1]);
+	for (i = 0; i < GS_DELTA_CASE_WORDS; ++i) {
+		h = gsSigStep(h, w[GS_DELTA_CASES / 4 + i]);
+	}
+	if (h != GS_DELTA_SIG) {
+		return false;
+	}
+	if (UNLIKELY(!gsDeltaCodes[0])) {
+		_deltaInit();
+	}
+	const uint16_t* const codes = gsDeltaCodes;
+	const int32_t refill = 7 + gba->memory.waitstatesNonseq16[fromRegion];
+	const bool vram = (r[1] >> BASE_OFFSET) == GBA_REGION_VRAM;
+	// The most a pixel can take with what follows it (up to the store), and four of them.
+	const int32_t most = 16 + refill + 4;
+	const int32_t most4 = 4 * most;
+	const int32_t ne = cpu->nextEvent;
+	int32_t cycles = b.cycles;
+	uint32_t fromAt = fromOff;
+	uint32_t to = r[1], left = r[2], bits = r[3], value = r[5], word = r[6];
+	const uint32_t tint = r[10];
+	uint32_t was = 0, half = 0, m = 0, n = 0;
+	bool refilled = false;
+	unsigned done = 0;
+	uint32_t stop = pc;
+	at >>= 3;
+// One pixel's code: `was` and `half` say afterwards what ip holds.
+#define GS_DELTA_PIXEL() do { \
+		was = bits; \
+		uint32_t e = codes[bits & 0xFF]; \
+		if (UNLIKELY((bits & 7) == 6)) { \
+			value = (bits << 22) & 0xFE000000u; \
+		} \
+		value += (e >> 9) << 25; \
+		n = e & 15; \
+		cycles += (e >> 4) & 31; \
+		bits >>= n; \
+		m = left; \
+		left -= n; \
+		refilled = false; \
+		if ((int32_t) left < 0) { \
+			LOAD_16(half, fromAt, from); \
+			fromAt += 2; \
+			left += 16; \
+			bits |= half << left; \
+			cycles += refill; \
+			refilled = true; \
+		} \
+	} while (0)
+	while (true) {
+		// (Within its memories.)
+		if (UNLIKELY(fromAt + 8 > fromSize || (vram ? to - GBA_BASE_VRAM >= 0x10000 : (to >> BASE_OFFSET) != GBA_REGION_EWRAM))) {
+			break;
+		}
+		if (!(at & 3) && cycles + most4 <= ne) {
+			GS_DELTA_PIXEL();
+			word = value >> 25;
+			GS_DELTA_PIXEL();
+			word |= value >> 17;
+			GS_DELTA_PIXEL();
+			word |= value >> 9;
+			GS_DELTA_PIXEL();
+			cycles += 3 * 4;
+			at += 3;
+			done += 4;
+		} else if (cycles + most <= ne) {
+			GS_DELTA_PIXEL();
+			++done;
+			if ((at & 3) != 3) {
+				uint32_t part = value >> (25 - 8 * (at & 3));
+				word = at & 3 ? word | part : part;
+				cycles += 4;
+				++at;
+				continue;
+			}
+		} else {
+			break;
+		}
+		// A word's last pixel.
+		word = (word | value >> 1) + tint;
+		cycles += 2;
+		const int32_t store = !vram ? 2 + b.ew32 : LIKELY(!gba->video.stallMask) ? 3 : _vramStoreCost(&b, cpu, gba, cycles, 1);
+		if (cycles + store + 17 > ne) {
+			stop = pc - (at == 3 ? 0x64 : 0x3C);
+			break;
+		}
+		cycles += store;
+		if (vram) {
+			r[6] = word;
+			_vramStore(&b, gba, to, 6, 1, 0);
+		} else {
+			STORE_32(word, to & (GBA_SIZE_EWRAM - 4), gba->memory.wram);
+		}
+		if (at == 3) {
+			to += 4;
+			cycles += 3;
+			at = 4;
+			continue;
+		}
+		to += 60;
+		at = 0;
+		n = 1;
+		m = r[7]--;
+		if (m != 1) {
+			cycles += 7;
+			continue;
+		}
+		to += 8 - 2048;
+		m = r[8]--;
+		if (m != 1) {
+			r[7] = 32;
+			cycles += 12;
+			continue;
+		}
+		to += 2048 - 64;
+		m = r[9]--;
+		if (m != 1) {
+			r[7] = 32;
+			r[8] = 8;
+			cycles += 17;
+			continue;
+		}
+		cycles += 10;
+		at = 7;
+		stop = pc - GS_DELTA_BACK + GS_DELTA_LOOP * 4;
+		break;
+	}
+#undef GS_DELTA_PIXEL
+	if (!done) {
+		return false;
+	}
+	gsnSubs(&b, m, n);
+	r[0] += fromAt - fromOff;
+	r[1] = to;
+	r[2] = left;
+	r[3] = bits;
+	r[5] = value;
+	r[6] = word;
+	if (refilled) {
+		r[12] = half;
+	} else {
+		switch (was & 7) {
+		case 1:
+		case 5:
+			r[12] = (was & 8) + 8;
+			break;
+		case 3:
+		case 7:
+			r[12] = ((was >> 3) & 7) + 3;
+			break;
+		case 2:
+			r[12] = ((was >> 4) & 15) + 11;
+			if (was & 8) {
+				r[12] = -r[12];
+			}
+			break;
+		default:
+			r[12] = was & 7;
+			break;
+		}
+	}
+	// (Where the next pixel returns to, or the last one did.)
+	r[14] = pc - 0x84 + at * 8 + (at >= 4 ? 8 : 0);
+	b.cycles = cycles;
+	gsnEnd(&b, cpu, stop);
+	gsDeltaPixels += done;
+	return true;
+}
+
 /* Its plain triangles (one colour, Haures): the same rows without a texture.
  * Whole rows from their head (asrs r4, r3, #3) while they end by the event.
  */
